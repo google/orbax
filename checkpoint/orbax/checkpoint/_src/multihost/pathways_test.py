@@ -247,6 +247,40 @@ class PathwaysTest(absltest.TestCase):
           self.assertEqual(elected, expected)
           mock_map.assert_called_once_with(dispatcher, devices)
 
+  def test_worker_primary_host_of_group(self):
+    devices = tuple(_FakeDevice(id=i) for i in range(6))
+    dispatcher = mock.create_autospec(
+        dispatchers.ColocatedPythonDispatcher, instance=True
+    )
+    # Workers 0, 1 and 2 hold two devices each.
+    mapping = {0: 0, 1: 0, 2: 1, 3: 1, 4: 2, 5: 2}
+    for group_device_ids, primary_host, expected in (
+        # The primary host holds some of the group's devices: it is kept.
+        ((0, 1), 0, 0),
+        ((1, 2), 0, 0),
+        ((3, 4), 2, 2),
+        # The primary host holds some of `devices`, but none of the group's:
+        # the lowest worker holding the group's devices is elected.
+        ((2, 3), 0, 1),
+        ((5, 3), 0, 1),
+        ((4, 5), 1, 2),
+    ):
+      with self.subTest(
+          group_device_ids=group_device_ids, primary_host=primary_host
+      ):
+        with mock.patch.object(
+            worker_memory_utils, '_device_to_worker_ids', return_value=mapping
+        ) as mock_map:
+          elected = pathways.worker_primary_host(
+              dispatcher,
+              devices,  # pyrefly: ignore[bad-argument-type]
+              primary_host,
+              group_devices=[devices[i] for i in group_device_ids],  # pyrefly: ignore[bad-argument-type]
+          )
+          self.assertEqual(elected, expected)
+          # The workers are asked about all of `devices`, not about the group.
+          mock_map.assert_called_once_with(dispatcher, devices)
+
 
 if __name__ == '__main__':
   absltest.main()
