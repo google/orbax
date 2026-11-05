@@ -293,7 +293,7 @@ class MemoryOptionsTest(parameterized.TestCase):
 
     ckptr = training_checkpointer.Checkpointer(
         directory,
-        save_decision_policy=save_decision_policies.FixedIntervalPolicy(2),  # pyrefly: ignore[bad-argument-type]
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(2),
         context=ctx,
     )
     self.addCleanup(ckptr.close)

@@ -349,7 +349,7 @@ class Checkpointer(epy.ContextManager):
             path=self.directory / self._step_name_format.build_name(info.step),
             metadata=None,
             metrics=info.metrics,
-            commit_timestamp_nsecs=int(info.time.timestamp() * 1e9),
+            commit_timestamp_nsecs=metadata_types.datetime_to_nsecs(info.time),
         )
         for info in infos
     ]

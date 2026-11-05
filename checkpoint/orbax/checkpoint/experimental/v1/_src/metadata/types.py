@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import datetime
 import pprint
-import typing
 from typing import Any, Generic, TypeVar
 
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
@@ -47,7 +46,24 @@ def _nsecs_to_datetime(nsecs: int | None) -> datetime.datetime | None:
   return datetime.datetime.fromtimestamp(nsecs / 1e9, tz=datetime.timezone.utc)
 
 
-@typing.final
+def datetime_to_nsecs(time: datetime.datetime | None) -> int | None:
+  """Converts a time to nanoseconds, or returns None if it is unknown.
+
+  The inverse of `_nsecs_to_datetime`. `datetime.datetime.min` is treated as
+  unknown: it is the time of checkpoints whose step metadata was not read (see
+  `lightweight_initialize`).
+
+  Args:
+    time: The datetime to convert, or None.
+
+  Returns:
+    Nanoseconds since epoch, or None if `time` is unknown.
+  """
+  if time is None or time.replace(tzinfo=None) == datetime.datetime.min:
+    return None
+  return int(time.timestamp() * 1e9)
+
+
 class CheckpointMetadata(Generic[CheckpointableMetadataT]):
   """Represents complete metadata describing a checkpoint.
 
