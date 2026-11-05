@@ -15,10 +15,13 @@
 """Logging utilities for tracking checkpoint events."""
 
 import enum
+import time
+import types
 
 from absl import logging
 from etils import epath
 import jax
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint._src.multihost import multihost
 from orbax.checkpoint._src.path import utils as path_utils
 
@@ -54,21 +57,47 @@ class OperationType(enum.Enum):
   LOAD = 'load'
 
 
+_MONITORING_OPERATION_TYPES = types.MappingProxyType({
+    OperationType.SAVE: monitoring.OperationType.OPERATION_TYPE_SAVE,
+    OperationType.LOAD: monitoring.OperationType.OPERATION_TYPE_LOAD,
+})
+
+
 class OperationRecorder:
   """Records durations and events for checkpointing (save/load) operations."""
 
   def __init__(
       self,
-      path: epath.Path,
+      path: epath.PathLike,
       operation_type: OperationType,
       *,
       async_origin: bool,
       primary_host: int = 0,
+      step: int | None = None,
+      operation_id: str | None = None,
   ):
-    self._path = path
+    """Initializes the instance.
+
+    Args:
+      path: Target checkpoint directory path.
+      operation_type: Checkpointing operation type (`SAVE` or `LOAD`).
+      async_origin: Whether the operation runs asynchronously in the background.
+      primary_host: Host index designated as primary for coordination metrics.
+      step: Checkpoint step number, or None.
+      operation_id: Shared operation identifier, or None to record no
+        `monitoring.record_operation` events.
+    """
+    self._path = epath.Path(path)
     self._operation_type = operation_type
+    self._monitoring_operation_type = _MONITORING_OPERATION_TYPES[
+        operation_type
+    ]
     self._async_origin = async_origin
     self._primary_host = primary_host
+    self._step = step
+    # TODO(b/582858125): Disambiguate job restarts where OperationIdGenerator
+    # resets to 0 (e.g., by logging per-worker process start time).
+    self._operation_id = operation_id
     self._storage_type = path_utils.get_storage_type(self._path)
 
   def record_start(self, start_time: float):
@@ -113,13 +142,25 @@ class OperationRecorder:
     if self._operation_type == OperationType.SAVE:
       jax.monitoring.record_event(
           '/jax/orbax/write/storage_type',
-          storage_type=path_utils.get_storage_type(self._path),
+          storage_type=self._storage_type,
       )
     elif self._operation_type == OperationType.LOAD:
       jax.monitoring.record_event(
           '/jax/orbax/read/storage_type',
-          storage_type=path_utils.get_storage_type(self._path),
+          storage_type=self._storage_type,
       )
+
+    if self._operation_id is None:
+      return
+    monitoring.record_operation(
+        monitoring.OperationEvent.BEGIN,
+        self._operation_id,
+        self._monitoring_operation_type,
+        timestamp=start_time,
+        directory=str(self._path),
+        step=self._step,
+        storage_type=self._storage_type,
+    )
 
   def record_blocking_completion(self, duration_secs: float, end_time: float):
     """Records the completion of the blocking part of an operation."""
@@ -228,3 +269,42 @@ class OperationRecorder:
               duration_secs,
               storage_type=self._storage_type,
           )
+    if self._operation_id is None:
+      return
+    monitoring.record_operation(
+        monitoring.OperationEvent.END,
+        self._operation_id,
+        self._monitoring_operation_type,
+        timestamp=time.time(),
+        status=monitoring.OperationStatus.STATUS_SUCCESS,
+    )
+
+  def record_failure(
+      self,
+      error: BaseException | str | None = None,
+      *,
+      status: monitoring.OperationStatus | None = None,
+  ) -> None:
+    """Records a failed or cancelled checkpointing operation end event.
+
+    Args:
+      error: Exception or error message that caused the failure, or None when
+        cancelled without an exception.
+      status: Explicit OperationStatus override (e.g. `STATUS_CANCELLED`), or
+        None to infer via `monitoring.status_from_error(error)`.
+    """
+    if self._operation_id is None:
+      return
+    resolved_status = (
+        monitoring.status_from_error(error) if status is None else status
+    )
+    monitoring.record_operation(
+        monitoring.OperationEvent.END,
+        self._operation_id,
+        self._monitoring_operation_type,
+        timestamp=time.time(),
+        status=resolved_status,
+        error=error,
+    )
+
+
