@@ -15,6 +15,7 @@
 """Tests for checkpoint file options."""
 
 import dataclasses
+import inspect
 import threading
 from typing import Any
 from unittest import mock
@@ -24,12 +25,14 @@ from absl.testing import parameterized
 from etils import epath
 import jax.numpy as jnp
 from orbax.checkpoint import options as v0_options_lib
+from orbax.checkpoint._src.checkpointers import async_checkpointer
 from orbax.checkpoint._src.path import async_path
 from orbax.checkpoint._src.serialization import limits
 from orbax.checkpoint._src.serialization import memory_regulator as memory_regulator_lib
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as ocp_options
 from orbax.checkpoint.experimental.v1._src.partial import saving as partial_saving
+from orbax.checkpoint.experimental.v1._src.saving import execution
 from orbax.checkpoint.experimental.v1._src.saving import saving
 from orbax.checkpoint.experimental.v1._src.serialization import registration
 from orbax.checkpoint.experimental.v1._src.serialization import types as serialization_types
@@ -43,18 +46,140 @@ class _MockMemoryProfiler(memory_regulator_lib.MemoryProfiler):
   def __init__(self, total_memory_gib: float = 250.0):
     super().__init__()
     self._total_memory_gib = total_memory_gib
-    self.start_count = 0
-    self.end_count = 0
+    self._lock = threading.Lock()
+    self._events: list[str] = []
+    self._start_thread_ids: list[int] = []
+    self._end_thread_ids: list[int] = []
+    self._is_active = False
+    self.start_error: Exception | None = None
+    self.end_error: Exception | None = None
 
   def profiler_start(self) -> None:
-    self.start_count += 1
+    if self.start_error is not None:
+      raise self.start_error
+    with self._lock:
+      self._events.append('start')
+      self._start_thread_ids.append(threading.get_ident())
+      self._is_active = True
 
   def profiler_end(self) -> None:
-    self.end_count += 1
+    with self._lock:
+      self._events.append('end')
+      self._end_thread_ids.append(threading.get_ident())
+      self._is_active = False
+    if self.end_error is not None:
+      raise self.end_error
+
+  def record_peak_gib(self, peak_gib: float) -> None:
+    with self._lock:
+      if self._is_active:
+        self._peak_usage_bytes = int(peak_gib * 1024**3)
+
+  @property
+  def events(self) -> list[str]:
+    """The 'start' and 'end' calls, in order."""
+    with self._lock:
+      return list(self._events)
+
+  @property
+  def start_count(self) -> int:
+    with self._lock:
+      return len(self._start_thread_ids)
+
+  @property
+  def end_count(self) -> int:
+    with self._lock:
+      return len(self._end_thread_ids)
+
+  @property
+  def start_thread_ids(self) -> list[int]:
+    with self._lock:
+      return list(self._start_thread_ids)
+
+  @property
+  def end_thread_ids(self) -> list[int]:
+    with self._lock:
+      return list(self._end_thread_ids)
+
+  @property
+  def is_active(self) -> bool:
+    with self._lock:
+      return self._is_active
+
+  @property
+  def peak_usage_bytes(self) -> int:
+    with self._lock:
+      return self._peak_usage_bytes
 
   @property
   def total_memory_gib(self) -> float:
     return self._total_memory_gib
+
+
+class _AsyncProfilerObservationCallback(
+    serialization_types.SerializationStatusCallback
+):
+
+  def __init__(
+      self,
+      profiler: _MockMemoryProfiler,
+      *,
+      peak_gib_on_transfer: float | None = None,
+      transfer_reached: threading.Event | None = None,
+      release_background: threading.Event | None = None,
+      blocking_error: Exception | None = None,
+      background_error: Exception | None = None,
+  ):
+    self._profiler = profiler
+    self._peak_gib_on_transfer = peak_gib_on_transfer
+    self._transfer_reached = transfer_reached
+    self._release_background = release_background
+    self._blocking_error = blocking_error
+    self._background_error = background_error
+    self._lock = threading.Lock()
+    self.transfer_active_states: list[bool] = []
+    self.write_active_states: list[bool] = []
+
+  def key_priority(
+      self,
+      keypath: serialization_types.tree_types.PyTreeKeyPath,
+  ) -> serialization_types.TransferPriority:
+    del keypath
+    if self._blocking_error is not None:
+      raise self._blocking_error
+    return serialization_types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED
+
+  def on_transfer_start(
+      self, keypath: serialization_types.tree_types.PyTreeKeyPath
+  ) -> None:
+    del keypath
+
+  def on_transfer_end(
+      self, keypath: serialization_types.tree_types.PyTreeKeyPath
+  ) -> None:
+    del keypath
+    with self._lock:
+      self.transfer_active_states.append(self._profiler.is_active)
+    if self._peak_gib_on_transfer is not None:
+      self._profiler.record_peak_gib(self._peak_gib_on_transfer)
+    if self._transfer_reached is not None:
+      self._transfer_reached.set()
+    if self._release_background is not None:
+      self._release_background.wait(timeout=10.0)
+    if self._background_error is not None:
+      raise self._background_error
+
+  def on_write_start(
+      self, keypath: serialization_types.tree_types.PyTreeKeyPath
+  ) -> None:
+    del keypath
+
+  def on_write_end(
+      self, keypath: serialization_types.tree_types.PyTreeKeyPath
+  ) -> None:
+    del keypath
+    with self._lock:
+      self.write_active_states.append(self._profiler.is_active)
 
 
 def _trace(events: list[tuple[str, str, str]], op: str):
@@ -457,6 +582,708 @@ class MemoryOptionsTest(parameterized.TestCase):
     # Assert get_array_handler propagates it.
     handler = registration.get_array_handler(ctx)
     self.assertEqual(handler._callback, callback)
+
+  def test_memory_regulator_profiles_async_d2h_transfers_save_async(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler._peak_usage_bytes = int(100 * 1024**3)
+    regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, ki=0.0, kd=0.0, profiler=profiler
+    )
+
+    transfer_reached = threading.Event()
+    release_background = threading.Event()
+    callback = _AsyncProfilerObservationCallback(
+        profiler,
+        peak_gib_on_transfer=230.0,
+        transfer_reached=transfer_reached,
+        release_background=release_background,
+    )
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = regulator_options
+    ctx.memory.serialization_status_callback = callback
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+
+    with ctx:
+      response = saving.save_async(directory / 'step0', pytree)
+
+    try:
+      self.assertTrue(transfer_reached.wait(timeout=10.0))
+      # Profiler must remain active after blocking phase returns while async
+      # D2H transfers and writes are still in flight.
+      self.assertEqual(profiler.start_count, 1)
+      self.assertEqual(profiler.end_count, 0)
+      self.assertTrue(profiler.is_active)
+    finally:
+      release_background.set()
+
+    response.result()
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+    self.assertNotEmpty(callback.transfer_active_states)
+    self.assertTrue(all(callback.transfer_active_states))
+    self.assertNotEmpty(callback.write_active_states)
+    self.assertTrue(all(callback.write_active_states))
+    self.assertEqual(profiler.peak_usage_gib, 230.0)
+    self.assertEqual(
+        regulator_options.regulator.current_limit_bytes, 50 * 1024**3
+    )
+
+    # Next save regulates against the 230 GiB peak captured during step 0's
+    # background D2H transfer: error = 200 - 230 = -30 -> 50 + 0.4 * -30 = 38.
+    next_ctx = context_lib.Context()
+    next_ctx.memory.regulator_options = regulator_options
+    with next_ctx:
+      saving.save(directory / 'step1', pytree)
+    self.assertEqual(profiler.start_count, 2)
+    self.assertEqual(profiler.end_count, 2)
+    self.assertEqual(
+        regulator_options.regulator.current_limit_bytes, 38 * 1024**3
+    )
+
+  def test_memory_regulator_profiles_async_d2h_transfers_training_checkpointer(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler._peak_usage_bytes = int(100 * 1024**3)
+    regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, ki=0.0, kd=0.0, profiler=profiler
+    )
+
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = regulator_options
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+
+    transfer_reached = threading.Event()
+    release_background = threading.Event()
+    callback = _AsyncProfilerObservationCallback(
+        profiler,
+        peak_gib_on_transfer=230.0,
+        transfer_reached=transfer_reached,
+        release_background=release_background,
+    )
+    step0_ctx = context_lib.Context(base_ctx)
+    step0_ctx.memory.serialization_status_callback = callback
+
+    with step0_ctx:
+      response = ckptr.save_async(0, pytree)
+    self.assertIsNotNone(response)
+    assert response is not None
+
+    try:
+      self.assertTrue(transfer_reached.wait(timeout=10.0))
+      self.assertEqual(profiler.start_count, 1)
+      self.assertEqual(profiler.end_count, 0)
+      self.assertTrue(profiler.is_active)
+    finally:
+      release_background.set()
+
+    self.assertTrue(response.result())
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+    self.assertNotEmpty(callback.transfer_active_states)
+    self.assertTrue(all(callback.transfer_active_states))
+    self.assertNotEmpty(callback.write_active_states)
+    self.assertTrue(all(callback.write_active_states))
+    self.assertEqual(profiler.peak_usage_gib, 230.0)
+    self.assertEqual(
+        regulator_options.regulator.current_limit_bytes, 50 * 1024**3
+    )
+
+    # Step 1 uses the 230 GiB background peak captured during step 0.
+    self.assertTrue(ckptr.save(1, pytree))
+    self.assertEqual(profiler.start_count, 2)
+    self.assertEqual(profiler.end_count, 2)
+    self.assertEqual(
+        regulator_options.regulator.current_limit_bytes, 38 * 1024**3
+    )
+
+  def test_memory_regulator_profiles_async_d2h_transfers_partial_save_async(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    transfer_reached = threading.Event()
+    release_background = threading.Event()
+    callback = _AsyncProfilerObservationCallback(
+        profiler,
+        transfer_reached=transfer_reached,
+        release_background=release_background,
+    )
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+    ctx.memory.serialization_status_callback = callback
+
+    path = epath.Path(self.create_tempdir().full_path) / 'ckpt'
+    pytree: Any = {'a': jnp.ones((2,))}
+    with ctx:
+      response = partial_saving.save_async(path, pytree)
+
+    try:
+      self.assertTrue(transfer_reached.wait(timeout=10.0))
+      # Profiler must remain active after blocking phase returns while async
+      # D2H transfers are still in flight.
+      self.assertEqual(profiler.start_count, 1)
+      self.assertEqual(profiler.end_count, 0)
+      self.assertTrue(profiler.is_active)
+    finally:
+      release_background.set()
+
+    response.result()
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+    self.assertNotEmpty(callback.transfer_active_states)
+    self.assertTrue(all(callback.transfer_active_states))
+
+  def test_memory_regulator_ends_profiling_on_background_thread(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with ctx:
+      saving.save(directory / 'step0', pytree)
+      saving.save_async(directory / 'step1', pytree).result()
+
+    # `profiler_start()` runs in the blocking phase. `profiler_end()` runs on
+    # the background thread that finishes the save, for synchronous saves too.
+    calling_thread_id = threading.get_ident()
+    self.assertEqual(
+        profiler.start_thread_ids, [calling_thread_id, calling_thread_id]
+    )
+    self.assertLen(profiler.end_thread_ids, 2)
+    self.assertNotIn(calling_thread_id, profiler.end_thread_ids)
+
+  def test_memory_regulator_ends_profiling_on_background_thread_checkpointer(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+    pytree: Any = {'a': jnp.ones((2,))}
+
+    self.assertTrue(ckptr.save(0, pytree))
+
+    calling_thread_id = threading.get_ident()
+    self.assertEqual(profiler.start_thread_ids, [calling_thread_id])
+    self.assertLen(profiler.end_thread_ids, 1)
+    self.assertNotIn(calling_thread_id, profiler.end_thread_ids)
+
+  def test_memory_regulator_ends_profiling_on_save_async_blocking_error(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    # A failing `profiler_end()` must not replace the blocking error.
+    profiler.end_error = RuntimeError('profiler failure')
+    ctx = context_lib.Context()
+    ctx.asynchronous.create_directories_asynchronously = False
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+    ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler, blocking_error=RuntimeError('blocking failure')
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with ctx:
+      with self.assertRaisesRegex(RuntimeError, 'blocking failure'):
+        saving.save_async(directory / 'step0', pytree)
+
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+    # The background phase did not start, so profiling ends on this thread.
+    self.assertEqual(profiler.end_thread_ids, [threading.get_ident()])
+
+  def test_memory_regulator_ends_profiling_on_save_async_background_error(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+    ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler, background_error=RuntimeError('background failure')
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with ctx:
+      response = saving.save_async(directory / 'step0', pytree)
+
+    with self.assertRaisesRegex(RuntimeError, 'background failure'):
+      response.result()
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+
+  def test_memory_regulator_ends_profiling_on_save_async_deferred_dir_error(
+      self,
+  ):
+    directory = epath.Path(self.create_tempdir().full_path) / 'existing'
+    pytree: Any = {'a': jnp.ones((2,))}
+    saving.save(directory, pytree)
+
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+    ctx.asynchronous.create_directories_asynchronously = True
+    ctx.file.skip_sync_file_validations = True
+
+    with ctx:
+      response = saving.save_async(directory, pytree, overwrite=False)
+
+    with self.assertRaisesRegex(ValueError, 'already exists'):
+      response.result()
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+
+  def test_memory_regulator_ends_profiling_on_save_async_handoff_error(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    # A failing `profiler_end()` must not replace the handoff error.
+    profiler.end_error = RuntimeError('profiler failure')
+    ctx = context_lib.Context()
+    # The background phase never starts, so nothing would create directories
+    # asynchronously and the writes started by the blocking phase would wait
+    # for them.
+    ctx.asynchronous.create_directories_asynchronously = False
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    background_awaitables = []
+
+    def _fail_handoff(background_awaitable, *unused_args, **unused_kwargs):
+      background_awaitables.append(background_awaitable)
+      raise RuntimeError('handoff failure')
+
+    with (
+        mock.patch.object(
+            execution._SaveResponse,
+            'create',
+            autospec=True,
+            side_effect=_fail_handoff,
+        ),
+        ctx,
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'handoff failure'):
+        saving.save_async(directory / 'step0', pytree)
+
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+    # Nothing awaits the background save, so it is closed.
+    self.assertLen(background_awaitables, 1)
+    self.assertEqual(
+        inspect.getcoroutinestate(background_awaitables[0]),
+        inspect.CORO_CLOSED,
+    )
+
+  def test_memory_regulator_profiler_end_error_does_not_fail_save_async(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler.end_error = RuntimeError('profiler failure')
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with self.assertLogs(level='WARNING') as log_context:
+      with ctx:
+        response = saving.save_async(directory / 'step0', pytree)
+      response.result()
+
+    self.assertEqual(profiler.end_count, 1)
+    self.assertTrue((directory / 'step0').exists())
+    self.assertIn(
+        'Failed in on_finalize callback', '\n'.join(log_context.output)
+    )
+
+  def test_memory_regulator_profiler_end_error_preserves_save_async_error(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler.end_error = RuntimeError('profiler failure')
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+    ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler, background_error=RuntimeError('background failure')
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with ctx:
+      response = saving.save_async(directory / 'step0', pytree)
+
+    with self.assertRaisesRegex(RuntimeError, 'background failure'):
+      response.result()
+    self.assertEqual(profiler.end_count, 1)
+
+  def test_memory_regulator_profiler_start_error_fails_save_async(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler.start_error = RuntimeError('profiler start failure')
+    ctx = context_lib.Context()
+    ctx.memory.regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with ctx:
+      with self.assertRaisesRegex(RuntimeError, 'profiler start failure'):
+        saving.save_async(directory / 'step0', pytree)
+
+    # Profiling never started, so there is nothing to end.
+    self.assertEqual(profiler.events, [])
+
+    # The next save is profiled as usual.
+    profiler.start_error = None
+    with ctx:
+      saving.save(directory / 'step1', pytree)
+    self.assertEqual(profiler.events, ['start', 'end'])
+
+  def test_memory_regulator_does_not_regulate_save_overlapping_save_async(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler._peak_usage_bytes = int(100 * 1024**3)
+    regulator_options = ocp_options.MemoryOptions.RegulatorOptions(
+        max_memory_limit_gib=80.0, ki=0.0, kd=0.0, profiler=profiler
+    )
+    transfer_reached = threading.Event()
+    release_background = threading.Event()
+    in_flight_ctx = context_lib.Context()
+    in_flight_ctx.memory.regulator_options = regulator_options
+    in_flight_ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler,
+            transfer_reached=transfer_reached,
+            release_background=release_background,
+        )
+    )
+    overlapping_ctx = context_lib.Context()
+    overlapping_ctx.memory.regulator_options = regulator_options
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    pytree: Any = {'a': jnp.ones((2,))}
+    with in_flight_ctx:
+      in_flight_response = saving.save_async(directory / 'step0', pytree)
+
+    try:
+      self.assertTrue(transfer_reached.wait(timeout=10.0))
+      # Step 1 starts while step 0 is still in flight.
+      with self.assertLogs(level='WARNING') as log_context:
+        with overlapping_ctx:
+          saving.save(directory / 'step1', pytree)
+      # Step 1 neither stepped the controller nor touched the profiler, which
+      # is still measuring step 0.
+      self.assertEqual(profiler.events, ['start'])
+      self.assertTrue(profiler.is_active)
+      self.assertEqual(
+          regulator_options.regulator.current_limit_bytes, 50 * 1024**3
+      )
+    finally:
+      release_background.set()
+
+    in_flight_response.result()
+    self.assertEqual(profiler.events, ['start', 'end'])
+    self.assertTrue((directory / 'step1').exists())
+    self.assertIn('still being profiled', '\n'.join(log_context.output))
+
+    # Saves are regulated again once step 0 has finished:
+    # error = 200 - 100 = 100 -> 50 + 0.4 * 100 = 90, clamped to 80 GiB.
+    with overlapping_ctx:
+      saving.save(directory / 'step2', pytree)
+    self.assertEqual(profiler.events, ['start', 'end', 'start', 'end'])
+    self.assertEqual(
+        regulator_options.regulator.current_limit_bytes, 80 * 1024**3
+    )
+
+  def test_memory_regulator_ends_profiling_on_checkpointer_blocking_error(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    # A failing `profiler_end()` must not replace the blocking error.
+    profiler.end_error = RuntimeError('profiler failure')
+    base_ctx = context_lib.Context()
+    base_ctx.asynchronous.create_directories_asynchronously = False
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+
+    step_ctx = context_lib.Context(base_ctx)
+    step_ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler, blocking_error=RuntimeError('blocking failure')
+        )
+    )
+    pytree: Any = {'a': jnp.ones((2,))}
+    with step_ctx:
+      with self.assertRaisesRegex(RuntimeError, 'blocking failure'):
+        ckptr.save_async(0, pytree)
+
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+
+  def test_memory_regulator_ends_profiling_on_checkpointer_background_error(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+
+    def _close_ckptr():
+      try:
+        ckptr.close()
+      except RuntimeError:
+        pass
+
+    self.addCleanup(_close_ckptr)
+
+    step_ctx = context_lib.Context(base_ctx)
+    step_ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler, background_error=RuntimeError('background failure')
+        )
+    )
+    pytree: Any = {'a': jnp.ones((2,))}
+    with step_ctx:
+      response = ckptr.save_async(0, pytree)
+    self.assertIsNotNone(response)
+    assert response is not None
+
+    with self.assertRaisesRegex(RuntimeError, 'background failure'):
+      response.result()
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+
+  def test_memory_regulator_ends_profiling_on_checkpointer_cancel(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+
+    transfer_reached = threading.Event()
+    release_background = threading.Event()
+    step_ctx = context_lib.Context(base_ctx)
+    step_ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler,
+            transfer_reached=transfer_reached,
+            release_background=release_background,
+        )
+    )
+    pytree: Any = {'a': jnp.ones((2,))}
+    with step_ctx:
+      response = ckptr.save_async(0, pytree)
+    self.assertIsNotNone(response)
+    assert response is not None
+
+    orig_cancel = async_checkpointer.AsyncCheckpointer.cancel
+
+    def _cancel_and_release(self_ckptr):
+      orig_cancel(self_ckptr)
+      release_background.set()
+
+    try:
+      self.assertTrue(transfer_reached.wait(timeout=10.0))
+      self.assertEqual(profiler.start_count, 1)
+      self.assertEqual(profiler.end_count, 0)
+      self.assertTrue(profiler.is_active)
+      with mock.patch.object(
+          async_checkpointer.AsyncCheckpointer,
+          'cancel',
+          autospec=True,
+          side_effect=_cancel_and_release,
+      ):
+        ckptr.cancel()
+    finally:
+      release_background.set()
+
+    response.result()
+    ckptr.wait()
+    self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+    self.assertFalse(profiler.is_active)
+
+  def test_memory_regulator_profiler_start_error_fails_checkpointer_save(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler.start_error = RuntimeError('profiler start failure')
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+    pytree: Any = {'a': jnp.ones((2,))}
+
+    with self.assertRaisesRegex(RuntimeError, 'profiler start failure'):
+      ckptr.save_async(0, pytree)
+
+    # Profiling never started, so there is nothing to end.
+    self.assertEqual(profiler.events, [])
+
+  def test_memory_regulator_checkpointer_waits_for_in_flight_save(self):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+
+    transfer_reached = threading.Event()
+    release_background = threading.Event()
+    self.addCleanup(release_background.set)
+    step0_ctx = context_lib.Context(base_ctx)
+    step0_ctx.memory.serialization_status_callback = (
+        _AsyncProfilerObservationCallback(
+            profiler,
+            transfer_reached=transfer_reached,
+            release_background=release_background,
+        )
+    )
+    pytree: Any = {'a': jnp.ones((2,))}
+    with step0_ctx:
+      step0_response = ckptr.save_async(0, pytree)
+    self.assertIsNotNone(step0_response)
+    assert step0_response is not None
+    self.assertTrue(transfer_reached.wait(timeout=10.0))
+    self.assertEqual(profiler.events, ['start'])
+
+    # Step 1 starts while step 0 is still in flight, without waiting for
+    # `step0_response`. Step 0 is released shortly afterwards.
+    releaser = threading.Timer(0.5, release_background.set)
+    releaser.start()
+    self.addCleanup(releaser.join)
+    step1_response = ckptr.save_async(1, pytree)
+    self.assertIsNotNone(step1_response)
+    assert step1_response is not None
+
+    self.assertTrue(step0_response.result())
+    self.assertTrue(step1_response.result())
+    # The profiling window of step 0 closed before the one of step 1 opened.
+    self.assertEqual(profiler.events, ['start', 'end', 'start', 'end'])
+
+  def test_memory_regulator_profiler_end_error_does_not_fail_checkpointer_save(
+      self,
+  ):
+    profiler = _MockMemoryProfiler(total_memory_gib=250.0)
+    profiler.end_error = RuntimeError('profiler failure')
+    base_ctx = context_lib.Context()
+    base_ctx.memory.regulator_options = (
+        ocp_options.MemoryOptions.RegulatorOptions(
+            max_memory_limit_gib=80.0, profiler=profiler
+        )
+    )
+
+    directory = epath.Path(self.create_tempdir().full_path)
+    ckptr = training_checkpointer.Checkpointer(
+        directory,
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(1),  # pyrefly: ignore[bad-argument-type]
+        context=base_ctx,
+    )
+    self.addCleanup(ckptr.close)
+    pytree: Any = {'a': jnp.ones((2,))}
+
+    response = ckptr.save_async(0, pytree)
+
+    self.assertIsNotNone(response)
+    assert response is not None
+    self.assertTrue(response.result())
+    ckptr.wait()
+    self.assertEqual(profiler.end_count, 1)
+    self.assertIsNotNone(ckptr.latest)
+    assert ckptr.latest is not None
+    self.assertEqual(ckptr.latest.step, 0)
 
 
 if __name__ == '__main__':

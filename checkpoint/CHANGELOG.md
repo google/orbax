@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- #v1 Add the Memory Management guide covering granular wait callbacks
+  (`SerializationStatusCallback`) and dynamic memory regulation
+  (`MemoryOptions.RegulatorOptions`).
 - `SerializationStatusCallback.key_priority` may now return `None` to abstain
   from assigning a priority; the parameter is then transferred with
   `TransferPriority.SYNCHRONOUS`.
@@ -44,6 +47,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redundant D2H copies on unselected replicas). On Pathways, upgrade Orbax in
   the workload and `colocated-python-sidecar` images together before enabling
   `balance_arrays_across_replicas=True`.
+
+### Fixed
+
+- #v1 Keep `MemoryOptions.RegulatorOptions` profiling active through the
+  background phase of asynchronous saves (both free-function saves and
+  `training.Checkpointer`) so `MemoryProfiler.profiler_end()` runs after
+  background device-to-host transfers finish rather than when the blocking phase
+  returns. `profiler_end()` may now be called from a background thread, and an
+  error it raises is logged instead of raised. Saves that share a regulator
+  must not overlap, so wait for an asynchronous save to finish before starting
+  the next one (`training.Checkpointer` already does). A save that overlaps
+  logs a warning and is not regulated.
 
 ## [0.12.13] - 2026-11-30
 

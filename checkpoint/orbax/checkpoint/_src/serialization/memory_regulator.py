@@ -21,12 +21,18 @@ from collections.abc import Iterator
 import contextlib
 import dataclasses
 import math
+import threading
 
 from absl import logging
 import humanize
 
 # CONSTANT
 _BYTES_TO_GIB = 1024.0**3
+
+# Guards `MemoryRegulator._is_regulating`, which is updated both by the threads
+# that start saves and by the threads that finish them. Shared by all
+# regulators, because a lock held by each one would make them uncopyable.
+_regulate_lock = threading.Lock()
 
 
 class MemoryProfiler(abc.ABC):
@@ -48,6 +54,17 @@ class MemoryProfiler(abc.ABC):
   Subclasses may optionally override :py:meth:`get_expected_surge_gib` to report
   anticipated temporary memory spikes (in GiB) and
   :py:meth:`get_prev_blocking_time_sec`.
+
+  When used with ``RegulatorOptions``, a save calls :py:meth:`profiler_start`
+  during its blocking phase and :py:meth:`profiler_end` once the whole save has
+  finished, usually from a background thread. Implementations must not rely on
+  both being called from the same thread.
+
+  :py:meth:`profiler_end` runs after the checkpoint is committed, so that it can
+  neither delay nor fail the commit. The measurement therefore also covers
+  finalizing the checkpoint, and an error raised by :py:meth:`profiler_end` is
+  logged instead of raised. The measurement overlaps training throughout the
+  background phase of an asynchronous save, so keep any sampling lightweight.
   """
 
   def __init__(self):
@@ -189,6 +206,10 @@ class MemoryRegulator:
   _prev_expected_surge_gib: float = dataclasses.field(init=False)
   integral_windup_limit: float = dataclasses.field(init=False)
   current_limit_bytes: int = dataclasses.field(init=False)
+  # Whether the block of a `regulate()` call is running.
+  _is_regulating: bool = dataclasses.field(
+      init=False, repr=False, compare=False
+  )
 
   def __post_init__(self):
     """Post-initialization validation and field setup."""
@@ -197,6 +218,7 @@ class MemoryRegulator:
     self._prev_expected_surge_gib = 0.0
     self.integral_windup_limit = 50.0
     self.current_limit_bytes = int(self.min_memory_limit_gib * 1024**3)
+    self._is_regulating = False
 
     if self.max_memory_limit_gib <= 0:
       raise ValueError(
@@ -401,6 +423,11 @@ class MemoryRegulator:
       with regulator.regulate() as limit_bytes:
         ...  # Save with a concurrent memory limit of `limit_bytes`.
 
+    The block may be exited from another thread than the one that entered it.
+    Blocks must not overlap: a call made while the block of a previous call is
+    still running logs a warning and yields the current limit, without stepping
+    the controller or using `profiler`, which is still measuring that block.
+
     Args:
       expected_surge_bytes: Anticipated memory surge in bytes for this save.
         When provided, overrides the profiler's `get_expected_surge_gib()`.
@@ -421,14 +448,36 @@ class MemoryRegulator:
           'The profiler of a MemoryRegulator must not also be registered with'
           ' register_memory_profiler() when using regulate().'
       )
-    if expected_surge_bytes is None:
-      limit_bytes = self.update_limit_bytes()
-    else:
-      limit_bytes = self.update_limit_bytes(
-          expected_surge_bytes=expected_surge_bytes
+    with _regulate_lock:
+      is_overlapping = self._is_regulating
+      self._is_regulating = True
+    if is_overlapping:
+      # The profiler is still measuring the previous block: stepping the
+      # controller now would act on a measurement in progress, and ending this
+      # block would stop the profiler under the previous one. Warn instead of
+      # raising: whether saves overlap can depend on timing that differs between
+      # the processes of a job.
+      logging.warning(
+          'MemoryRegulated: A save started while a previous save that shares'
+          ' its regulator is still being profiled. Keeping'
+          ' device_host_concurrent_bytes at %s and not profiling this save.'
+          ' Wait for a save to finish before starting the next one.',
+          humanize.naturalsize(self.current_limit_bytes, binary=True),
       )
-    profiler.profiler_start()
+      yield self.current_limit_bytes
+      return
     try:
-      yield limit_bytes
+      if expected_surge_bytes is None:
+        limit_bytes = self.update_limit_bytes()
+      else:
+        limit_bytes = self.update_limit_bytes(
+            expected_surge_bytes=expected_surge_bytes
+        )
+      profiler.profiler_start()
+      try:
+        yield limit_bytes
+      finally:
+        profiler.profiler_end()
     finally:
-      profiler.profiler_end()
+      with _regulate_lock:
+        self._is_regulating = False
