@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- #v1 Add the Memory Management guide covering granular wait callbacks
+  (`SerializationStatusCallback`) and dynamic memory regulation
+  (`MemoryOptions.RegulatorOptions`).
 - `ContinuousCheckpointingPolicy(deferral_save_time_percentile=...)` opts in to
   deferring opportunistic saves before each `target_interval_steps` step when
   the time left is within that percentile of recent save durations (e.g. `0.9`).
