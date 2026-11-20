@@ -619,7 +619,12 @@ class MemoryOptions(_ActiveContextGuard):
       copied on device via ``copy_device_arrays_for_async_transfer``). Child
       contexts created with ``Context(parent)`` share the regulator state;
       assign a new ``RegulatorOptions`` to change parameters. Saves that share a
-      regulator must not run concurrently.
+      regulator must not run concurrently. An asynchronous save is still running
+      until its background phase finishes, so wait for it (e.g. with
+      ``response.result()``) before starting the next save;
+      ``training.Checkpointer`` already waits for its previous save. A save that
+      starts earlier is not regulated: it logs a warning, keeps the current
+      limit and is not profiled.
     expected_surge_bytes: Optional anticipated temporary increase in memory
       consumption (in bytes) for the save operation. When used with
       ``regulator_options``, preemptively reduces the regulated limit for that
@@ -689,7 +694,8 @@ class MemoryOptions(_ActiveContextGuard):
     Attributes:
       max_memory_limit_gib: The maximum transfer limit in GiB.
       profiler: A :py:class:`MemoryProfiler` that measures peak host memory
-        during each save to provide feedback to the regulator.
+        during each save, including the background phase of asynchronous saves,
+        to provide feedback to the regulator.
       target_ratio: The fraction of total host memory to target for peak memory
         usage.
       min_memory_limit_gib: The minimum transfer limit in GiB, which is also the

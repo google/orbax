@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
+import inspect
 import time
 from typing import Any, Awaitable, Callable, Iterable
 import uuid
@@ -96,6 +98,29 @@ def add_internal_checkpointables(
   return checkpointables
 
 
+def _run_on_finalize(on_finalize: Callable[[], None] | None) -> None:
+  """Runs `on_finalize`, logging any error instead of raising it.
+
+  The callback releases resources held for the duration of a save. An error
+  raised here must not fail a save that already committed (in a multi-process
+  job, only the affected process would see the failure) or replace the error of
+  a save that failed.
+
+  Args:
+    on_finalize: The callback to run, or None to do nothing.
+  """
+  if on_finalize is None:
+    return
+  try:
+    on_finalize()
+  except Exception:  # pylint: disable=broad-exception-caught
+    logging.warning(
+        '[process=%s] Failed in on_finalize callback.',
+        multihost.process_index(),
+        exc_info=True,
+    )
+
+
 class _SaveResponse(AsyncResponse[None]):
   """:py:class:`.AsyncResponse`, result of  :py:func:`.save_async`."""
 
@@ -111,6 +136,7 @@ class _SaveResponse(AsyncResponse[None]):
       context: context_lib.Context,
       recorder: event_tracking.OperationRecorder,
       partial_save: bool = False,
+      on_finalize: Callable[[], None] | None = None,
   ):
     self._operation_id = operation_id
     self._temporary_path = temporary_path
@@ -121,6 +147,7 @@ class _SaveResponse(AsyncResponse[None]):
     self._context = context
     self._recorder = recorder
     self._partial_save = partial_save
+    self._on_finalize = on_finalize
     self._thread_runner = thread_utils.BackgroundThreadRunner[None](
         self._run_finalize_save()
     )
@@ -137,6 +164,7 @@ class _SaveResponse(AsyncResponse[None]):
       custom_metadata: tree_types.JsonType | None,
       recorder: event_tracking.OperationRecorder,
       partial_save: bool = False,
+      on_finalize: Callable[[], None] | None = None,
   ) -> _SaveResponse:
     """Creates and returns the final AsyncResponse for a save operation."""
     blocking_end_time = time.time()
@@ -162,6 +190,7 @@ class _SaveResponse(AsyncResponse[None]):
         context=context,
         recorder=recorder,
         partial_save=partial_save,
+        on_finalize=on_finalize,
     )
 
   async def _run_finalize_save(self):
@@ -172,6 +201,13 @@ class _SaveResponse(AsyncResponse[None]):
       raise
 
   async def _finalize_save(self):
+    try:
+      await self._finalize_save_impl()
+    finally:
+      # Runs last, once the save has committed or failed.
+      _run_on_finalize(self._on_finalize)
+
+  async def _finalize_save_impl(self):
     logging.info(
         '[process=%s] Creating directories on %s',
         multihost.process_index(),
@@ -260,6 +296,7 @@ async def _run_blocking_save(
     *,
     overwrite: bool,
     context: context_lib.Context,
+    regulation_stack: contextlib.ExitStack,
     partial_save: bool = False,
 ) -> Awaitable[None]:
   """Runs the synchronous portion of the save operation.
@@ -271,6 +308,8 @@ async def _run_blocking_save(
     checkpointables: A mapping from checkpointable name to checkpointable.
     overwrite: Whether to overwrite an existing checkpoint in `tmp_path`.
     context: The context to use for the save operation.
+    regulation_stack: `ExitStack` that takes ownership of memory regulation so
+      profiling stays active until the background save finishes.
     partial_save: Whether to save the checkpoint in partial mode.
 
   Returns:
@@ -307,19 +346,17 @@ async def _run_blocking_save(
 
   # Delegate to the handler to get the background awaitable.
   regulator_options = context.memory_options.regulator_options
-  if regulator_options is None:
-    return await layout.save_checkpointables(
-        path=temporary_path.path_awaiting_creation,
-        checkpointables=checkpointables,
+  if regulator_options is not None:
+    regulation_stack.enter_context(
+        regulator_options.regulator.regulate(
+            expected_surge_bytes=context.memory_options.expected_surge_bytes,
+        )
     )
 
-  with regulator_options.regulator.regulate(
-      expected_surge_bytes=context.memory_options.expected_surge_bytes,
-  ):
-    return await layout.save_checkpointables(
-        path=temporary_path.path_awaiting_creation,
-        checkpointables=checkpointables,
-    )
+  return await layout.save_checkpointables(
+      path=temporary_path.path_awaiting_creation,
+      checkpointables=checkpointables,
+  )
 
 
 def _check_directory_consistency(directory: path_types.PathLike):
@@ -508,22 +545,39 @@ def _execute_save_checkpointables(
           context, partial_save
       ),
   )
-  background_awaitable = asyncio_utils.run_sync(
-      _run_blocking_save(
-          temporary_path,
-          checkpointables,
-          overwrite=overwrite,
-          context=context,
-          partial_save=partial_save,
-      )
-  )
-  return _SaveResponse.create(
-      background_awaitable,
-      checkpointables,
-      temporary_path,
-      start_time,
-      context=context,
-      custom_metadata=custom_metadata,
-      recorder=recorder,
-      partial_save=partial_save,
-  )
+  # Holds memory regulation open until the save finishes.
+  regulation_stack = contextlib.ExitStack()
+  background_awaitable = None
+  try:
+    background_awaitable = asyncio_utils.run_sync(
+        _run_blocking_save(
+            temporary_path,
+            checkpointables,
+            overwrite=overwrite,
+            context=context,
+            partial_save=partial_save,
+            regulation_stack=regulation_stack,
+        )
+    )
+    return _SaveResponse.create(
+        background_awaitable,
+        checkpointables,
+        temporary_path,
+        start_time,
+        context=context,
+        custom_metadata=custom_metadata,
+        recorder=recorder,
+        partial_save=partial_save,
+        on_finalize=regulation_stack.close,
+    )
+  except BaseException:
+    # The background phase did not start, so memory regulation ends here.
+    _run_on_finalize(regulation_stack.close)
+    if (
+        inspect.iscoroutine(background_awaitable)
+        and inspect.getcoroutinestate(background_awaitable)
+        == inspect.CORO_CREATED
+    ):
+      # Nothing will await the background save.
+      background_awaitable.close()
+    raise

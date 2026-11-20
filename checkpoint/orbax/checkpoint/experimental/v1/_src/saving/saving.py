@@ -14,6 +14,9 @@
 
 """Defines free-function interface for saving."""
 
+from collections.abc import Iterator
+import contextlib
+
 from orbax.checkpoint._src.checkpointers import async_checkpointer
 from orbax.checkpoint._src.handlers import composite_checkpoint_handler
 from orbax.checkpoint._src.handlers import handler_registration as legacy_handler_registration
@@ -309,17 +312,19 @@ class _RegulatedAsyncCheckpointer(async_checkpointer.AsyncCheckpointer):
     super().__init__(*args, **kwargs)
     self._context = context
 
-  async def _save(self, *args, **kwargs):
+  @contextlib.contextmanager
+  def _save_lifecycle(self) -> Iterator[None]:
     regulator_options = self._context.memory_options.regulator_options
     if regulator_options is None:
-      return await super()._save(*args, **kwargs)
+      yield
+      return
 
     with regulator_options.regulator.regulate(
         expected_surge_bytes=(
             self._context.memory_options.expected_surge_bytes
         )
     ):
-      return await super()._save(*args, **kwargs)
+      yield
 
 
 def get_v0_checkpointer_and_args(
