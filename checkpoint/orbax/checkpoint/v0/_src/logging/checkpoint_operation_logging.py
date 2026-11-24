@@ -19,7 +19,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import threading
 import time
-import traceback
 import types
 from typing import Any, TypeVar
 
@@ -29,7 +28,6 @@ from orbax.checkpoint.v0._src.logging import monitoring
 from orbax.checkpoint.v0._src.multihost import multihost
 from orbax.checkpoint.v0._src.multihost import pathways
 
-_MAX_BACKTRACE_FRAMES = 5
 _MAX_SPANS = 1024  # Keeps serialized log record < 1 MiB.
 _NS_PER_SEC = 1_000_000_000
 _T = TypeVar("_T")
@@ -147,44 +145,6 @@ def _populate_storage_metadata(
     )
 
 
-def _set_completion(
-    target: _LogProto | _LogProto.Span,
-    end_time: float,
-    status: monitoring.OperationStatus | None,
-    error: BaseException | str | None,
-) -> None:
-  """Populates end_time, status, and error_info on an operation or span.
-
-  Args:
-    target: CheckpointOperation or Span message to update.
-    end_time: Completion timestamp in epoch seconds.
-    status: OperationStatus enum value, or None to default to
-      `monitoring.status_from_error(error)` on error else STATUS_SUCCESS.
-    error: Exception or error message string, or None when no error occurred.
-  """
-  target.end_time.FromNanoseconds(int(end_time * _NS_PER_SEC))
-  if status is None:
-    target.status = (
-        monitoring.status_from_error(error)
-        if error
-        else _LogProto.Status.STATUS_SUCCESS
-    )
-  else:
-    target.status = status
-  if not error:
-    return
-  target.error_info.error_message = str(error)
-  if isinstance(error, BaseException):
-    target.error_info.error_type = type(error).__name__
-    frames = traceback.extract_tb(error.__traceback__)[-_MAX_BACKTRACE_FRAMES:]
-    for frame in frames:
-      target.error_info.stack_frames.add(
-          file_name=frame.filename,
-          line_number=frame.lineno or 0,
-          function_name=frame.name,
-      )
-
-
 class OperationMetricRecorder(monitoring.MetricRecorder):
   """MetricRecorder that assembles CheckpointOperation protos."""
 
@@ -221,44 +181,80 @@ class OperationMetricRecorder(monitoring.MetricRecorder):
       self, metric_name: str, duration: float | int, **kwargs: Any
   ) -> None:
     """Records an allowlisted real-time duration metric as a span."""
-    try:
-      self._record_duration(metric_name, duration, **kwargs)
-    except Exception:  # pylint: disable=broad-exception-caught
-      logging.warning(
-          "Failed to record duration %r.", metric_name, exc_info=True
-      )
-
-  def _record_duration(
-      self, metric_name: str, duration: float | int, **kwargs: Any
-  ) -> None:
-    """Attaches an allowlisted duration metric as a span on an open op."""
     allowed_op_types = _ALLOWED_DURATION_SPANS.get(metric_name)
-    if allowed_op_types is None or duration < 0:
+    if allowed_op_types is None:
       return
-    now = time.time()
-    start_time = now - float(duration)
+    try:
+      duration_secs = float(duration)
+      if duration_secs < 0:
+        return
+      now = time.time()
+      span = monitoring.new_span(metric_name, now - duration_secs, now)
+      self._record_span(
+          span,
+          operation_id=kwargs.get("operation_id"),
+          allowed_op_types=allowed_op_types,
+      )
+    except Exception:  # pylint: disable=broad-exception-caught
+      logging.warning("Failed to record span %r.", metric_name, exc_info=True)
+
+  def record_span(
+      self,
+      span_proto: monitoring.Span,
+      *,
+      operation_id: str | None = None,
+  ) -> None:
+    """Adds an execution span to an open operation if eligible.
+
+    Args:
+      span_proto: Pre-populated `CheckpointOperation.Span` proto.
+      operation_id: Optional operation identifier to attach the span to; when
+        None, attaches to the sole open operation if exactly one is active.
+    """
+    try:
+      self._record_span(span_proto, operation_id=operation_id)
+    # Telemetry failures must never disrupt checkpoint operations.
+    except Exception:  # pylint: disable=broad-exception-caught
+      name = (
+          span_proto.name
+          if isinstance(span_proto, monitoring.Span)
+          else span_proto
+      )
+      logging.warning("Failed to record span %r.", name, exc_info=True)
+
+  def _record_span(
+      self,
+      span_proto: monitoring.Span,
+      *,
+      operation_id: str | None = None,
+      allowed_op_types: frozenset[_LogProto.OperationType] | None = None,
+  ) -> None:
+    """Attaches a timed execution span onto an open operation proto."""
+    if (
+        not span_proto.name
+        or span_proto.end_time.ToNanoseconds()
+        < span_proto.start_time.ToNanoseconds()
+    ):
+      return
     with self._lock:
       # Fall back to the sole open op when operation_id is omitted; skip when
       # multiple ops overlap to avoid cross-operation span mis-attribution.
       # TODO(b/582858125): Pass explicit operation_id via an Orbax monitoring
       # wrapper to differentiate overlapping operations.
-      op_id = kwargs.get("operation_id") or (
+      op_id = operation_id or (
           next(iter(self._operations)) if len(self._operations) == 1 else ""
       )
       op_proto = self._operations.get(op_id)
       if (
           op_proto is None
-          or op_proto.operation_type not in allowed_op_types
+          or (
+              allowed_op_types is not None
+              and op_proto.operation_type not in allowed_op_types
+          )
           or len(op_proto.spans) >= _MAX_SPANS
       ):
         return
-      span = op_proto.spans.add(
-          name=metric_name,
-          thread_name=threading.current_thread().name,
-          thread_id=threading.get_native_id(),
-      )
-      span.start_time.FromNanoseconds(int(start_time * _NS_PER_SEC))
-      _set_completion(span, now, None, None)
+      op_proto.spans.add().CopyFrom(span_proto)
 
   def record_operation(
       self,
@@ -332,7 +328,7 @@ class OperationMetricRecorder(monitoring.MetricRecorder):
         )
         return
       status, error = kwargs.get("status"), kwargs.get("error")
-      _set_completion(proto, timestamp, status, error)
+      monitoring.set_completion(proto, timestamp, status, error)
       self._emit(proto)
     else:
       logging.warning(

@@ -18,7 +18,6 @@
 import sys
 from orbax.checkpoint.v0._src.logging import checkpoint_operation_logging as _mod
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import *
-from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _MAX_BACKTRACE_FRAMES
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _MAX_SPANS
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _NS_PER_SEC
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _T
@@ -30,6 +29,5 @@ from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _safe_
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _detect_runtime
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _get_runtime_metadata
 from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _populate_storage_metadata
-from orbax.checkpoint.v0._src.logging.checkpoint_operation_logging import _set_completion
 
 sys.modules[__name__] = _mod

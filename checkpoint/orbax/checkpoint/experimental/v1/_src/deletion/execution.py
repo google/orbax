@@ -182,6 +182,7 @@ def start(
     await synchronization.synchronize_next_operation_id(
         prefix=opts.barrier_sync_key_prefix,
         processes=opts.active_processes,
+        primary_host=opts.primary_host,
     )
     operation_id = synchronization.get_operation_id()
     # Only the primary publishes its plan. UUIDs avoid trash collisions across

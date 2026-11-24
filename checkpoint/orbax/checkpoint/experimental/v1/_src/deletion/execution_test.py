@@ -32,6 +32,7 @@ class ExecutionTest(parameterized.TestCase):
   def test_uses_shared_runner_and_barriers(self, primary, absent):
     context = context_lib.Context()
     context.multiprocessing_options.barrier_sync_key_prefix = 'run'
+    context.multiprocessing_options.primary_host = 2
     plan = None if absent else execution._Plan(epath.Path('/checkpoint'), None)
     events = []
 
@@ -43,7 +44,7 @@ class ExecutionTest(parameterized.TestCase):
             synchronization,
             'synchronize_next_operation_id',
             new_callable=mock.AsyncMock,
-        ),
+        ) as sync_op_id,
         mock.patch.object(multihost, 'is_primary_host', return_value=primary),
         mock.patch.object(multihost, 'sync_global_processes', side_effect=sync),
         mock.patch.object(execution, '_prepare', return_value=plan),
@@ -64,6 +65,9 @@ class ExecutionTest(parameterized.TestCase):
         )
       self.assertIsInstance(response, thread_utils.BackgroundThreadRunner)
       self.assertIs(response.result(), not absent)
+    sync_op_id.assert_awaited_once_with(
+        prefix='run', processes=None, primary_host=2
+    )
     expected = ['run_delete:prepare']
     if primary:
       expected.append('publish')

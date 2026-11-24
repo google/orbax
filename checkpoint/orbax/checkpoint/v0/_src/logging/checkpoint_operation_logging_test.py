@@ -56,6 +56,9 @@ class _FailingRecorder(checkpoint_operation_logging.OperationMetricRecorder):
   def record_operation(self, *unused_args: Any, **unused_kwargs: Any) -> None:
     raise RuntimeError("recorder boom")
 
+  def record_span(self, *unused_args: Any, **unused_kwargs: Any) -> None:
+    raise RuntimeError("span boom")
+
 
 class OperationMetricRecorderTest(parameterized.TestCase):
 
@@ -317,10 +320,146 @@ class OperationMetricRecorderTest(parameterized.TestCase):
   def test_internal_exception_isolation(self):
     with self.assertLogs(level="WARNING") as logs:
       self.recorder.record_operation(_BEGIN, "op-x", _SAVE, 1.0, step="bad")
+      self.recorder.record_span(cast(Any, "bad"))
       self.recorder.record_duration(_SPAN, cast(Any, "bad"))
     log_text = "\n".join(logs.output)
     self.assertIn("Failed to record operation 'op-x'", log_text)
-    self.assertIn(f"Failed to record duration {_SPAN!r}", log_text)
+    self.assertIn("Failed to record span 'bad'", log_text)
+    self.assertIn(f"Failed to record span {_SPAN!r}", log_text)
+
+  def test_span_api(self):
+    self.enter_context(mock.patch.object(monitoring, "_recorders", []))
+    monitoring.initialize(self.recorder)
+    monitoring.record_operation(_BEGIN, "op", _SAVE)
+    monitoring.record_operation(_BEGIN, "op-other", _SAVE)
+
+    monitoring.record_span("", 100.0, 102.0, operation_id="op")
+    monitoring.record_span("inverted", 100.0, 99.0, operation_id="op")
+    with monitoring.span("outer", operation_id="op") as outer:
+      with monitoring.span("inner", shard=3, omitted=None):
+        pass
+      with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        worker_tid = pool.submit(
+            self._run_worker_span, outer.span_id, "op"
+        ).result()
+      monitoring.record_span("explicit", 100.1, 101.1, tag="fast")
+    with self.recorder.span("recorder_ctx", operation_id="op"):
+      pass
+
+    monitoring.record_operation(_END, "op", _SAVE)
+    monitoring.record_operation(_END, "op-other", _SAVE)
+    self.assertEmpty(self.records[1].spans)  # Routed to "op", not "op-other".
+
+    by_name = {s.name: s for s in self.records[0].spans}
+    self.assertCountEqual(
+        by_name, ("inner", "worker", "explicit", "outer", "recorder_ctx")
+    )
+    self.assertGreater(outer.span_id, 0)
+    self.assertLen({s.span_id for s in by_name.values()}, 5)
+    cur = threading.current_thread()
+    self.assertEqual(
+        (outer.parent_span_id, outer.thread_name, outer.thread_id),
+        (0, cur.name, cur.native_id),
+    )
+    self.assertEqual(
+        (by_name["inner"].parent_span_id, dict(by_name["inner"].attributes)),
+        (outer.span_id, {"shard": "3"}),
+    )
+    self.assertEqual(
+        (by_name["worker"].parent_span_id, by_name["worker"].thread_id),
+        (outer.span_id, worker_tid),
+    )
+    explicit = by_name["explicit"]
+    self.assertEqual(
+        (
+            explicit.parent_span_id,
+            explicit.start_time.ToNanoseconds(),
+            explicit.end_time.ToNanoseconds(),
+            dict(explicit.attributes),
+        ),
+        (outer.span_id, 100_100_000_000, 101_100_000_000, {"tag": "fast"}),
+    )
+
+  def _run_worker_span(self, parent_span_id: int, operation_id: str) -> int:
+    with monitoring.span(
+        "worker", operation_id=operation_id, parent_span_id=parent_span_id
+    ):
+      return threading.current_thread().native_id or 0
+
+  def test_span_decorators_and_error_origin(self):
+    self.enter_context(mock.patch.object(monitoring, "_recorders", []))
+    monitoring.initialize(self.recorder)
+
+    @monitoring.span("sync_fn")
+    def _sync_work() -> str:
+      return "ok"
+
+    @monitoring.span("async_fn")
+    async def _async_work() -> str:
+      async def _child() -> None:
+        await asyncio.sleep(0)
+        with monitoring.span("task_child"):
+          pass
+
+      await asyncio.create_task(_child())
+      return "async_ok"
+
+    monitoring.record_operation(_BEGIN, "op", _SAVE)
+    self.assertEqual((_sync_work(), _sync_work()), ("ok", "ok"))
+    self.assertEqual(asyncio.run(_async_work()), "async_ok")
+    with self.assertRaisesRegex(TimeoutError, "slow"):
+      with monitoring.span("outer_err"):
+        with monitoring.span("inner_err"):
+          raise TimeoutError("slow")
+    with self.assertRaisesRegex(RuntimeError, "wrapped"):
+      with monitoring.span("outer_new"):
+        try:
+          with monitoring.span("inner_caught"):
+            raise ValueError("orig")
+        except ValueError as err:
+          raise RuntimeError("wrapped") from err
+    monitoring.record_operation(_END, "op", _SAVE)
+
+    spans = self.records[0].spans
+    self.assertEqual(
+        [
+            (s.name, s.status, s.error_info.error_type, s.is_error_origin)
+            for s in spans
+        ],
+        [
+            ("sync_fn", _STATUS.STATUS_SUCCESS, "", False),
+            ("sync_fn", _STATUS.STATUS_SUCCESS, "", False),
+            ("task_child", _STATUS.STATUS_SUCCESS, "", False),
+            ("async_fn", _STATUS.STATUS_SUCCESS, "", False),
+            ("inner_err", _STATUS.STATUS_TIMED_OUT, "TimeoutError", True),
+            ("outer_err", _STATUS.STATUS_TIMED_OUT, "TimeoutError", False),
+            ("inner_caught", _STATUS.STATUS_FAILURE, "ValueError", True),
+            ("outer_new", _STATUS.STATUS_FAILURE, "RuntimeError", True),
+        ],
+    )
+    self.assertNotEqual(spans[0].span_id, spans[1].span_id)
+    self.assertEqual(spans[2].parent_span_id, spans[3].span_id)
+
+  def test_default_record_span_forwards_only_clean_spans(self):
+    recorder = mock.create_autospec(monitoring.MetricRecorder, instance=True)
+    record_span = monitoring.MetricRecorder.record_span
+    record_span(
+        recorder,
+        monitoring.new_span("clean", 10.0, 12.5, attributes={"tag": "x"}),
+        operation_id="op-1",
+    )
+    record_span(recorder, monitoring.new_span("", 10.0, 12.0))
+    record_span(recorder, monitoring.new_span("inverted", 12.0, 10.0))
+    record_span(
+        recorder, monitoring.new_span("err", 10.0, 11.0, error=RuntimeError())
+    )
+    record_span(
+        recorder,
+        monitoring.new_span(
+            "cancel", 10.0, 11.0, status=_STATUS.STATUS_CANCELLED
+        ),
+    )
+    recorder.record_duration.assert_called_once_with("clean", 2.5)
 
   def test_dispatch_isolates_failing_recorder(self):
     self.enter_context(mock.patch.object(monitoring, "_recorders", []))
@@ -328,9 +467,16 @@ class OperationMetricRecorderTest(parameterized.TestCase):
     monitoring.initialize(self.recorder)
     with self.assertLogs(level="WARNING") as logs:
       monitoring.record_operation(_BEGIN, "op-ok", _SAVE)
+      # Caller-supplied `status`/`error` go to attributes, not span outcome.
+      with monitoring.span("dispatched", status="ignored", error="ignored"):
+        pass
+      with _FailingRecorder().span("direct"):
+        pass
       monitoring.record_operation(_END, "op-ok", _SAVE)
     log_text = "\n".join(logs.output)
     self.assertIn("_FailingRecorder failed to record operation op-ok", log_text)
+    self.assertIn("_FailingRecorder failed to record span dispatched", log_text)
+    self.assertIn("Failed to record span direct", log_text)
     self.assertLen(self.records, 1)
     record = self.records[0]
     self.assertEqual(
@@ -338,6 +484,14 @@ class OperationMetricRecorderTest(parameterized.TestCase):
         ("op-ok", _STATUS.STATUS_SUCCESS, False),
     )
     self.assertGreater(record.start_time.ToNanoseconds(), 0)  # Defaults to now.
+    self.assertEqual(
+        [(s.name, s.status, dict(s.attributes)) for s in record.spans],
+        [(
+            "dispatched",
+            _STATUS.STATUS_SUCCESS,
+            {"status": "ignored", "error": "ignored"},
+        )],
+    )
 
   @parameterized.parameters(
       (asyncio.CancelledError(), _STATUS.STATUS_CANCELLED),
