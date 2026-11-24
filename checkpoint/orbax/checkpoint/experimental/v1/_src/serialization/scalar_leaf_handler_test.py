@@ -111,6 +111,7 @@ class ScalarLeafHandlerTest(
     parent_dir = epath.Path(
         self.create_tempdir(f'tmp_{self._testMethodName}').full_path
     )
+    test_utils.sync_global_processes(f'{self._testMethodName}_create_tempdir')
 
     context = context_lib.Context()
     context.array.saving.use_ocdbt = use_ocdbt
@@ -193,6 +194,7 @@ class ScalarLeafHandlerTest(
   async def test_metadata(self):
     # make unit with different tests
     parent_dir = epath.Path(self.create_tempdir('test_metadata').full_path)
+    test_utils.sync_global_processes(f'{self._testMethodName}_create_tempdir')
 
     with context_lib.get_context() as context:
 
