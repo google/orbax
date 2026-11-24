@@ -85,6 +85,10 @@ class OrbaxLayoutCompositeTest(parameterized.TestCase):
     # Baz is registered globally, while the others are not.
     registration.register_handler(BazHandler)
 
+  def tearDown(self):
+    super().tearDown()
+    test_utils.sync_global_processes('CompositeHandlerTest:tearDown')
+
   def save(
       self,
       layout: OrbaxLayout,
