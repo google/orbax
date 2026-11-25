@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SerializationStatusCallback.key_priority` may now return `None` to abstain
+  from assigning a priority; the parameter is then transferred with
+  `TransferPriority.SYNCHRONOUS`.
 - `ContinuousCheckpointingPolicy(deferral_save_time_percentile=...)` opts in to
   deferring opportunistic saves before each `target_interval_steps` step when
   the time left is within that percentile of recent save durations (e.g. `0.9`).

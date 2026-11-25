@@ -1196,15 +1196,19 @@ def _partition_arrays_by_priority(
     return list(zip(arrays, infos, args)), prioritized_async, deprioritized
 
   for info, arg, value in zip(infos, args, arrays):
-    prioritization = callback.key_priority(info.keypath)  # pyrefly: ignore[bad-argument-type]
+    prioritization = types.validate_transfer_priority(
+        callback.key_priority(info.keypath),  # pyrefly: ignore[bad-argument-type]
+        keypath=info.keypath,
+    )
+    if prioritization is None:
+      # The callback abstains: transfer synchronously, which is always safe.
+      prioritization = types.TransferPriority.SYNCHRONOUS
     if prioritization == types.TransferPriority.SYNCHRONOUS:
       prioritized.append((value, info, arg))
     elif prioritization == types.TransferPriority.ASYNCHRONOUS_PRIORITIZED:
       prioritized_async.append((value, info, arg))
     elif prioritization == types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED:
       deprioritized.append((value, info, arg))
-    elif prioritization == types.TransferPriority.UNKNOWN:
-      raise ValueError(f'Prioritization is unknown for key {info.keypath}.')
 
   return prioritized, prioritized_async, deprioritized
 
