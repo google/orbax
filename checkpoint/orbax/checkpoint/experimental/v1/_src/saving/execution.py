@@ -109,7 +109,7 @@ class _SaveResponse(AsyncResponse[None]):
       start_time: float,
       custom_metadata: tree_types.JsonType | None,
       context: context_lib.Context,
-      async_origin: bool,
+      recorder: event_tracking.OperationRecorder,
       partial_save: bool = False,
   ):
     self._operation_id = operation_id
@@ -119,10 +119,10 @@ class _SaveResponse(AsyncResponse[None]):
     self._start_time = start_time
     self._custom_metadata = custom_metadata
     self._context = context
-    self._async_origin = async_origin
+    self._recorder = recorder
     self._partial_save = partial_save
     self._thread_runner = thread_utils.BackgroundThreadRunner[None](
-        self._finalize_save()
+        self._run_finalize_save()
     )
 
   @classmethod
@@ -135,16 +135,12 @@ class _SaveResponse(AsyncResponse[None]):
       *,
       context: context_lib.Context,
       custom_metadata: tree_types.JsonType | None,
-      async_origin: bool,
+      recorder: event_tracking.OperationRecorder,
       partial_save: bool = False,
   ) -> _SaveResponse:
     """Creates and returns the final AsyncResponse for a save operation."""
     blocking_end_time = time.time()
-    event_tracking.OperationRecorder(
-        temporary_path.temporary_path.get_final(),
-        operation_type=event_tracking.OperationType.SAVE,
-        async_origin=async_origin,
-    ).record_blocking_completion(
+    recorder.record_blocking_completion(
         blocking_end_time - start_time,
         blocking_end_time,
     )
@@ -164,9 +160,16 @@ class _SaveResponse(AsyncResponse[None]):
         start_time=start_time,
         custom_metadata=custom_metadata,
         context=context,
-        async_origin=async_origin,
+        recorder=recorder,
         partial_save=partial_save,
     )
+
+  async def _run_finalize_save(self):
+    try:
+      await self._finalize_save()
+    except BaseException as e:
+      self._recorder.record_failure(e)
+      raise
 
   async def _finalize_save(self):
     logging.info(
@@ -231,17 +234,15 @@ class _SaveResponse(AsyncResponse[None]):
     await multihost.sync_global_processes(
         multihost.unique_barrier_key(
             'save_checkpointables_async:finalize',
-            prefix=self._context.multiprocessing_options.barrier_sync_key_prefix,
+            prefix=(
+                self._context.multiprocessing_options.barrier_sync_key_prefix
+            ),
         ),
         operation_id=self._operation_id,
         processes=self._context.multiprocessing_options.active_processes,
     )
     total_duration_secs = time.time() - self._start_time
-    event_tracking.OperationRecorder(
-        self._temporary_path.temporary_path.get_final(),
-        operation_type=event_tracking.OperationType.SAVE,
-        async_origin=self._async_origin,
-    ).record_completion(total_duration_secs)
+    self._recorder.record_completion(total_duration_secs)
 
   def result(self, timeout: float | None = None) -> None:
     return self._thread_runner.result(timeout=timeout)
@@ -418,11 +419,6 @@ def save_checkpointables_impl(
   """See caller docstrings."""
   validation.validate_save_checkpointables(checkpointables)
   start_time = time.time()
-  event_tracking.OperationRecorder(
-      path,  # pyrefly: ignore[bad-argument-type]
-      operation_type=event_tracking.OperationType.SAVE,
-      async_origin=async_origin,
-  ).record_start(start_time)
   context = context_lib.get_context()
   # Ensure the operation ID is incremented as soon as possible. This must be
   # done uniquely for each save operation.
@@ -432,7 +428,43 @@ def save_checkpointables_impl(
           processes=context.multiprocessing_options.active_processes,
       )
   )
+  recorder = event_tracking.OperationRecorder(
+      # path_types.PathLike is not narrowed to epath.PathLike by pyrefly.
+      path,  # pyrefly: ignore[bad-argument-type]
+      operation_type=event_tracking.OperationType.SAVE,
+      async_origin=async_origin,
+      operation_id=synchronization.get_operation_id(),
+      partial_save=partial_save,
+  )
+  recorder.record_start(start_time)
+  try:
+    return _execute_save_checkpointables(
+        path,
+        checkpointables,
+        start_time=start_time,
+        context=context,
+        overwrite=overwrite,
+        custom_metadata=custom_metadata,
+        recorder=recorder,
+        partial_save=partial_save,
+    )
+  except BaseException as e:
+    recorder.record_failure(e)
+    raise
 
+
+def _execute_save_checkpointables(
+    path: path_types.PathLike,
+    checkpointables: dict[str, Any],
+    *,
+    start_time: float,
+    context: context_lib.Context,
+    overwrite: bool,
+    custom_metadata: tree_types.JsonType | None,
+    recorder: event_tracking.OperationRecorder,
+    partial_save: bool = False,
+) -> async_types.AsyncResponse[None]:
+  """See `save_checkpointables_impl` docstring."""
   path = context.file_options.path_class(path)
   _check_directory_consistency(path)
   # Prevent internal mutation from affecting the caller.
@@ -469,6 +501,6 @@ def save_checkpointables_impl(
       start_time,
       context=context,
       custom_metadata=custom_metadata,
-      async_origin=async_origin,
+      recorder=recorder,
       partial_save=partial_save,
   )
