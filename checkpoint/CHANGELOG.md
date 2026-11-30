@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.13] - 2026-11-30
+
 ### Added
 
 - #v1 Export `MemoryProfiler`, `SerializationStatusCallback`, and
@@ -24,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NotImplementedError`: the primary host creates the root directory and only
   the active processes sync. It raises `ValueError` if `active_processes` is
   empty or excludes `primary_host`.
+- Minimum `protobuf` dependency is now `>= 6.33.5`, required by generated
+  code from edition-2024 `checkpoint_operation.proto`.
 
 ### Fixed
 

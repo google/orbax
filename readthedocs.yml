@@ -23,8 +23,7 @@ build:
     - protobuf-compiler
   jobs:
     pre_install:
-      - protoc --version; echo "Compiling Protocol Buffers in yml file. The current directory is:"; pwd; cd ./model/ ; pwd; ls -aR; find . -name "*.proto"; protoc --experimental_allow_proto3_optional -I=. --python_out=. $(find . -name "*.proto"); ls -aR
-      - echo "Compiling Protocol Buffers in yml file. The current directory is:"; pwd; cd ./export/ ; pwd; ls -aR; find . -name "*.proto"; protoc --experimental_allow_proto3_optional -I=. --python_out=. $(find . -name "*.proto"); ls -aR
+      - protoc --version; echo "Compiling Protocol Buffers in yml file. The current directory is:"; pwd; cd ./export/ && pwd && find . -name "*.proto" && protoc --experimental_allow_proto3_optional -I=. --python_out=. $(find . -name "*.proto")
 
 sphinx:
   builder: html
