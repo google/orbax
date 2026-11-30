@@ -1476,7 +1476,13 @@ class ArrayHandlerCallbackTest(
         leaves[0].sharding, leaves[0].shape
     )
     self.assertGreaterEqual(num_replicas, 4)
-    arrays = [leaves[0] for _ in range(4)]
+    host_arr = jax.device_put(
+        leaves[0], leaves[0].sharding.with_memory_kind('pinned_host')
+    )
+    # Mix device arrays (restricted on device to their single replica, so worker
+    # replica_id becomes 0 on the 1-replica sub-mesh) and pinned_host arrays
+    # (kept on the full mesh with their balanced replica_id).
+    arrays = [leaves[0], host_arr, leaves[0], host_arr]
     infos = [
         get_param_info(f'a_{i}', directory).replace(
             keypath=(
@@ -1497,9 +1503,14 @@ class ArrayHandlerCallbackTest(
       for f in futures:
         f.result()
 
-    # The 2 prioritized arrays are dispatched together with replica_ids [0, 1],
-    # followed by the 2 deprioritized batches with [2] and [3].
-    self.assertEqual(dispatched_replica_ids, [[0, 1], [2], [3]])
+    # Balanced replica assignments before on-device restriction are
+    # [0, 1, 2, 3]. a_0 and a_2 (device) are restricted to 1-replica sub-meshes
+    # (worker replica_ids [0]), while a_1 and a_3 (pinned_host) retain
+    # replica_ids [1] and [3] on the full mesh. Because a_0 (1-device sub-mesh)
+    # and a_1 (full mesh) have different device sets, the prioritized batch is
+    # dispatched in 2 groups ([0] and [1]), followed by the 2 deprioritized
+    # batches ([0] and [3]).
+    self.assertEqual(dispatched_replica_ids, [[0], [1], [0], [3]])
 
   async def test_balance_arrays_across_batches_replica_parallel(self):
     cb = self.TestCallback(types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED)
@@ -1761,6 +1772,31 @@ class CopyDeviceArraysForAsyncTransferTest(
         f.result()
     return transfers
 
+  def _make_mock_dispatcher(self) -> mock.MagicMock:
+    """Returns a dispatcher that leaves arrays as they are and runs nothing."""
+    mock_dispatcher = mock.create_autospec(dispatchers.Dispatcher)
+    mock_dispatcher.device_to_host.side_effect = lambda x: x
+    mock_dispatcher.dispatch.return_value = jnp.array([1.0])
+    return mock_dispatcher
+
+  def _make_arrays_on_two_replicas(
+      self, axis_types: tuple[jax.sharding.AxisType, ...] | None = None
+  ) -> tuple[jax.sharding.Mesh, list[jax.Array]]:
+    """Returns a mesh of 2 replicas and two arrays replicated across them."""
+    num_data = jax.device_count() // 2
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()).reshape((2, num_data)),
+        ('replica', 'data'),
+        axis_types=axis_types,
+    )
+    spec = jax.sharding.PartitionSpec(None, 'data')
+    data = np.arange(4 * num_data, dtype=np.float32).reshape((4, num_data))
+    arrays = [
+        test_utils.create_sharded_array(data, mesh, spec),
+        test_utils.create_sharded_array(data + 100, mesh, spec),
+    ]
+    return mesh, arrays
+
   async def test_transfers_originals_synchronously_by_default(self):
     self.assertEqual(
         await self._serialize_and_record_transfers(),
@@ -1878,6 +1914,284 @@ class CopyDeviceArraysForAsyncTransferTest(
         mock_dispatcher.dispatch.call_args.kwargs['input_arrays'],
         arrays_on_host,
     )
+
+  @parameterized.parameters(False, True)
+  async def test_dispatcher_selects_single_replicas_when_balanced(
+      self, copy_device_arrays_for_async_transfer: bool
+  ):
+    mesh, arrays = self._make_arrays_on_two_replicas()
+    num_data = mesh.shape['data']
+    infos = [
+        self._get_param_info(
+            f'a{i}',
+            copy_device_arrays_for_async_transfer=(
+                copy_device_arrays_for_async_transfer
+            ),
+        )
+        for i in range(len(arrays))
+    ]
+    mock_dispatcher = self._make_mock_dispatcher()
+
+    handler = type_handlers.ArrayHandler(
+        dispatcher=mock_dispatcher,
+        use_replica_parallel=False,
+        balance_arrays_across_replicas=True,
+    )
+    with mock.patch.object(jnp, 'copy', wraps=jnp.copy) as mock_copy:
+      futures = await handler.serialize(arrays, infos)
+      for f in futures:
+        f.result()
+
+    self.assertEqual(
+        mock_copy.call_count,
+        len(arrays) if copy_device_arrays_for_async_transfer else 0,
+    )
+    if copy_device_arrays_for_async_transfer:
+      for call in mock_copy.call_args_list:
+        copied_arr = call.args[0]
+        self.assertLen(copied_arr.sharding.device_set, num_data)
+
+    self.assertEqual(mock_dispatcher.device_to_host.call_count, 1)
+    (transferred,), _ = mock_dispatcher.device_to_host.call_args
+    self.assertLen(transferred, 2)
+    self.assertEqual(
+        transferred[0].sharding.device_set,
+        set(mesh.devices[0].flatten()),
+    )
+    self.assertEqual(
+        transferred[1].sharding.device_set,
+        set(mesh.devices[1].flatten()),
+    )
+    # The two arrays are on disjoint replica device sets, so they are
+    # dispatched in two separate groups.
+    self.assertEqual(mock_dispatcher.dispatch.call_count, 2)
+    # A worker primary host is only elected for dispatchers that run the save
+    # on the TPU workers of a single controller, which this one does not.
+    for call in mock_dispatcher.dispatch.call_args_list:
+      self.assertEqual(call.kwargs['func_kwargs']['primary_host'], 0)
+
+  async def test_dispatcher_keeps_worker_array_metadata_when_no_replica_selected(
+      self,
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    arr = jax.device_put(
+        np.arange(jax.device_count(), dtype=np.float32), sharding
+    )
+    info = self._get_param_info('a0')
+    store = array_metadata_store_lib.Store(primary_host=1)
+    mock_dispatcher = self._make_mock_dispatcher()
+
+    handler = type_handlers.ArrayHandler(
+        dispatcher=mock_dispatcher,
+        primary_host=1,
+        use_replica_parallel=False,
+        balance_arrays_across_replicas=True,
+        array_metadata_store=store,
+    )
+    futures = await handler.serialize([arr], [info])
+    for f in futures:
+      f.result()
+
+    self.assertEqual(mock_dispatcher.dispatch.call_count, 1)
+    func_kwargs = mock_dispatcher.dispatch.call_args.kwargs['func_kwargs']
+    self.assertEqual(func_kwargs['replica_ids'], [0])
+    self.assertEqual(func_kwargs['primary_host'], 1)
+    self.assertIs(func_kwargs['array_metadata_store'], store)
+
+  @parameterized.parameters(
+      jax.sharding.AxisType.Auto,
+      jax.sharding.AxisType.Explicit,
+  )
+  async def test_dispatcher_selects_single_replicas_when_balanced_with_active_mesh(
+      self, axis_type: jax.sharding.AxisType
+  ):
+    mesh, arrays = self._make_arrays_on_two_replicas(
+        axis_types=(axis_type, axis_type)
+    )
+    num_data = mesh.shape['data']
+    infos = [
+        self._get_param_info(
+            f'a{i}', copy_device_arrays_for_async_transfer=True
+        )
+        for i in range(len(arrays))
+    ]
+    mock_dispatcher = self._make_mock_dispatcher()
+
+    handler = type_handlers.ArrayHandler(
+        dispatcher=mock_dispatcher,
+        use_replica_parallel=False,
+        balance_arrays_across_replicas=True,
+    )
+    with jax.set_mesh(mesh):
+      with mock.patch.object(jnp, 'copy', wraps=jnp.copy) as mock_copy:
+        futures = await handler.serialize(arrays, infos)
+        for f in futures:
+          f.result()
+      self.assertEqual(jax.sharding.get_mesh(), mesh)
+
+    self.assertLen(mock_copy.call_args_list, len(arrays))
+    for call in mock_copy.call_args_list:
+      self.assertLen(call.args[0].sharding.device_set, num_data)
+    self.assertEqual(mock_dispatcher.device_to_host.call_count, 1)
+    self.assertEqual(mock_dispatcher.dispatch.call_count, 2)
+
+  @parameterized.parameters(None, 0, 1)
+  async def test_dispatcher_writes_array_metadata_on_controller_when_balanced(
+      self,
+      store_primary_host: int | None,
+  ):
+    num_data = jax.device_count() // 2
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()).reshape((2, num_data)),
+        ('replica', 'data'),
+    )
+    sharded_spec = jax.sharding.PartitionSpec(None, 'data')
+    replicated_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec()
+    )
+    dev_arr_0 = test_utils.create_sharded_array(
+        np.arange(4 * num_data, dtype=np.float32).reshape((4, num_data)),
+        mesh,
+        sharded_spec,
+    )
+    dev_arr_1 = test_utils.create_sharded_array(
+        np.arange(2 * num_data, dtype=np.float32).reshape((2, num_data)) + 10,
+        mesh,
+        sharded_spec,
+    )
+    prng_key = jax.random.key(jnp.array(7, device=replicated_sharding))
+    pinned_arr = jax.device_put(
+        dev_arr_0, dev_arr_0.sharding.with_memory_kind('pinned_host')
+    )
+    values = [dev_arr_0, dev_arr_1, prng_key, pinned_arr]
+
+    bal_dir = self.directory / f'balanced_with_store_{store_primary_host}'
+    ref_dir = self.directory / f'reference_with_store_{store_primary_host}'
+    bal_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    bal_infos = [
+        get_param_info(f'p{i}', bal_dir).replace(
+            keypath=(jax.tree_util.DictKey(f'p{i}'),)
+        )
+        for i in range(len(values))
+    ]
+    ref_infos = [
+        get_param_info(f'p{i}', ref_dir).replace(
+            keypath=(jax.tree_util.DictKey(f'p{i}'),)
+        )
+        for i in range(len(values))
+    ]
+    for info in [*bal_infos, *ref_infos]:
+      (info.parent_dir / info.name).mkdir(parents=True, exist_ok=True)
+
+    # Workers receive `array_metadata_store=None` when single-replica selection
+    # is active, so the controller must create `array_metadatas/` itself even
+    # when `store_primary_host` is non-zero (e.g. `1`). Otherwise its write
+    # times out waiting for the primary host to create the directory.
+    bal_store = array_metadata_store_lib.Store(
+        primary_host=store_primary_host, write_timeout_secs=10
+    )
+    ref_store = array_metadata_store_lib.Store(primary_host=None)
+    mock_dispatcher = self._make_mock_dispatcher()
+
+    bal_handler = type_handlers.ArrayHandler(
+        dispatcher=mock_dispatcher,
+        primary_host=store_primary_host,
+        use_replica_parallel=False,
+        balance_arrays_across_replicas=True,
+        array_metadata_store=bal_store,
+    )
+    futures = await bal_handler.serialize(values, bal_infos)
+    for f in futures:
+      f.result()
+
+    self.assertGreaterEqual(mock_dispatcher.dispatch.call_count, 2)
+    for call in mock_dispatcher.dispatch.call_args_list:
+      self.assertIsNone(call.kwargs['func_kwargs']['array_metadata_store'])
+
+    ref_handler = type_handlers.ArrayHandler(
+        use_replica_parallel=False,
+        balance_arrays_across_replicas=False,
+        array_metadata_store=ref_store,
+    )
+    ref_futures = await ref_handler.serialize(values, ref_infos)
+    for f in ref_futures:
+      f.result()
+
+    proc_idx = multihost.process_index()
+    bal_metadatas = await bal_store.read(bal_dir, process_index=proc_idx)
+    ref_metadatas = await ref_store.read(ref_dir, process_index=proc_idx)
+    self.assertIsNotNone(bal_metadatas)
+    self.assertIsNotNone(ref_metadatas)
+    assert isinstance(bal_metadatas, list)
+    assert isinstance(ref_metadatas, list)
+    self.assertLen(bal_metadatas, len(values))
+    self.assertIsNotNone(bal_metadatas[2].ext_metadata)
+    self.assertEqual(
+        [
+            (m.param_name, m.write_shape, m.chunk_shape, m.ext_metadata)
+            for m in bal_metadatas
+        ],
+        [
+            (m.param_name, m.write_shape, m.chunk_shape, m.ext_metadata)
+            for m in ref_metadatas
+        ],
+    )
+
+  def test_group_by_device_list(self):
+    devices = jax.devices()[:2]
+    d0 = devices[0]
+    mesh_fwd = jax.sharding.Mesh(np.asarray(devices), ('x',))
+    mesh_rev = jax.sharding.Mesh(np.asarray(list(reversed(devices))), ('x',))
+    mesh_single = jax.sharding.Mesh(np.asarray([d0]), ('x',))
+    arr_fwd = jax.device_put(
+        np.arange(4, dtype=np.float32),
+        jax.sharding.NamedSharding(mesh_fwd, jax.sharding.PartitionSpec('x')),
+    )
+    arr_rev = jax.device_put(
+        np.arange(4, dtype=np.float32),
+        jax.sharding.NamedSharding(mesh_rev, jax.sharding.PartitionSpec('x')),
+    )
+    arr_mesh_d0 = jax.device_put(
+        np.arange(4, dtype=np.float32),
+        jax.sharding.NamedSharding(
+            mesh_single, jax.sharding.PartitionSpec('x')
+        ),
+    )
+    arr_single_d0 = jax.device_put(
+        np.arange(4, dtype=np.float32), make_single_device_sharding(d0)
+    )
+
+    infos = tuple(self._get_param_info(f'p{i}') for i in range(2))
+    args = (SaveArgs(), SaveArgs())
+
+    # Single group returns the original sequences without copying.
+    single_arrays = (arr_fwd, arr_fwd)
+    single_rids = (0, 0)
+    single_groups = jax_array_handlers._group_by_device_list(
+        infos, args, single_arrays, single_rids
+    )
+    self.assertLen(single_groups, 1)
+    self.assertIs(single_groups[0][0], infos)
+    self.assertIs(single_groups[0][1], args)
+    self.assertIs(single_groups[0][2], single_arrays)
+    self.assertIs(single_groups[0][3], single_rids)
+
+    # Same device set in different mesh orders splits into separate groups.
+    split_groups = jax_array_handlers._group_by_device_list(
+        infos, args, [arr_fwd, arr_rev], [0, 1]
+    )
+    self.assertLen(split_groups, 2)
+    self.assertEqual([g[3] for g in split_groups], [[0], [1]])
+
+    # SingleDeviceSharding and a 1-device Mesh over the same device share a
+    # group.
+    merged_groups = jax_array_handlers._group_by_device_list(
+        infos, args, [arr_mesh_d0, arr_single_d0], [0, 0]
+    )
+    self.assertLen(merged_groups, 1)
+    self.assertLen(merged_groups[0][2], 2)
 
 
 class PlaceholderHandlerTest(
