@@ -237,3 +237,26 @@ def composite_name_format(
       NameFormat appearing earlier in the sequence is preferred.
   """
   return _CompositeNameFormat(write_name_format, read_name_formats)
+
+
+def find_latest(
+    base_path: epath.PathLike,
+    step_name_format: NameFormat[CheckpointMetadata[None]] | None = None,
+) -> CheckpointMetadata[None] | None:
+  """Returns metadata for the latest committed step under `base_path`, or None.
+
+  NOTE: Ignores uncommitted checkpoints.
+
+  Args:
+    base_path: Root path under which step folders are placed.
+    step_name_format: Optional `NameFormat` used to query step folders. Defaults
+      to `standard_name_format()`.
+  """
+  name_format = (
+      standard_name_format() if step_name_format is None else step_name_format
+  )
+  return max(
+      name_format.find_all(base_path),
+      key=lambda metadata: metadata.step,
+      default=None,
+  )
