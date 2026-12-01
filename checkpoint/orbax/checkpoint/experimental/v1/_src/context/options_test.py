@@ -458,6 +458,13 @@ class MemoryOptionsTest(parameterized.TestCase):
     handler = registration.get_array_handler(ctx)
     self.assertEqual(handler._callback, callback)
 
+    # Assert a sequence of callbacks propagates cleanly without a wrapper.
+    callback2 = DummyCallback()
+    ctx_multi = context_lib.Context()
+    ctx_multi.memory.serialization_status_callback = [callback, callback2]
+    handler_multi = registration.get_array_handler(ctx_multi)
+    self.assertEqual(handler_multi._callbacks, (callback, callback2))
+
 
 if __name__ == '__main__':
   absltest.main()

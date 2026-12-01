@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import contextvars
 import copy
 import dataclasses
@@ -638,9 +638,10 @@ class MemoryOptions(_ActiveContextGuard):
       keys are not prioritized. Note that any "prioritized" keys are assumed to
       be lightweight, and ``transfer_concurrent_bytes`` will be ignored for
       them.
-    serialization_status_callback: A :py:class:`SerializationStatusCallback`
-      instance invoked at key lifecycle points per PyTree keypath during saving,
-      enabling per-key transfer prioritization and granular completion waiting.
+    serialization_status_callback: A :py:class:`SerializationStatusCallback` or
+      sequence of callbacks invoked at key lifecycle points per PyTree keypath
+      during saving, enabling per-key transfer prioritization and granular
+      completion waiting.
     deepcopy_host_arrays: Whether to deepcopy host arrays before serialization.
       Defaults to ``True`` as a safety measure to guard against concurrent
       modification, but can be disabled to avoid excess memory consumption.
@@ -746,7 +747,9 @@ class MemoryOptions(_ActiveContextGuard):
   regulator_options: RegulatorOptions | None = None
   expected_surge_bytes: int | float | None = None
   is_prioritized_key_fn: serialization_types.IsPrioritizedKeyFn | None = None
-  serialization_status_callback: SerializationStatusCallback | None = None
+  serialization_status_callback: (
+      SerializationStatusCallback | Sequence[SerializationStatusCallback] | None
+  ) = None
   deepcopy_host_arrays: bool = True
   copy_device_arrays_for_async_transfer: bool = False
 
