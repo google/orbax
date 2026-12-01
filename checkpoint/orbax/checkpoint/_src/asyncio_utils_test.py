@@ -16,9 +16,13 @@
 
 import asyncio
 from concurrent import futures
+import contextlib
 import functools
+import gc
+import inspect
 import threading
 import timeit
+import warnings
 
 from absl import logging
 from absl.testing import absltest
@@ -545,6 +549,449 @@ class AsyncRunnerTest(absltest.TestCase):
     self.assertLess(duration, 1.0)
 
 
+@contextlib.contextmanager
+def _assert_no_unawaited_warnings(test_case: absltest.TestCase, coro_name: str):
+  gc.collect()
+  with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    yield
+    gc.collect()
+  test_case.assertEmpty([
+      w
+      for w in caught
+      if issubclass(w.category, RuntimeWarning) and coro_name in str(w.message)
+  ])
+
+
+class GatherBatchesTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("empty_list", lambda: []),
+      ("empty_generator", lambda: (x for x in ())),
+  )
+  def test_empty_input(self, make_awaitables):
+    async def _run():
+      return [
+          batch
+          async for batch in asyncio_utils.gather_batches(make_awaitables())
+      ]
+
+    self.assertEqual(asyncio.run(_run()), [])
+
+  def test_ordering_partial_batch_and_concurrency_cap(self):
+    async def _run():
+      active = 0
+      peak_active = 0
+      events: list[tuple[str, int]] = []
+      item0_started = asyncio.Event()
+      item1_done = asyncio.Event()
+
+      async def _item(idx: int) -> int:
+        nonlocal active, peak_active
+        events.append(("start", idx))
+        active += 1
+        peak_active = max(peak_active, active)
+        if idx == 0:
+          item0_started.set()
+          await item1_done.wait()
+        elif idx == 1:
+          await item0_started.wait()
+        active -= 1
+        events.append(("end", idx))
+        if idx == 1:
+          item1_done.set()
+        return idx
+
+      batches = [
+          batch
+          async for batch in asyncio_utils.gather_batches(
+              (_item(i) for i in range(5)), batch_size=2
+          )
+      ]
+      return batches, peak_active, events
+
+    batches, peak_active, events = asyncio.run(_run())
+    self.assertEqual(batches, [[0, 1], [2, 3], [4]])
+    self.assertEqual(peak_active, 2)
+    # Item 1 finished before item 0, yet batch 0 preserves [0, 1] order.
+    self.assertLess(events.index(("end", 1)), events.index(("end", 0)))
+    # Batch 1 must not start until all items in batch 0 have finished.
+    batch0_end = max(events.index(("end", 0)), events.index(("end", 1)))
+    batch1_start = min(events.index(("start", 2)), events.index(("start", 3)))
+    self.assertLess(batch0_end, batch1_start)
+
+  def test_short_circuit_generator(self):
+    created: list[int] = []
+    checked: list[int] = []
+
+    async def _has_match(target: int | None) -> bool:
+      async def _probe(idx: int) -> bool:
+        checked.append(idx)
+        return idx == target
+
+      def _gen():
+        for i in range(10):
+          created.append(i)
+          yield _probe(i)
+
+      async for batch in asyncio_utils.gather_batches(_gen(), batch_size=3):
+        if any(batch):
+          return True
+      return False
+
+    with _assert_no_unawaited_warnings(self, "_probe"):
+      self.assertTrue(asyncio.run(_has_match(4)))
+      self.assertEqual(created, [0, 1, 2, 3, 4, 5])
+      self.assertCountEqual(checked, [0, 1, 2, 3, 4, 5])
+
+      created.clear()
+      checked.clear()
+      self.assertFalse(asyncio.run(_has_match(None)))
+      self.assertEqual(created, list(range(10)))
+      self.assertCountEqual(checked, list(range(10)))
+
+  @parameterized.named_parameters(
+      ("plain_break", contextlib.nullcontext),
+      ("aclosing", contextlib.aclosing),
+  )
+  def test_short_circuit_list_closes_remaining_coroutines(self, wrap_cm):
+    async def _work(idx: int) -> int:
+      return idx
+
+    async def _run():
+      coros = [_work(i) for i in range(6)]
+      batches = []
+      async with wrap_cm(
+          asyncio_utils.gather_batches(coros, batch_size=2)
+      ) as it:
+        async for batch in it:
+          batches.append(batch)
+          break
+      if wrap_cm is contextlib.aclosing:
+        for c in coros[2:]:
+          self.assertEqual(inspect.getcoroutinestate(c), inspect.CORO_CLOSED)
+      return batches, coros
+
+    with _assert_no_unawaited_warnings(self, "_work"):
+      batches, coros = asyncio.run(_run())
+      self.assertEqual(batches, [[0, 1]])
+      for c in coros[2:]:
+        self.assertEqual(inspect.getcoroutinestate(c), inspect.CORO_CLOSED)
+      del coros
+
+  @parameterized.named_parameters(
+      ("generator", iter),
+      ("list", list),
+  )
+  def test_exception_return_exceptions_false(self, container):
+    created: list[int] = []
+    started: set[int] = set()
+    cancelled: set[int] = set()
+
+    async def _run():
+      siblings_waiting = asyncio.Event()
+      forever = asyncio.Event()
+      waiting_count = 0
+
+      async def _work(idx: int) -> int:
+        nonlocal waiting_count
+        started.add(idx)
+        if idx == 0:
+          await siblings_waiting.wait()
+          raise ValueError("boom")
+        waiting_count += 1
+        if waiting_count == 2:
+          siblings_waiting.set()
+        try:
+          await forever.wait()
+        except asyncio.CancelledError:
+          cancelled.add(idx)
+          raise
+        return idx
+
+      def _gen():
+        for i in range(6):
+          created.append(i)
+          yield _work(i)
+
+      awaitables = container(_gen())
+      try:
+        async for _ in asyncio_utils.gather_batches(
+            awaitables, batch_size=3, return_exceptions=False
+        ):
+          pass
+      finally:
+        if isinstance(awaitables, list):
+          for c in awaitables:
+            self.assertEqual(inspect.getcoroutinestate(c), inspect.CORO_CLOSED)
+
+    with _assert_no_unawaited_warnings(self, "_work"):
+      with self.assertRaisesRegex(ValueError, "boom"):
+        asyncio.run(_run())
+
+    self.assertEqual(started, {0, 1, 2})
+    self.assertEqual(cancelled, {1, 2})
+    if container is iter:
+      self.assertEqual(created, [0, 1, 2])
+
+  def test_exception_return_exceptions_true(self):
+    async def _work(idx: int) -> int:
+      if idx == 1:
+        raise ValueError("err1")
+      if idx == 3:
+        raise RuntimeError("err3")
+      return idx
+
+    async def _run():
+      return [
+          batch
+          async for batch in asyncio_utils.gather_batches(
+              (_work(i) for i in range(5)),
+              batch_size=2,
+              return_exceptions=True,
+          )
+      ]
+
+    batches = asyncio.run(_run())
+    self.assertLen(batches, 3)
+    self.assertEqual(batches[0][0], 0)
+    self.assertIsInstance(batches[0][1], ValueError)
+    self.assertEqual(batches[1][0], 2)
+    self.assertIsInstance(batches[1][1], RuntimeError)
+    self.assertEqual(batches[2], [4])
+
+  @parameterized.parameters(0, -1)
+  def test_invalid_batch_size(self, batch_size: int):
+    async def _run():
+      async for _ in asyncio_utils.gather_batches([], batch_size=batch_size):
+        pass
+
+    with self.assertRaisesRegex(ValueError, "batch_size"):
+      asyncio.run(_run())
+
+
+class GatherBoundedTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("empty_list", lambda: []),
+      ("empty_tuple", lambda: ()),
+      ("empty_generator", lambda: (x for x in ())),
+  )
+  def test_empty_input(self, make_awaitables):
+    result = asyncio.run(asyncio_utils.gather_bounded(make_awaitables()))
+    self.assertEqual(result, [])
+
+  def test_max_concurrency_greater_than_input_len(self):
+    async def _item(idx: int) -> int:
+      return idx * 2
+
+    result = asyncio.run(
+        asyncio_utils.gather_bounded(
+            [_item(i) for i in range(3)], max_concurrency=10
+        )
+    )
+    self.assertEqual(result, [0, 2, 4])
+
+  def test_sliding_window_ordering_and_concurrency_cap(self):
+    async def _run():
+      active = 0
+      peak_active = 0
+      item0_started = asyncio.Event()
+      release_item0 = asyncio.Event()
+      fast_items_done = asyncio.Event()
+      completed_while_blocked: list[int] = []
+
+      async def _item(idx: int) -> int:
+        nonlocal active, peak_active
+        active += 1
+        peak_active = max(peak_active, active)
+        try:
+          if idx == 0:
+            item0_started.set()
+            await release_item0.wait()
+            return idx
+          await item0_started.wait()
+          completed_while_blocked.append(idx)
+          if len(completed_while_blocked) == 4:
+            fast_items_done.set()
+          return idx
+        finally:
+          active -= 1
+
+      gather_task = asyncio.create_task(
+          asyncio_utils.gather_bounded(
+              (_item(i) for i in range(5)), max_concurrency=2
+          )
+      )
+      await fast_items_done.wait()
+      self.assertEqual(completed_while_blocked, [1, 2, 3, 4])
+      self.assertFalse(gather_task.done())
+      release_item0.set()
+      return await gather_task, peak_active
+
+    results, peak_active = asyncio.run(_run())
+    self.assertEqual(results, [0, 1, 2, 3, 4])
+    self.assertEqual(peak_active, 2)
+
+  @parameterized.named_parameters(
+      ("generator", iter),
+      ("list", list),
+  )
+  def test_exception_return_exceptions_false(self, container):
+    created: list[int] = []
+    started: set[int] = set()
+    cancelled: set[int] = set()
+
+    async def _run():
+      sibling_started = asyncio.Event()
+      forever = asyncio.Event()
+
+      async def _work(idx: int) -> int:
+        started.add(idx)
+        if idx == 0:
+          await sibling_started.wait()
+          raise ValueError("boom")
+        sibling_started.set()
+        try:
+          await forever.wait()
+        except asyncio.CancelledError:
+          cancelled.add(idx)
+          raise
+        return idx
+
+      def _gen():
+        for i in range(6):
+          created.append(i)
+          yield _work(i)
+
+      awaitables = container(_gen())
+      try:
+        return await asyncio_utils.gather_bounded(
+            awaitables, max_concurrency=2, return_exceptions=False
+        )
+      finally:
+        if isinstance(awaitables, list):
+          for c in awaitables:
+            self.assertEqual(inspect.getcoroutinestate(c), inspect.CORO_CLOSED)
+
+    with _assert_no_unawaited_warnings(self, "_work"):
+      with self.assertRaisesRegex(ValueError, "boom"):
+        asyncio.run(_run())
+
+    self.assertEqual(started, {0, 1})
+    self.assertEqual(cancelled, {1})
+    if container is iter:
+      self.assertEqual(created, [0, 1])
+
+  def test_abort_stops_workers_when_awaitable_swallows_cancel(self):
+    created: list[int] = []
+    started: list[int] = []
+
+    async def _run():
+      sibling_started = asyncio.Event()
+      forever = asyncio.Event()
+
+      async def _fail() -> None:
+        started.append(0)
+        await sibling_started.wait()
+        raise ValueError("boom")
+
+      async def _swallow_cancel(idx: int) -> None:
+        started.append(idx)
+        sibling_started.set()
+        await asyncio_utils.cancellable(forever.wait(), reraise=False)
+
+      def _gen():
+        for i in range(5):
+          created.append(i)
+          yield _fail() if i == 0 else _swallow_cancel(i)
+
+      return await asyncio_utils.gather_bounded(
+          _gen(), max_concurrency=2, return_exceptions=False
+      )
+
+    with self.assertRaisesRegex(ValueError, "boom"):
+      asyncio.run(_run())
+
+    self.assertEqual(started, [0, 1])
+    self.assertEqual(created, [0, 1])
+
+  def test_exception_return_exceptions_true(self):
+    async def _run():
+      gate_2 = asyncio.Event()
+
+      async def _work(idx: int) -> int:
+        if idx == 0:
+          await gate_2.wait()
+        elif idx == 1:
+          raise ValueError("err1")
+        elif idx == 2:
+          gate_2.set()
+        elif idx == 3:
+          raise RuntimeError("err3")
+        return idx
+
+      return await asyncio_utils.gather_bounded(
+          (_work(i) for i in range(5)),
+          max_concurrency=3,
+          return_exceptions=True,
+      )
+
+    results = asyncio.run(_run())
+    self.assertLen(results, 5)
+    self.assertEqual(results[0], 0)
+    self.assertIsInstance(results[1], ValueError)
+    self.assertEqual(results[2], 2)
+    self.assertIsInstance(results[3], RuntimeError)
+    self.assertEqual(results[4], 4)
+
+  def test_external_cancellation_propagates_and_closes_remaining(self):
+    cancelled: set[int] = set()
+
+    async def _run():
+      both_started = asyncio.Event()
+      forever = asyncio.Event()
+      started_count = 0
+
+      async def _work(idx: int) -> int:
+        nonlocal started_count
+        started_count += 1
+        if started_count == 2:
+          both_started.set()
+        try:
+          await forever.wait()
+        except asyncio.CancelledError:
+          cancelled.add(idx)
+          raise
+        return idx
+
+      coros = [_work(i) for i in range(5)]
+      task = asyncio.create_task(
+          asyncio_utils.gather_bounded(
+              coros, max_concurrency=2, return_exceptions=True
+          )
+      )
+      await both_started.wait()
+      task.cancel()
+      try:
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+      finally:
+        for c in coros:
+          self.assertEqual(inspect.getcoroutinestate(c), inspect.CORO_CLOSED)
+
+    with _assert_no_unawaited_warnings(self, "_work"):
+      asyncio.run(_run())
+
+    self.assertEqual(cancelled, {0, 1})
+
+  @parameterized.parameters(0, -1)
+  def test_invalid_max_concurrency(self, max_concurrency: int):
+    with self.assertRaisesRegex(ValueError, "max_concurrency"):
+      asyncio.run(
+          asyncio_utils.gather_bounded([], max_concurrency=max_concurrency)
+      )
+
+
 if __name__ == "__main__":
   absltest.main()
-
