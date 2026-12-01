@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys in `ocdbt_utils.get_tensor_raw_bytes`.
 - #v1 Convert `SafetensorsLayout.metadata()` `commit_timestamp_nsecs` from
   seconds to nanoseconds.
+- #v1 Recognize Zarr v3 `zarr.json` metadata with batched probing when
+  validating TensorStore data files, materialize `async_path.iterdir`/`glob`
+  off the event loop, and read PyTree/composite metadata asynchronously in
+  parallel.
 
 ## [0.12.12] - 2026-11-18
 

@@ -163,6 +163,78 @@ class PyTreeCheckpointableResolutionAsyncTest(
     self.assertIsNone(resolved_name)
     self.assertIsInstance(layout, orbax_v0_layout.OrbaxV0Layout)
 
+  async def test_v0_flat_auto_skips_ocdbt_process_dirs(self):
+    flat_directory = self.root_directory / 'v0_flat_multihost'
+    ckptr = checkpointer.Checkpointer(
+        standard_checkpoint_handler.StandardCheckpointHandler()
+    )
+    ckptr.save(
+        flat_directory,
+        standard_checkpoint_handler.StandardSaveArgs({'a': 1, 'b': 2}),
+    )
+    for idx in range(4):
+      (flat_directory / f'ocdbt.process_{idx}').mkdir(exist_ok=True)
+    with mock.patch.object(
+        orbax_v0_layout.OrbaxV0Layout,
+        'validate',
+        wraps=orbax_v0_layout.OrbaxV0Layout().validate,
+    ) as spy_validate:
+      layout, resolved_name = await get_pytree_spec(
+          flat_directory,
+          CheckpointLayoutEnum.ORBAX,
+          checkpoint_layout.AUTO_CHECKPOINTABLE_KEY,
+      )
+    self.assertIsNone(resolved_name)
+    self.assertIsInstance(layout, orbax_v0_layout.OrbaxV0Layout)
+    validated_names = [call.args[1] for call in spy_validate.call_args_list]
+    self.assertEqual(validated_names, [None])
+
+  async def test_auto_short_circuits_when_state_is_valid(self):
+    for idx in range(4):
+      (self.v1_directory / f'extra_{idx}').mkdir(exist_ok=True)
+    with mock.patch.object(
+        orbax_layout.OrbaxLayout,
+        'validate',
+        wraps=orbax_layout.OrbaxLayout().validate,
+    ) as spy_validate:
+      layout, resolved_name = await get_pytree_spec(
+          self.v1_directory,
+          CheckpointLayoutEnum.ORBAX,
+          checkpoint_layout.AUTO_CHECKPOINTABLE_KEY,
+      )
+    self.assertEqual(resolved_name, STATE_CHECKPOINTABLE_KEY)
+    self.assertIsInstance(layout, orbax_layout.OrbaxLayout)
+    validated_names = [call.args[1] for call in spy_validate.call_args_list]
+    self.assertEqual(validated_names, [STATE_CHECKPOINTABLE_KEY])
+
+  async def test_auto_validates_non_state_candidates_in_batches(self):
+    ckpt_dir = self.root_directory / 'v1_many_items'
+    saving.save(
+        ckpt_dir,
+        {'a': 1, 'b': 2},  # pyrefly: ignore[bad-argument-type]
+    )
+    # pylint: disable-next=protected-access
+    batch_size = registry._AUTO_VALIDATE_BATCH_SIZE
+    (ckpt_dir / STATE_CHECKPOINTABLE_KEY).rename(ckpt_dir / 'item_05')
+    for idx in range(batch_size * 2 + 4):
+      if idx != 5:
+        (ckpt_dir / f'item_{idx:02d}').mkdir(exist_ok=True)
+
+    with mock.patch.object(
+        orbax_layout.OrbaxLayout,
+        'validate',
+        wraps=orbax_layout.OrbaxLayout().validate,
+    ) as spy_validate:
+      layout, resolved_name = await get_pytree_spec(
+          ckpt_dir,
+          CheckpointLayoutEnum.ORBAX,
+          checkpoint_layout.AUTO_CHECKPOINTABLE_KEY,
+      )
+    self.assertEqual(resolved_name, 'item_05')
+    self.assertIsInstance(layout, orbax_layout.OrbaxLayout)
+    validated_names = [call.args[1] for call in spy_validate.call_args_list]
+    self.assertLen(validated_names, batch_size)
+
   async def test_v1_flat_errors(self):
     flat_directory = self.root_directory / 'v1_flat'
     ckptr = checkpointer.Checkpointer(

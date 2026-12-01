@@ -14,7 +14,6 @@
 
 """Defines `V0Layout`, a class to handle Orbax V0 checkpoint formats."""
 
-import asyncio
 import logging
 from typing import Awaitable
 
@@ -35,6 +34,8 @@ Path = path_types.Path
 CheckpointLayout = checkpoint_layout.CheckpointLayout
 Checkpointable = checkpoint_layout.Checkpointable
 AbstractCheckpointable = checkpoint_layout.AbstractCheckpointable
+
+_MAX_SUBDIR_CONCURRENCY = 16
 
 
 def is_orbax_v0_checkpoint(path: path_types.PathLike) -> bool:
@@ -78,7 +79,7 @@ class OrbaxV0Layout(CheckpointLayout):
 
     Checks all subdirectories and returns their names in an order that
     prioritizes the 'state' checkpointable name if present, and sorts the rest
-    alphabetically.
+    alphabetically. Returns an empty list for direct (flat) V0 checkpoints.
 
     Args:
       path: The path to the checkpoint directory.
@@ -86,6 +87,8 @@ class OrbaxV0Layout(CheckpointLayout):
     Returns:
       A list of candidate checkpointable names to use for loading.
     """
+    if await self._is_direct_checkpoint(path):
+      return []
     return await self._orbax_layout.get_checkpointable_names(path)
 
   async def _load_pytree_metadata(
@@ -223,12 +226,14 @@ class OrbaxV0Layout(CheckpointLayout):
         # top-level pytree checkpoint.
         return
 
-      subpaths = await orbax_layout.get_subpaths(path)
-      awaitables = [
-          orbax_layout.has_checkpoint_metadata_file(subdir)
-          for subdir in subpaths
-      ]
-      is_ckpt_list = await asyncio.gather(*awaitables)
+      subpaths = list(await async_path.iterdir(path))
+      is_ckpt_list = await asyncio_utils.gather_bounded(
+          (
+              orbax_layout.has_checkpoint_metadata_file(subdir)
+              for subdir in subpaths
+          ),
+          max_concurrency=_MAX_SUBDIR_CONCURRENCY,
+      )
 
       checkpoint_subdirectories = [
           subdir for subdir, is_ckpt in zip(subpaths, is_ckpt_list) if is_ckpt
