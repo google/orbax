@@ -1399,8 +1399,12 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     if not should_save_result and reached_preemption:
       if is_saving_in_progress:
         skip_reason = 'save_in_progress'
+      elif context.skip_reason is not None:
+        skip_reason = context.skip_reason
       elif self._is_continuous_checkpointing_enabled():
-        skip_reason = 'minimum_interval_not_met'
+        skip_reason = (
+            save_decision_policy_lib.SKIP_REASON_MINIMUM_INTERVAL_NOT_MET
+        )
       else:
         skip_reason = 'policy_rejected'
       self._record_preemption_save_skipped(step, current_time, skip_reason)
