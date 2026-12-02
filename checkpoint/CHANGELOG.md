@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ContinuousCheckpointingPolicy` now reports why the save was skipped
   (`save_in_progress`, `deferred_for_target_step` or
   `minimum_interval_not_met`).
+- `ReplicatorCheckpointManager` no longer compresses local checkpoints with
+  zstd. Compression ran in the background during training and used host CPU
+  that slowed the steps after each save. Local checkpoints are larger;
+  checkpoints written with compression still restore.
 
 ## [0.12.13] - 2026-11-30
 
