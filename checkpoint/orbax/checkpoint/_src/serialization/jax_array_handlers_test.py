@@ -1037,6 +1037,8 @@ class WorkerPrimaryHostTest(
     )
 
   def test_resolve_worker_primary_host(self):
+    if jax.device_count() < 2:
+      self.skipTest('Requires at least 2 devices.')
     devices = tuple(jax.devices()[:2])
     colocated_dispatcher = _LocalColocatedDispatcher()
     generic_dispatcher = mock.create_autospec(dispatchers.Dispatcher)
