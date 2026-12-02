@@ -350,38 +350,48 @@ class Checkpointer(
     """See superclass documentation."""
     restore_start_time = time.time()
     directory = epath.Path(directory)
+    self.synchronize_next_awaitable_signal_operation_id()
     operation_recorder = event_tracking.OperationRecorder(
         directory,
         operation_type=event_tracking.OperationType.LOAD,
         async_origin=False,
         primary_host=self._primary_host,  # pyrefly: ignore[bad-argument-type]
+        operation_id=(
+            synchronization.OperationIdGenerator.get_current_operation_id()
+        ),
     )
     operation_recorder.record_start(restore_start_time)
-    if not directory.exists():
-      raise FileNotFoundError(f'Checkpoint at {directory} not found.')
-    if not step_lib.is_path_finalized(
-        directory,
-        temporary_path_cls=self._temporary_path_class,
-        atomicity_options=self._atomicity_options,
-    ):
-      raise ValueError(f'Found incomplete checkpoint at {directory}.')
-    logging.info('Restoring checkpoint from %s.', directory)
-    ckpt_args = construct_checkpoint_args(self._handler, False, *args, **kwargs)
-    blocking_end_time = time.time()
-    operation_recorder.record_blocking_completion(
-        blocking_end_time - restore_start_time,
-        blocking_end_time,
-    )
-    restored = self._restore(directory, args=ckpt_args)
-    multihost.sync_global_processes(
-        multihost.unique_barrier_key(
-            'Checkpointer:restore',
-            prefix=self._barrier_sync_key_prefix,
-        ),
-        processes=self._active_processes,
-    )
-    operation_recorder.record_completion(time.time() - restore_start_time)
-    return restored
+    try:
+      if not directory.exists():
+        raise FileNotFoundError(f'Checkpoint at {directory} not found.')
+      if not step_lib.is_path_finalized(
+          directory,
+          temporary_path_cls=self._temporary_path_class,
+          atomicity_options=self._atomicity_options,
+      ):
+        raise ValueError(f'Found incomplete checkpoint at {directory}.')
+      logging.info('Restoring checkpoint from %s.', directory)
+      ckpt_args = construct_checkpoint_args(
+          self._handler, False, *args, **kwargs
+      )
+      blocking_end_time = time.time()
+      operation_recorder.record_blocking_completion(
+          blocking_end_time - restore_start_time,
+          blocking_end_time,
+      )
+      restored = self._restore(directory, args=ckpt_args)
+      multihost.sync_global_processes(
+          multihost.unique_barrier_key(
+              'Checkpointer:restore',
+              prefix=self._barrier_sync_key_prefix,
+          ),
+          processes=self._active_processes,
+      )
+      operation_recorder.record_completion(time.time() - restore_start_time)
+      return restored
+    except BaseException as e:
+      operation_recorder.record_failure(e)
+      raise
 
   def _restore(
       self, directory: epath.PathLike, args: checkpoint_args.CheckpointArgs

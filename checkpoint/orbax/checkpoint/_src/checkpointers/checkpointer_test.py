@@ -13,11 +13,15 @@
 # limitations under the License.
 
 from unittest import mock
+
 from absl import flags
 from orbax.checkpoint._src.checkpointers import checkpointer as checkpointer_lib
 from orbax.checkpoint._src.checkpointers import checkpointer_test_utils
+from orbax.checkpoint._src.logging import checkpoint_operation_logging
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint._src.multihost import multihost
 from orbax.checkpoint._src.testing import multiprocess_test
+from orbax.checkpoint.proto import checkpoint_operation_pb2
 
 
 FLAGS = flags.FLAGS
@@ -55,6 +59,78 @@ class CheckpointerTest(
           '/jax/orbax/write/blocking_d2h_duration_secs', recorded_metrics
       )
     checkpointer.close()
+
+  def test_restore_records_operation(self):
+    proto_cls = checkpoint_operation_pb2.CheckpointOperation
+    restore_args = checkpointer_test_utils.args.PyTreeRestore(
+        restore_args=self.pytree_restore_args
+    )
+    missing_dir = self.directory.parent / 'missing'
+    records: list[checkpoint_operation_pb2.CheckpointOperation] = []
+    with self.checkpointer(
+        checkpointer_test_utils.PyTreeCheckpointHandler()
+    ) as checkpointer:
+      checkpointer.save(
+          self.directory,
+          args=checkpointer_test_utils.args.PyTreeSave(self.pytree),
+      )
+      with mock.patch.object(monitoring, '_recorders', []):
+        monitoring.initialize(
+            checkpoint_operation_logging.OperationMetricRecorder(
+                sink=records.append
+            )
+        )
+        checkpointer.restore(self.directory, args=restore_args)
+        checkpointer.restore(self.directory, args=restore_args)
+        with self.assertRaisesRegex(FileNotFoundError, 'not found'):
+          checkpointer.restore(missing_dir)
+
+    self.assertLen(records, 3)
+    op_ids = [record.operation_id for record in records]
+    self.assertTrue(all(op_ids))
+    self.assertLen(set(op_ids), 3)
+    status = monitoring.OperationStatus
+    self.assertEqual(
+        [
+            (
+                record.status,
+                record.storage_metadata.directory,
+                record.HasField('error_info'),
+            )
+            for record in records
+        ],
+        [
+            (status.STATUS_SUCCESS, str(self.directory), False),
+            (status.STATUS_SUCCESS, str(self.directory), False),
+            (status.STATUS_FAILURE, str(missing_dir), True),
+        ],
+    )
+    expected_common = (
+        monitoring.OperationType.OPERATION_TYPE_LOAD,
+        proto_cls.StorageType.STORAGE_TYPE_OTHER,
+        proto_cls.RuntimeMetadata(
+            runtime=proto_cls.Runtime.RUNTIME_MCJAX,
+            process_index=multihost.process_index(),
+            process_count=multihost.process_count(),
+            is_controller=False,
+        ),
+    )
+    for record in records:
+      self.assertEqual(
+          (
+              record.operation_type,
+              record.storage_metadata.type,
+              record.runtime_metadata,
+          ),
+          expected_common,
+      )
+      self.assertGreater(record.start_time.ToNanoseconds(), 0)
+      self.assertGreaterEqual(
+          record.end_time.ToNanoseconds(), record.start_time.ToNanoseconds()
+      )
+    self.assertEqual(records[2].error_info.error_type, 'FileNotFoundError')
+    self.assertIn('not found', records[2].error_info.error_message)
+    self.assertNotEmpty(records[2].error_info.stack_frames)
 
 
 if __name__ == '__main__':
