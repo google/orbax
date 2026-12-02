@@ -21,6 +21,14 @@ from typing import Any, Protocol
 class PolicyCheckpointInfo(Protocol):
   """Protocol for info about checkpoint policies."""
 
-  step: int
-  metrics: dict[str, Any] | None
-  time: datetime.datetime
+  @property
+  def step(self) -> int:
+    ...
+
+  @property
+  def metrics(self) -> Any | None:
+    ...
+
+  @property
+  def time(self) -> datetime.datetime | None:
+    ...

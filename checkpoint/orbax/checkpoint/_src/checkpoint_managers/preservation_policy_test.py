@@ -390,6 +390,30 @@ class PreservationPolicyTest(parameterized.TestCase):
           self.get_preserved_checkpoints(checkpoints, policy),
       )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='every_n_seconds',
+          policy=preservation_policy_lib.EveryNSeconds(interval_secs=60),
+      ),
+      dict(
+          testcase_name='latest_duration',
+          policy=preservation_policy_lib.LatestDuration(
+              duration=datetime.timedelta(hours=1)
+          ),
+      ),
+  )
+  def test_time_policies_raise_when_timestamp_is_missing(self, policy):
+    class _MissingTimeInfo:
+      step = 0
+      metrics = None
+      time = None
+
+    with self.assertRaisesRegex(ValueError, 'Checkpoint timestamps'):
+      policy.should_preserve(
+          [_MissingTimeInfo()],
+          context=preservation_policy_lib.PreservationContext(),
+      )
+
 
 if __name__ == '__main__':
   absltest.main()

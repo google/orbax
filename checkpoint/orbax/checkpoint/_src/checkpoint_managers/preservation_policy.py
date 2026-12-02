@@ -115,13 +115,23 @@ class EveryNSeconds(PreservationPolicy):
   ) -> Sequence[bool]:
     if not checkpoints:
       return []
-    last_preserved_checkpoint = checkpoints[0]
+    last_preserved_time = checkpoints[0].time
+    if last_preserved_time is None:
+      raise ValueError(
+          "Checkpoint timestamps are required for EveryNSeconds; disable"
+          " lightweight_initialize or call reload()."
+      )
     result = [True]
     for info in checkpoints[1:]:
-      if info.time - last_preserved_checkpoint.time >= datetime.timedelta(
+      if info.time is None:
+        raise ValueError(
+            "Checkpoint timestamps are required for EveryNSeconds; disable"
+            " lightweight_initialize or call reload()."
+        )
+      if info.time - last_preserved_time >= datetime.timedelta(
           seconds=self.interval_secs
       ):
-        last_preserved_checkpoint = info
+        last_preserved_time = info.time
         result.append(True)
       else:
         result.append(False)
@@ -376,6 +386,11 @@ class LatestDuration(PreservationPolicy):
     current_time = datetime.datetime.now(tz=datetime.timezone.utc)
     first_preserve_idx = -1
     for i, ckpt in enumerate(checkpoints):
+      if ckpt.time is None:
+        raise ValueError(
+            "Checkpoint timestamps are required for LatestDuration; disable"
+            " lightweight_initialize or call reload()."
+        )
       if current_time - ckpt.time <= self.duration:
         first_preserve_idx = i
         break
