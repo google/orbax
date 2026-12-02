@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from typing import cast
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -826,6 +827,56 @@ class ReplicaSlicesTest(parameterized.TestCase):
         [rslice.index for rslice in rslices.replica_slices],
         [rslice.index for rslice in expected.replica_slices],
     )
+
+  def test_transfer_caches_mesh_and_hoists_set_mesh_per_device(self):
+    if jax.device_count() < 2:
+      self.skipTest('Test requires at least 2 devices.')
+    num_arrays = 6
+    arrays = [
+        make_replicated_array((jax.device_count(), 4), jax.device_count())
+        for _ in range(num_arrays)
+    ]
+    replica_slices._get_device_mesh.cache_clear()  # pylint: disable=protected-access
+    mesh_calls = 0
+    set_mesh_calls = 0
+    orig_mesh = jax.sharding.Mesh
+    orig_set_mesh = jax.sharding.set_mesh
+
+    def counting_mesh(*args, **kwargs):
+      nonlocal mesh_calls
+      mesh_calls += 1
+      return orig_mesh(*args, **kwargs)
+
+    def counting_set_mesh(*args, **kwargs):
+      nonlocal set_mesh_calls
+      set_mesh_calls += 1
+      return orig_set_mesh(*args, **kwargs)
+
+    global_mesh = orig_mesh(np.asarray(jax.devices()), ('global_data',))
+    with orig_set_mesh(global_mesh):
+      with (
+          mock.patch.object(jax.sharding, 'Mesh', side_effect=counting_mesh),
+          mock.patch.object(
+              jax.sharding, 'set_mesh', side_effect=counting_set_mesh
+          ),
+      ):
+        out1 = replica_slices.transfer_arrays_to_host(
+            arrays, [0] * num_arrays, use_replica_parallel=True
+        )
+        out2 = replica_slices.transfer_arrays_to_host(
+            arrays, [0] * num_arrays, use_replica_parallel=True
+        )
+
+    # Mesh is constructed once per local device across both calls; set_mesh is
+    # entered once per device per transfer call (not once per leaf/slice).
+    local_dev_count = jax.local_device_count()
+    self.assertEqual(mesh_calls, local_dev_count)
+    self.assertEqual(set_mesh_calls, 2 * local_dev_count)
+    for r1, r2 in zip(out1, out2):
+      self.assertLen(r1.replica_slices, len(r2.replica_slices))
+      for s1, s2 in zip(r1.replica_slices, r2.replica_slices):
+        self.assertEqual(s1.index, s2.index)
+        np.testing.assert_array_equal(s1.data(), s2.data())
 
 
 if __name__ == '__main__':
