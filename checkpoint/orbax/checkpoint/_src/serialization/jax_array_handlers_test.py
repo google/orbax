@@ -18,7 +18,7 @@ from collections.abc import Sequence
 import dataclasses
 import os
 import threading
-from typing import Any
+from typing import Any, cast
 import unittest
 from unittest import mock
 
@@ -1037,7 +1037,13 @@ class WorkerPrimaryHostTest(
     )
 
   def test_resolve_worker_primary_host(self):
-    devices = tuple(jax.devices()[:2])
+    @dataclasses.dataclass(frozen=True)
+    class _FakeDevice:
+      id: int
+
+    devices = cast(
+        tuple[jax.Device, ...], (_FakeDevice(id=0), _FakeDevice(id=1))
+    )
     colocated_dispatcher = _LocalColocatedDispatcher()
     generic_dispatcher = mock.create_autospec(dispatchers.Dispatcher)
 
