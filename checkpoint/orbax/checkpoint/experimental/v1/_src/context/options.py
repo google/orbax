@@ -414,7 +414,7 @@ class ArrayOptions(_ActiveContextGuard):
     enable_pinned_host_transfer: bool | None = None
     enable_post_merge_validation: bool = True
     use_replica_parallel: bool | None = None
-    min_slice_bytes_for_replica_parallel: int | None = None
+    min_slice_bytes_for_replica_parallel: int | None = 1024 * 1024
     max_replicas_for_replica_parallel: int | None = None
     enable_replica_parallel_separate_folder: bool = False
     enable_write_sharding_file: bool = True
