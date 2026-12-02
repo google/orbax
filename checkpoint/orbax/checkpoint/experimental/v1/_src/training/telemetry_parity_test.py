@@ -50,8 +50,7 @@ class _Difference(NamedTuple):
 
 # Differences are given as per-scenario counts instead of static values
 # because `v1` records some init/write metrics per save or load/metadata call,
-# while `v0` initializes its cached writer and pytree handler once in `__init__`
-# (and preemption-skip metrics only differ in scenarios that skip a save).
+# while `v0` initializes its writer and pytree handler once in `__init__`.
 _WRITER_PER_SAVE_REASON = (
     '`training.Checkpointer` creates a writer for each save.'
     # +1 per completed save (`v0` and `v1` both init 1 writer in `__init__`).
@@ -60,9 +59,6 @@ _HANDLERS_PER_CALL_REASON = (
     '`training.Checkpointer` creates handlers for each save and load.'
     # `array_handler`: 3 * saves + 2 * reads (`v0`: 0).
     # `pytree_checkpoint_handler`: same as above minus 1 (`v0` `__init__`).
-)
-_DURATION_LOST_REASON = (
-    'Not recorded by `training.Checkpointer`.'  # -1 per preemption skip.
 )
 
 _PREEMPTION_STEP = 2
@@ -382,9 +378,6 @@ class TelemetryParityTest(parameterized.TestCase):
               '/jax/orbax/pytree_checkpoint_handler/init/ocdbt': _Difference(
                   2, _HANDLERS_PER_CALL_REASON
               ),
-              '/jax/checkpoint/write/preempt/duration_lost_secs': _Difference(
-                  -1, _DURATION_LOST_REASON
-              ),
           },
       ),
       dict(
@@ -402,14 +395,6 @@ class TelemetryParityTest(parameterized.TestCase):
               '/jax/orbax/pytree_checkpoint_handler/init/ocdbt': _Difference(
                   5, _HANDLERS_PER_CALL_REASON
               ),
-              '/jax/checkpoint/write/preempt/duration_lost_secs': _Difference(
-                  -1, _DURATION_LOST_REASON
-              ),
-              '/jax/orbax/write/preemption': _Difference(
-                  -1,
-                  'Not recorded when `training.Checkpointer` skips an already'
-                  ' saved step.',
-              ),
           },
       ),
       dict(
@@ -426,9 +411,6 @@ class TelemetryParityTest(parameterized.TestCase):
               ),
               '/jax/orbax/pytree_checkpoint_handler/init/ocdbt': _Difference(
                   2, _HANDLERS_PER_CALL_REASON
-              ),
-              '/jax/checkpoint/write/preempt/duration_lost_secs': _Difference(
-                  -1, _DURATION_LOST_REASON
               ),
           },
       ),
@@ -449,9 +431,6 @@ class TelemetryParityTest(parameterized.TestCase):
               '/jax/orbax/pytree_checkpoint_handler/init/ocdbt': _Difference(
                   2, _HANDLERS_PER_CALL_REASON
               ),
-              '/jax/checkpoint/write/preempt/duration_lost_secs': _Difference(
-                  -1, _DURATION_LOST_REASON
-              ),
           },
       ),
       dict(
@@ -470,9 +449,6 @@ class TelemetryParityTest(parameterized.TestCase):
               ),
               '/jax/orbax/pytree_checkpoint_handler/init/ocdbt': _Difference(
                   2, _HANDLERS_PER_CALL_REASON
-              ),
-              '/jax/checkpoint/write/preempt/duration_lost_secs': _Difference(
-                  -1, _DURATION_LOST_REASON
               ),
           },
       ),
