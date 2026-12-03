@@ -674,7 +674,7 @@ class CommitFileTemporaryPath(TemporaryPathBase):
       await asyncio.to_thread(
           self._checkpoint_metadata_store.wait_until_finished
       )
-    commit_success_file = self._final_path / COMMIT_SUCCESS_FILE
+    commit_success_file = self.get() / COMMIT_SUCCESS_FILE
     await async_path.write_text(
         commit_success_file,
         f'Checkpoint commit was successful to {self._final_path}',
