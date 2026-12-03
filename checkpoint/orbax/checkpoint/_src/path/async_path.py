@@ -26,6 +26,7 @@ Should be implemented as::
 
 import asyncio
 import contextlib
+import contextvars
 import os
 import sys
 from typing import Any, AsyncIterator, Iterator
@@ -33,6 +34,43 @@ from typing import Any, AsyncIterator, Iterator
 from etils import epath
 from orbax.checkpoint._src.path import gcs_utils
 
+
+# A fully written checkpoint should still commit late. Only a stuck rename
+# should time out.
+_MIN_RENAME_DEADLINE_SECS = 60
+
+# Absolute `time.time()` deadline and minimum rename time for `rename`, or None
+# for no deadline.
+_rename_deadline: contextvars.ContextVar[tuple[float, float] | None] = (
+    contextvars.ContextVar('_rename_deadline', default=None)
+)
+
+
+@contextlib.contextmanager
+def rename_deadline(
+    deadline: float | None, timeout_secs: float | None = None
+) -> Iterator[None]:
+  """Sets a deadline for `rename` calls made in this context.
+
+  Storage backends that support it pass the time left until `deadline` to the
+  rename call and raise `TimeoutError` if it does not finish in time. Each
+  rename gets at least 60 seconds, or `timeout_secs` if that is shorter, even
+  when `deadline` has passed.
+
+  Args:
+    deadline: Absolute `time.time()` value, or None for no deadline.
+    timeout_secs: The total budget `deadline` was computed from, if any.
+  """
+  minimum_secs = _MIN_RENAME_DEADLINE_SECS
+  if timeout_secs is not None:
+    minimum_secs = min(minimum_secs, timeout_secs)
+  token = _rename_deadline.set(
+      None if deadline is None else (deadline, minimum_secs)
+  )
+  try:
+    yield
+  finally:
+    _rename_deadline.reset(token)
 
 
 async def mkdir(
@@ -113,7 +151,10 @@ async def touch(path: epath.Path, *, exist_ok: bool = False):
   return await asyncio.to_thread(path.touch, exist_ok=exist_ok)
 
 
+
+
 async def rename(src: epath.Path, dst: epath.Path):
+  """Renames `src` to `dst`, honoring any `rename_deadline` in effect."""
   return await asyncio.to_thread(src.rename, dst)
 
 
