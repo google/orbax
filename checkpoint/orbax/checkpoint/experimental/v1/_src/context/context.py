@@ -161,29 +161,29 @@ class Context(epy.ContextManager):
 
   Attributes:
     pytree: Options for PyTree checkpointing. See
-      :class:`~orbax.checkpoint.experimental.v1.options.PyTreeOptions`.
+      :class:`~orbax.checkpoint.v1.options.PyTreeOptions`.
     array: Options for saving and loading array (and array-like objects). See
-      :class:`~orbax.checkpoint.experimental.v1.options.ArrayOptions`.
+      :class:`~orbax.checkpoint.v1.options.ArrayOptions`.
     asynchronous: Options for controlling asynchronous behavior. See
-      :class:`~orbax.checkpoint.experimental.v1.options.AsyncOptions`.
+      :class:`~orbax.checkpoint.v1.options.AsyncOptions`.
     multiprocessing: Options for multiprocessing behavior. See
-      :class:`~orbax.checkpoint.experimental.v1.options.MultiprocessingOptions`.
+      :class:`~orbax.checkpoint.v1.options.MultiprocessingOptions`.
     file: Options for working with the file system. See
-      :class:`~orbax.checkpoint.experimental.v1.options.FileOptions`.
+      :class:`~orbax.checkpoint.v1.options.FileOptions`.
     checkpointables: Options for controlling checkpointables behavior. See
-      :class:`~orbax.checkpoint.experimental.v1.options.CheckpointablesOptions`.
+      :class:`~orbax.checkpoint.v1.options.CheckpointablesOptions`.
     pathways: Options for Pathways checkpointing. See
-      :class:`~orbax.checkpoint.experimental.v1.options.PathwaysOptions`.
+      :class:`~orbax.checkpoint.v1.options.PathwaysOptions`.
     checkpoint_layout: The layout of the checkpoint. Defaults to ORBAX. See
-      :class:`~orbax.checkpoint.experimental.v1.options.CheckpointLayout`.
+      :class:`~orbax.checkpoint.v1.options.CheckpointLayout`.
     deletion: Options for controlling deletion behavior. See
-      :class:`~orbax.checkpoint.experimental.v1.options.DeletionOptions`.
+      :class:`~orbax.checkpoint.v1.options.DeletionOptions`.
     memory: Options for controlling memory limits during save / load. See
-      :class:`~orbax.checkpoint.experimental.v1.options.MemoryOptions`.
+      :class:`~orbax.checkpoint.v1.options.MemoryOptions`.
     safetensors: Options for controlling safetensors behavior. See
-      :class:`~orbax.checkpoint.experimental.v1.options.SafetensorsOptions`.
+      :class:`~orbax.checkpoint.v1.options.SafetensorsOptions`.
     atomicity: Options for controlling atomicity behavior. See
-      :class:`~orbax.checkpoint.experimental.v1.options.AtomicityOptions`.
+      :class:`~orbax.checkpoint.v1.options.AtomicityOptions`.
   """
 
   def __init__(
