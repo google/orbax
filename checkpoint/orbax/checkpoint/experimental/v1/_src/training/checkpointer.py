@@ -467,7 +467,7 @@ class Checkpointer(epy.ContextManager):
   def save(
       self,
       step: int,
-      state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+      state: tree_types.PyTreeOf[tree_types.Leaf],
       *,
       checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
       force: bool = False,
@@ -662,7 +662,7 @@ class Checkpointer(epy.ContextManager):
   def save_async(
       self,
       step: int,
-      state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+      state: tree_types.PyTreeOf[tree_types.Leaf],
       *,
       checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
       force: bool = False,
@@ -819,11 +819,11 @@ class Checkpointer(epy.ContextManager):
       self,
       step: int | CheckpointMetadata | None = None,
       abstract_state: (
-          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None  # pyrefly: ignore[bad-specialization]
-      )=None,
+          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None
+      ) = None,
       *,
       checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
-  ) -> tree_types.PyTreeOf[tree_types.Leaf]:  # pyrefly: ignore[bad-specialization]
+  ) -> tree_types.PyTreeOf[tree_types.Leaf]:
     """Loads a PyTree checkpoint at the given step.
 
     This method behaves similarly to the standalone free function
@@ -1024,9 +1024,9 @@ class Checkpointer(epy.ContextManager):
       self,
       step: int | CheckpointMetadata | None = None,
       abstract_state: (
-          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None  # pyrefly: ignore[bad-specialization]
-      )=None,
-  ) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:  # pyrefly: ignore[bad-specialization]
+          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None
+      ) = None,
+  ) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:
     """Not yet supported."""
     raise NotImplementedError()
 

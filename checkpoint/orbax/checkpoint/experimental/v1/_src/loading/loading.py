@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 import functools
 import time
-from typing import Any, Awaitable, Protocol
+from typing import Any, Protocol, TypeVar
 
 from absl import logging
 import jax
@@ -44,7 +45,7 @@ from typing_extensions import deprecated
 
 STATE_CHECKPOINTABLE_KEY = checkpoint_layout.STATE_CHECKPOINTABLE_KEY
 AUTO_CHECKPOINTABLE_KEY = checkpoint_layout.AUTO_CHECKPOINTABLE_KEY
-AbstractPyTree = tree_types.PyTreeOf[tree_types.AbstractLeaf]  # pyrefly: ignore[bad-specialization]
+AbstractPyTree = tree_types.PyTreeOf[tree_types.AbstractLeaf]
 CheckpointMetadata = metadata_types.CheckpointMetadata
 PLACEHOLDER = ...
 
@@ -53,19 +54,23 @@ AbstractCheckpointable = handler_types.AbstractCheckpointable
 
 AsyncResponse = async_types.AsyncResponse
 
+_T = TypeVar('_T')
 
-class LoadFn(Protocol):
+
+class LoadFn(Protocol[_T]):
   """Protocol for a two-phase load function used in `_load_impl`.
 
   Is a callable that, when awaited, performs validation and setup, then
   resolves to a second awaitable for the background load operation (I/O).
   """
 
-  async def __call__(self) -> Awaitable[Any]:
+  async def __call__(self) -> Awaitable[_T]:
     ...
 
 
-def _standardize_abstract_checkpointables(abstract_checkpointables):
+def _standardize_abstract_checkpointables(
+    abstract_checkpointables: _T | CheckpointMetadata[_T] | None,
+) -> _T | None:
   """Standardizes abstract checkpointables for loading.
 
   This function resolves AbstractMesh instances within NamedSharding to concrete
@@ -112,7 +117,7 @@ def load(
     ) = None,
     *,
     checkpointable_name: str | None = AUTO_CHECKPOINTABLE_KEY,
-) -> tree_types.PyTreeOf[tree_types.Leaf]:  # pyrefly: ignore[bad-specialization]
+) -> tree_types.PyTreeOf[tree_types.Leaf]:
   """Loads a PyTree.
 
   Loads from a `PyTree` checkpoint. A `PyTree` checkpoint must be a path
@@ -198,7 +203,7 @@ def load(
 
   abstract_state = _standardize_abstract_checkpointables(abstract_state)
   validation.validate_state_checkpointable_name(checkpointable_name)
-  validation.validate_abstract_state(abstract_state)  # pyrefly: ignore[bad-argument-type]
+  validation.validate_abstract_state(abstract_state)
 
   ctx = context_lib.get_context()
   path = ctx.file_options.path_class(path)
@@ -219,7 +224,7 @@ def load(
       start_time=start_time,
   )
 
-  return loaded_pytree  # pyrefly: ignore[bad-return]
+  return loaded_pytree
 
 
 def load_checkpointables(
@@ -340,7 +345,7 @@ def load_checkpointables(
   abstract_checkpointables = _standardize_abstract_checkpointables(
       abstract_checkpointables
   )
-  validation.validate_abstract_checkpointables(abstract_checkpointables)  # pyrefly: ignore[bad-argument-type]
+  validation.validate_abstract_checkpointables(abstract_checkpointables)
 
   ctx = context_lib.get_context()
   path = ctx.file_options.path_class(path)
@@ -348,12 +353,12 @@ def load_checkpointables(
       layout_registry.get_checkpoint_layout(path, ctx.checkpoint_layout)
   )
 
-  return _load_impl(  # pyrefly: ignore[bad-return]
+  return _load_impl(
       path,
       functools.partial(
           layout.load_checkpointables,
           path=path,
-          abstract_checkpointables=abstract_checkpointables,  # pyrefly: ignore[bad-argument-type]
+          abstract_checkpointables=abstract_checkpointables,
       ),
       start_time=start_time,
   )
@@ -361,9 +366,9 @@ def load_checkpointables(
 
 def _load_impl(
     path: path_types.Path,
-    load_fn: LoadFn,
+    load_fn: LoadFn[_T],
     start_time: float,
-) -> dict[str, Checkpointable] | tree_types.PyTreeOf[tree_types.Leaf]:  # pyrefly: ignore[bad-specialization]
+) -> _T:
   """Implementation of loading logic for both :py:func:`.load_checkpointables` and :py:func:`.load`.
 
   Args:
@@ -388,7 +393,7 @@ def _load_impl(
       )
   )
 
-  async def _load() -> Checkpointable:
+  async def _load() -> _T:
     load_awaitable = await load_fn()
     blocking_end_time = time.time()
     event_tracking.OperationRecorder(
@@ -421,14 +426,14 @@ def _load_impl(
   return result
 
 
-class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]):  # pyrefly: ignore[bad-specialization]
+class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]):
   """An :py:class:`.AsyncResponse` for :py:func:`.load_async`."""
 
   def __init__(
       self,
       operation_id: str,
       path: path_types.Path,
-      background_awaitable: Awaitable[tree_types.PyTreeOf[tree_types.Leaf]],  # pyrefly: ignore[bad-specialization]
+      background_awaitable: Awaitable[tree_types.PyTreeOf[tree_types.Leaf]],
       *,
       start_time: float,
       context: context_lib.Context,
@@ -439,13 +444,13 @@ class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]): 
     self._start_time = start_time
     self._context = context
     self._thread_runner = thread_utils.BackgroundThreadRunner[
-        tree_types.PyTreeOf[tree_types.Leaf]  # pyrefly: ignore[bad-specialization]
+        tree_types.PyTreeOf[tree_types.Leaf]
     ](self._finalize_load())
 
   @classmethod
   def create(
       cls,
-      background_awaitable: Awaitable[tree_types.PyTreeOf[tree_types.Leaf]],  # pyrefly: ignore[bad-specialization]
+      background_awaitable: Awaitable[tree_types.PyTreeOf[tree_types.Leaf]],
       path: path_types.Path,
       start_time: float,
       *,
@@ -469,7 +474,7 @@ class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]): 
         context=context,
     )
 
-  async def _finalize_load(self) -> tree_types.PyTreeOf[tree_types.Leaf]:  # pyrefly: ignore[bad-specialization]
+  async def _finalize_load(self) -> tree_types.PyTreeOf[tree_types.Leaf]:
     logging.info(
         '[process=%s] Waiting for background load operations',
         multihost.process_index(),
@@ -501,7 +506,7 @@ class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]): 
 
   def result(
       self, timeout: float | None = None
-  ) -> tree_types.PyTreeOf[tree_types.Leaf]:  # pyrefly: ignore[bad-specialization]
+  ) -> tree_types.PyTreeOf[tree_types.Leaf]:
     return self._thread_runner.result(timeout=timeout)
 
 
@@ -512,7 +517,7 @@ def load_async(
     ) = None,
     *,
     checkpointable_name: str | None = STATE_CHECKPOINTABLE_KEY,
-) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:  # pyrefly: ignore[bad-specialization]
+) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:
   """Loads a PyTree asynchronously. Currently has limited support."""
   start_time = time.time()
   event_tracking.OperationRecorder(
@@ -539,7 +544,7 @@ def load_async(
   path = ctx.file_options.path_class(path)
   abstract_state = _standardize_abstract_checkpointables(abstract_state)
   validation.validate_state_checkpointable_name(checkpointable_name)
-  validation.validate_abstract_state(abstract_state)  # pyrefly: ignore[bad-argument-type]
+  validation.validate_abstract_state(abstract_state)
 
   async def _blocking_load() -> Any:
     resolver = await layout_registry.CheckpointLayoutResolver.resolve(

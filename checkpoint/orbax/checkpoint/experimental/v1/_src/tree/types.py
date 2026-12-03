@@ -20,12 +20,13 @@ import jax
 import numpy as np
 from orbax.checkpoint._src.tree import types as tree_types
 from orbax.checkpoint.experimental.v1._src.arrays import types as array_types
+import typing_extensions
 
 T = TypeVar("T")
 
 if typing.TYPE_CHECKING:
-  PyTreeOf = Any
   PyTree = Any
+  PyTreeOf = typing_extensions.TypeAliasType("PyTreeOf", Any, type_params=(T,))
 
 else:
 

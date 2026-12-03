@@ -60,7 +60,7 @@ class SafetensorsLayoutTest(
     )
     saving.save(
         self.orbax_path,
-        self.object_to_save,  # pyrefly: ignore[bad-argument-type]
+        self.object_to_save,
     )
 
   async def test_valid_safetensors_checkpoint(self):
