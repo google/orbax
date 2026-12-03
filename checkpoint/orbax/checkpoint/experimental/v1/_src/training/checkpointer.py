@@ -26,10 +26,10 @@ from typing import Any, Callable, Iterable, Sequence
 from absl import logging
 from etils import epy
 from orbax.checkpoint import checkpoint_manager
+from orbax.checkpoint._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
 from orbax.checkpoint._src.logging import abstract_logger
 from orbax.checkpoint._src.logging import standard_logger
 from orbax.checkpoint._src.logging import step_statistics
-from orbax.checkpoint._src.metadata import checkpoint_info
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.deletion import execution as deletion_execution
 from orbax.checkpoint.experimental.v1._src.deletion import validation as deletion_validation
@@ -392,63 +392,27 @@ class Checkpointer(epy.ContextManager):
       cancel_in_progress_save: Callback invoked by the policy when an
         in-progress background save should be cancelled.
     """
-    current_time = datetime.datetime.now(tz=datetime.timezone.utc)
     previous_steps = [
         info
         for info in self._manager._checkpoints  # pylint: disable=protected-access
         if not (replacing and info.step == step)
     ]
-    # Steps are expected to increase; never save at or before the latest step.
-    if previous_steps and previous_steps[-1].step >= step:
-      latest_step = previous_steps[-1].step
-      if latest_step > step:
-        logging.log_first_n(
-            logging.WARNING,
-            'Skipping save at step %d because a newer checkpoint at step %d'
-            ' already exists in %s. Until a step greater than %d is saved, a'
-            ' restart restoring the latest step will resume step %d. To roll'
-            ' back, start a new checkpoint directory or delete checkpoints'
-            ' newer than the restored step before continuing training.',
-            1,
-            step,
-            latest_step,
-            self.directory,
-            latest_step,
-            latest_step,
-        )
-      if self._manager.reached_preemption(step):
-        self._record_preemption_save_skipped(
-            step, current_time, 'step_already_saved'
-        )
-      return False
-    is_saving_in_progress = self._manager.is_saving_in_progress()
-    reached_preemption = self._manager.reached_preemption(step)
     context = save_decision_policies.DecisionContext(
-        is_saving_in_progress=is_saving_in_progress,
+        is_saving_in_progress=self._manager.is_saving_in_progress(),
         in_progress_step=self._manager._in_progress_step(),  # pylint: disable=protected-access
-        reached_preemption=reached_preemption,
+        reached_preemption=self._manager.reached_preemption(step),
         multiprocessing_options=self._context.multiprocessing_options.v0(),
         cancel_in_progress_save=cancel_in_progress_save,
     )
-    current_step = checkpoint_info.CheckpointInfo(
-        step=step,
-        time=current_time,
-        metrics=None,
+    return save_decision_policy_lib.should_save(
+        step,
+        policy=self._save_decision_policy,  # pyrefly: ignore[bad-argument-type]
+        previous_steps=previous_steps,
+        latest_step=previous_steps[-1].step if previous_steps else None,
+        context=context,
+        directory=self.directory,
+        record_preemption_save_skipped=self._record_preemption_save_skipped,
     )
-    should_save = self._save_decision_policy.should_save(
-        current_step, previous_steps=previous_steps, context=context  # pyrefly: ignore[bad-argument-type]
-    )
-    if not should_save and reached_preemption:
-      if is_saving_in_progress:
-        reason = 'save_in_progress'
-      elif context.skip_reason is not None:
-        reason = context.skip_reason
-      elif self._manager._is_continuous_checkpointing_enabled():  # pylint: disable=protected-access
-        reason = 'minimum_interval_not_met'
-      else:
-        reason = 'policy_rejected'
-      self._record_preemption_save_skipped(step, current_time, reason)
-    return should_save
 
   def should_save(self, step: int) -> bool:
     """Returns whether a checkpoint should be saved at the given step.

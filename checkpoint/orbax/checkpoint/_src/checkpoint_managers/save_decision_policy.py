@@ -18,6 +18,7 @@ import collections
 import dataclasses
 import datetime
 import enum
+import os
 import statistics
 import typing
 from typing import Callable, Container, Protocol, Sequence
@@ -27,6 +28,7 @@ from orbax.checkpoint import options as options_lib
 from orbax.checkpoint._src.checkpoint_managers import policy_checkpoint_info
 from orbax.checkpoint._src.futures import signaling_client
 from orbax.checkpoint._src.futures import synchronization
+from orbax.checkpoint._src.metadata import checkpoint_info
 from orbax.checkpoint._src.multihost import multihost
 
 
@@ -645,3 +647,79 @@ class AnySavePolicy(SaveDecisionPolicy):
         policy.should_save(step, previous_steps=previous_steps, context=context)
         for policy in self.policies
     )
+
+
+def is_continuous_checkpointing_enabled(
+    policy: SaveDecisionPolicy | None,
+) -> bool:
+  """Returns whether `policy` is or contains a `ContinuousCheckpointingPolicy`."""
+  policies = policy.policies if isinstance(policy, AnySavePolicy) else [policy]
+  return any(isinstance(p, ContinuousCheckpointingPolicy) for p in policies)
+
+
+def should_save(
+    step: int,
+    *,
+    policy: SaveDecisionPolicy,
+    previous_steps: Sequence[PolicyCheckpointInfo],
+    latest_step: int | None,
+    context: DecisionContext,
+    directory: str | os.PathLike[str],
+    record_preemption_save_skipped: Callable[
+        [int, datetime.datetime, str], None
+    ],
+) -> bool:
+  """Returns whether `policy` allows saving at `step`.
+
+  Shared by `CheckpointManager` and `training.Checkpointer`. Steps are expected
+  to increase, so this never saves at or before `latest_step`. When a save is
+  skipped on a preemption step, `record_preemption_save_skipped` is called with
+  the reason.
+
+  Args:
+    step: The step to evaluate.
+    policy: The save decision policy.
+    previous_steps: The saved steps, passed to `policy`.
+    latest_step: The latest saved step, or None if no step is saved.
+    context: The context passed to `policy`.
+    directory: The root directory, used in log messages.
+    record_preemption_save_skipped: Records telemetry for a save skipped on a
+      preemption step, given the step, current time and reason.
+  """
+  current_time = datetime.datetime.now(tz=datetime.timezone.utc)
+  if latest_step is not None and latest_step >= step:
+    if latest_step > step:
+      logging.log_first_n(
+          logging.WARNING,
+          "Skipping save at step %d because a newer checkpoint at step %d"
+          " already exists in %s. Until a step greater than %d is saved, a"
+          " restart restoring the latest step will resume step %d. To roll"
+          " back, start a new checkpoint directory or delete checkpoints"
+          " newer than the restored step before continuing training.",
+          1,
+          step,
+          latest_step,
+          directory,
+          latest_step,
+          latest_step,
+      )
+    if context.reached_preemption:
+      record_preemption_save_skipped(step, current_time, "step_already_saved")
+    return False
+  current_step = checkpoint_info.CheckpointInfo(
+      step=step, time=current_time, metrics=None
+  )
+  result = policy.should_save(
+      current_step, previous_steps=previous_steps, context=context  # pyrefly: ignore[bad-argument-type]
+  )
+  if not result and context.reached_preemption:
+    if context.is_saving_in_progress:
+      reason = SKIP_REASON_SAVE_IN_PROGRESS
+    elif context.skip_reason is not None:
+      reason = context.skip_reason
+    elif is_continuous_checkpointing_enabled(policy):
+      reason = SKIP_REASON_MINIMUM_INTERVAL_NOT_MET
+    else:
+      reason = "policy_rejected"
+    record_preemption_save_skipped(step, current_time, reason)
+  return result

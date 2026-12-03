@@ -38,11 +38,12 @@ from orbax.checkpoint._src import threading as threading_lib
 from orbax.checkpoint._src.checkpoint_managers import policy_checkpoint_info
 from orbax.checkpoint._src.checkpoint_managers import preservation_policy as preservation_policy_lib
 from orbax.checkpoint._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
+from orbax.checkpoint._src.checkpoint_managers import save_finalization
+from orbax.checkpoint._src.checkpoint_managers import telemetry
 from orbax.checkpoint._src.checkpointers import abstract_checkpointer
 from orbax.checkpoint._src.checkpointers import async_checkpointer
 from orbax.checkpoint._src.checkpointers import checkpointer as checkpointer_lib
 from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.futures import signaling_client
 from orbax.checkpoint._src.futures import synchronization
 from orbax.checkpoint._src.handlers import checkpoint_handler
 from orbax.checkpoint._src.handlers import composite_checkpoint_handler
@@ -102,7 +103,6 @@ METADATA_ITEM_NAME = 'metadata'
 RESERVED_ITEM_NAMES = []
 
 _INIT_TIME = datetime.datetime.now(tz=datetime.timezone.utc)
-_WAIT_FOR_PREV_SAVE_WARNING_THRESHOLD_SECS = 1.0
 
 
 def _metrics_file_exists(metrics_item_path: epath.Path) -> bool:
@@ -117,86 +117,6 @@ class StepAlreadyExistsError(ValueError):
   """Raised when a step is already present for a save request."""
 
   pass
-
-
-class _FinalizeThread(threading.Thread):
-  """Thread wrapper that raises an exception if encountered."""
-
-  exception = None
-
-  def __init__(
-      self,
-      step: int,
-      target: Callable[..., object],
-      name: str,
-      args=(),
-      kwargs=None,
-      *,
-      daemon=None,
-  ):
-    super().__init__(
-        target=target,
-        name=name,
-        args=args,
-        kwargs=kwargs,
-        daemon=daemon,
-    )
-    self._step = step
-    self._lock = threading.Lock()
-    self._cancelled = False
-    self._finalizing = False
-    self._cancel_handled = False
-    self._thread_local = threading.local()
-
-  def step(self) -> int:
-    return self._step
-
-  def try_cancel(self) -> bool:
-    """Marks the thread as cancelled if finalization has not yet begun."""
-    with self._lock:
-      if self._cancelled or self._finalizing:
-        return False
-      self._cancelled = True
-      return True
-
-  def try_begin_finalize(self) -> bool:
-    """Marks finalization as begun if the thread has not been cancelled."""
-    with self._lock:
-      if self._cancelled:
-        return False
-      self._finalizing = True
-      return True
-
-  def cancel(self) -> None:
-    with self._lock:
-      self._cancelled = True
-
-  def is_cancelled(self) -> bool:
-    with self._lock:
-      return self._cancelled
-
-  def is_cancel_handled(self) -> bool:
-    return self._cancel_handled
-
-  def mark_cancel_handled(self) -> None:
-    self._cancel_handled = True
-
-  def run(self):
-    try:
-      super().run()
-    except BaseException as e:  # pylint:disable=broad-exception-caught
-      self.exception = e
-
-  def join(self, *args, **kwargs):
-    super().join(*args, **kwargs)
-
-    # Keep track of whether the calling thread should raise the exception.
-    if not hasattr(self._thread_local, 'should_raise'):
-      self._thread_local.should_raise = True
-    if self.exception and self._thread_local.should_raise:
-      # Each thread should only raise once.
-      self._thread_local.should_raise = False
-      raise self.exception
 
 
 @dataclasses.dataclass
@@ -970,8 +890,9 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
     self._maybe_save_root_metadata(metadata)
 
-    # TODO: b/359854428 - Move Finalize biz logic to a separate class/module.
-    self._finalize_thread = threading_lib.OptionalRef[_FinalizeThread]()
+    self._finalize_thread = threading_lib.OptionalRef[
+        save_finalization.FinalizeThread
+    ]()
 
     self._checkpoint_deleter: deleter.CheckpointDeleter = (
         deleter.create_checkpoint_deleter(
@@ -1005,7 +926,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # stashed before `self._checkpoints` appends step N and prunes old steps so
     # `cancel()` can roll back in-memory checkpoint state.
     self._prior_checkpoints: list[CheckpointInfo] = list(self._checkpoints)
-    self._last_preemption_skip_logged_step: Optional[int] = None
+    self._preemption_skip_recorder = telemetry.PreemptionSkipRecorder()
 
     logging.info(
         '[process=%s][thread=%s] CheckpointManager created,  primary_host=%s,'
@@ -1302,27 +1223,19 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       reason: str,
   ) -> None:
     """Records telemetry when a checkpoint save is skipped on a preemption step."""
-    if not multihost.is_primary_host(
-        self._multiprocessing_options.primary_host
-    ):
-      return
-    if self._last_preemption_skip_logged_step == step:
-      return
-    self._last_preemption_skip_logged_step = step
-    cc_enabled = int(self._is_continuous_checkpointing_enabled())
-    duration = current_time - self._latest_checkpoint_time
-    jax.monitoring.record_event_duration_secs(
-        '/jax/checkpoint/write/preempt/duration_lost_secs',
-        duration.total_seconds(),
-        reason=reason,
-        continuous_checkpointing_enabled=cc_enabled,
+    self._preemption_skip_recorder.record(
+        step,
+        current_time,
+        reason,
+        primary_host=self._multiprocessing_options.primary_host,
+        latest_checkpoint_time=self._latest_checkpoint_time,
+        continuous_checkpointing_enabled=(
+            self._is_continuous_checkpointing_enabled()
+        ),
     )
 
   def _in_progress_step(self) -> int | None:
-    finalize_thread = self._finalize_thread.get()
-    if finalize_thread is None or finalize_thread.is_cancel_handled():
-      return None
-    return finalize_thread.step()
+    return save_finalization.in_progress_step(self._finalize_thread.get())
 
   def should_save(self, step: int) -> bool:
     """Returns True if a checkpoint should be saved for the current step.
@@ -1346,70 +1259,32 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       cancel_in_progress_save: Callable[[], None] = lambda: None,
   ) -> bool:
     """Evaluates whether `step` should be saved, optionally recording cancel intent."""
-    current_time = datetime.datetime.now(tz=datetime.timezone.utc)
     if self._options.read_only:
       logging.warning('%s is read only, save will be skipped', self.directory)
       if self.reached_preemption(step):
+        current_time = datetime.datetime.now(tz=datetime.timezone.utc)
         self._record_preemption_save_skipped(step, current_time, 'read_only')
       return False
-    last_checkpoint_step = self.latest_step()
-    # Ensure current step is between the last step and next step (accounting for
-    # save interval).
-    if last_checkpoint_step is not None and last_checkpoint_step >= step:
-      if last_checkpoint_step > step:
-        logging.log_first_n(
-            logging.WARNING,
-            'Skipping save at step %d because a newer checkpoint at step %d'
-            ' already exists in %s. Until a step greater than %d is saved, a'
-            ' restart restoring the latest step will resume step %d. To roll'
-            ' back, start a new checkpoint directory or delete checkpoints'
-            ' newer than the restored step before continuing training.',
-            1,
-            step,
-            last_checkpoint_step,
-            self.directory,
-            last_checkpoint_step,
-            last_checkpoint_step,
-        )
-      if self.reached_preemption(step):
-        self._record_preemption_save_skipped(
-            step, current_time, 'step_already_saved'
-        )
-      return False
-
     if self._options.enable_should_save_is_saving_in_progress_check:
       is_saving_in_progress = self.is_saving_in_progress()
     else:
       is_saving_in_progress = False
-    reached_preemption = self.reached_preemption(step)
-    current_step_info = checkpoint_info.CheckpointInfo(
-        step=step,
-        time=current_time,
-        metrics=None,
-    )
     context = save_decision_policy_lib.DecisionContext(
         is_saving_in_progress=is_saving_in_progress,
         in_progress_step=self._in_progress_step(),
-        reached_preemption=reached_preemption,
+        reached_preemption=self.reached_preemption(step),
         multiprocessing_options=self._multiprocessing_options,
         cancel_in_progress_save=cancel_in_progress_save,
     )
-    should_save_result = self._save_decision_policy.should_save(
-        current_step_info, previous_steps=self._checkpoints, context=context  # pyrefly: ignore[bad-argument-type]
+    return save_decision_policy_lib.should_save(
+        step,
+        policy=self._save_decision_policy,
+        previous_steps=self._checkpoints,  # pyrefly: ignore[bad-argument-type]
+        latest_step=self.latest_step(),
+        context=context,
+        directory=self.directory,
+        record_preemption_save_skipped=self._record_preemption_save_skipped,
     )
-    if not should_save_result and reached_preemption:
-      if is_saving_in_progress:
-        skip_reason = 'save_in_progress'
-      elif context.skip_reason is not None:
-        skip_reason = context.skip_reason
-      elif self._is_continuous_checkpointing_enabled():
-        skip_reason = (
-            save_decision_policy_lib.SKIP_REASON_MINIMUM_INTERVAL_NOT_MET
-        )
-      else:
-        skip_reason = 'policy_rejected'
-      self._record_preemption_save_skipped(step, current_time, skip_reason)
-    return should_save_result
 
   def _get_save_directory(
       self,
@@ -1612,21 +1487,13 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # checkpointers are AsyncCheckpointers.
     # Must happen after `should_save` to avoid blocking callers.
     step_stats.wait_for_prev_start_time = time.time()
-    if self._last_save_time is not None:
-      # This may be negative if we arrive at
-      # wait_until_finished() before the save completed.
-      # TODO: b/448361885 - Investigate if we can make this more robust to
-      # manual wait_until_finished() calls.
-      step_stats.time_between_consecutive_saves_sec = (
-          step_stats.wait_for_prev_start_time - self._last_save_time
-      )
-      jax.monitoring.record_event_duration_secs(
-          '/jax/orbax/checkpoint_manager/time_between_consecutive_saves_secs',
-          step_stats.time_between_consecutive_saves_sec,
-          continuous_checkpointing_enabled=int(
-              self._is_continuous_checkpointing_enabled()
-          ),
-      )
+    telemetry.record_time_between_consecutive_saves(
+        step_stats,
+        last_save_time=self._last_save_time,
+        continuous_checkpointing_enabled=(
+            self._is_continuous_checkpointing_enabled()
+        ),
+    )
     in_save_wait_start_time = time.time()
     if cancel_in_progress:
       self.cancel()
@@ -1637,17 +1504,10 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # kept in step statistics but must not be attributed to this save's
     # blocking phase metrics.
     in_save_wait_duration_secs = time.time() - in_save_wait_start_time
-    step_stats.wait_for_prev_duration_secs = self._wait_for_prev_save_duration
+    telemetry.record_wait_for_prev_save(
+        step_stats, self._wait_for_prev_save_duration
+    )
     self._wait_for_prev_save_duration = 0.0
-    if (
-        step_stats.wait_for_prev_duration_secs
-        > _WAIT_FOR_PREV_SAVE_WARNING_THRESHOLD_SECS
-    ):
-      logging.warning(
-          'Waiting for previous save to complete took %f seconds. If this'
-          ' number is high, consider checkpointing less frequently.',
-          step_stats.wait_for_prev_duration_secs,
-      )
     # We consider the save in progress only when we have finished waiting for
     # previous save to complete.
     self._save_progress_tracker.set(True)
@@ -1740,13 +1600,9 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
             custom_metadata=custom_metadata,
             force=True,
         )
-        jax.monitoring.record_event_duration_secs(
-            '/jax/orbax/write/checkpoint_start_sync_duration_secs',
-            cm_start_sync_duration,
-        )
-        jax.monitoring.record_event_duration_secs(
-            '/jax/orbax/write/blocking_wait_prev_duration_secs',
-            in_save_wait_duration_secs,
+        telemetry.record_blocking_save_waits(
+            start_sync_duration_secs=cm_start_sync_duration,
+            wait_prev_duration_secs=in_save_wait_duration_secs,
         )
     step_stats.checkpointer_blocking_duration_secs = (
         time.time() - step_stats.checkpointer_blocking_start_time
@@ -1785,43 +1641,19 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         processes=self._multiprocessing_options.active_processes,
     )
 
-    current_thread = threading.current_thread()
     if is_async_checkpointer(self._checkpointer):
-
-      def launch_finalize_thread() -> _FinalizeThread:
-        is_finalize_in_progress = self._finalize_thread.map(
-            lambda t: t is not None and t.is_alive()
-        )
-        assert not is_finalize_in_progress, (
-            'Save finalization already in progress for'
-            f' step={self._finalize_thread.get_not_none().step()}'
-        )
-        finalize_thread_name = 'save_finalize'
-        logging.info(
-            '[process=%s][thread=%s][step=%s] Starting CheckpointManager Save'
-            ' Finalize thread=%s',
-            process_index,
-            current_thread.name,
-            step,
-            finalize_thread_name,
-        )
-        finalize_thread = _FinalizeThread(
-            step=step,
-            name=finalize_thread_name,
-            target=self._finalize,
-            args=(step, steps_to_remove),
-        )
-        finalize_thread.start()
-        return finalize_thread
-
-      self._finalize_thread.set_from(launch_finalize_thread)
-
+      save_finalization.start(
+          self._finalize_thread,
+          step=step,
+          target=self._finalize,
+          args=(step, steps_to_remove),
+      )
     else:
       self._finalize(step, steps_to_remove)
       logging.info(
           '[process=%s][thread=%s][step=%s] Finished synchronous save.',
           process_index,
-          current_thread.name,
+          threading.current_thread().name,
           step,
       )
 
@@ -1834,15 +1666,8 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
   def _is_continuous_checkpointing_enabled(self) -> bool:
     """Returns True if continuous checkpointing is enabled."""
-    decision_policy = self._options.save_decision_policy
-    policies = (
-        decision_policy.policies
-        if isinstance(decision_policy, save_decision_policy_lib.AnySavePolicy)
-        else [decision_policy]
-    )
-    return any(
-        isinstance(p, save_decision_policy_lib.ContinuousCheckpointingPolicy)
-        for p in policies
+    return save_decision_policy_lib.is_continuous_checkpointing_enabled(
+        self._options.save_decision_policy
     )
 
   def _maybe_get_default_item(
@@ -2270,78 +2095,27 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         as opposed to the automatic wait inside `save()` or `close()`.
     """
     start_time = time.time()
-    process_index = multihost.process_index()
-    current_thread = threading.current_thread()
-    finalize_thread_name = None
-    step = None
-
     try:
-      if self._finalize_thread.map(
-          lambda t: t is None or (not t.is_alive() and t.exception is None)
-      ):
-        logging.info(
-            '[process=%s][thread=%s][wait_until_finished] No Save Finalize'
-            ' thread to wait for. Returning.',
-            process_index,
-            current_thread.name,
-        )
-        return
-
-      step = self._finalize_thread.get_not_none().step()
-      finalize_thread_name = self._finalize_thread.get_not_none().name
-
-      logging.info(
-          '[process=%s][thread=%s][step=%s][wait_until_finished] Waiting for'
-          ' Save Finalize thread (%s) to complete.',
-          process_index,
-          current_thread.name,
-          step,
-          finalize_thread_name,
-      )
-      # Let all threads join and wait for the finalize thread to complete.
-      # Don't call join() with a lock otherwise we will end up serializing the
-      # access to the finalize thread.
-      self._finalize_thread.get_not_none().join()
-      logging.info(
-          '[process=%s][thread=%s][step=%s][wait_until_finished] Done'
-          ' waiting for Save Finalize thread (%s) running at step=%d.',
-          process_index,
-          current_thread.name,
-          step,
-          finalize_thread_name,
-          step,
-      )
-    except BaseException:  # pylint:disable=broad-exception-caught
-      logging.exception(
-          '[process=%s][thread=%s][step=%s][wait_until_finished] Save'
-          ' Finalize thread (%s) failed.',
-          process_index,
-          current_thread.name,
-          step,
-          finalize_thread_name,
-      )
       # `save()` already added the failed step and pruned old steps from the
       # in-memory view, but old steps are only deleted from disk after a
-      # successful finalize. Restore the view from before the failed save.
-      self._checkpoints.set(self._prior_checkpoints)
-      self._latest_checkpoint_time = self._prior_checkpoint_time
-      raise
+      # successful finalize. If it failed, restore the view from before the
+      # failed save.
+      save_finalization.wait(
+          self._finalize_thread, on_failure=self._restore_prior_checkpoints
+      )
     finally:
-      duration = time.time() - start_time
-      if duration > 0 and current_thread is threading.main_thread():
-        jax.monitoring.record_event_duration_secs(
-            '/jax/checkpoint/write/wait_for_prev_duration_secs',
-            duration,
-        )
-        self._wait_for_prev_save_duration += duration
-        if manual:
-          # Explicit user call (e.g. before eval or restore), as opposed to the
-          # automatic wait inside `save()` (recorded as
-          # /jax/orbax/write/blocking_wait_prev_duration_secs) or `close()`.
-          jax.monitoring.record_event_duration_secs(
-              '/jax/orbax/write/manual_wait_until_finished_duration_secs',
-              duration,
-          )
+      # An explicit user call (`manual`), e.g. before eval or restore, is also
+      # recorded as /jax/orbax/write/manual_wait_until_finished_duration_secs,
+      # unlike the automatic wait inside `save()` (recorded as
+      # /jax/orbax/write/blocking_wait_prev_duration_secs) or `close()`.
+      self._wait_for_prev_save_duration += (
+          save_finalization.record_wait_duration(start_time, manual=manual)
+      )
+
+  def _restore_prior_checkpoints(self) -> None:
+    """Restores the checkpoints from before the latest save."""
+    self._checkpoints.set(self._prior_checkpoints)
+    self._latest_checkpoint_time = self._prior_checkpoint_time
 
   def is_saving_in_progress(self) -> bool:
     """Returns whether a checkpoint save is in progress."""
@@ -2377,39 +2151,12 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       return
     finalize_thread.mark_cancel_handled()
     in_flight_step = finalize_thread.step()
-    is_primary_host = multihost.is_primary_host(
-        self._multiprocessing_options.primary_host
-    )
-    was_cancelled = False
-    if is_primary_host:
-      was_cancelled = finalize_thread.try_cancel()
-    if (
-        not multihost.should_skip_process_sync(
-            self._multiprocessing_options.active_processes
-        )
-        and self._multiprocessing_options.primary_host is not None
+    if not save_finalization.agree_to_cancel(
+        finalize_thread,
+        primary_host=self._multiprocessing_options.primary_host,
+        active_processes=self._multiprocessing_options.active_processes,
+        signals_namespace=self._signals_namespace,
     ):
-      client = signaling_client.get_signaling_client()
-      operation_id = synchronization.OperationIdGenerator.next_operation_id()
-      cancel_barrier_key = (
-          f'{self._signals_namespace}_checkpoint_manager_cancel_'
-          f'{operation_id}_{in_flight_step}/'
-      )
-      if is_primary_host:
-        client.key_value_set(
-            cancel_barrier_key,
-            str(int(was_cancelled)),
-            allow_overwrite=True,
-        )
-      was_cancelled = bool(
-          int(
-              client.blocking_key_value_get(
-                  cancel_barrier_key,
-                  timeout_secs=multihost.coordination_timeout(),
-              )
-          )
-      )
-    if not was_cancelled:
       self._wait_until_finished()
       logging.info(
           '[process=%s] CheckpointManager.cancel() called with no save in'
@@ -2427,8 +2174,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       self._checkpointer.cancel()
     self._wait_until_finished()
     self._checkpoint_deleter.delete(in_flight_step)
-    self._checkpoints.set(self._prior_checkpoints)
-    self._latest_checkpoint_time = self._prior_checkpoint_time
+    self._restore_prior_checkpoints()
 
   def _finalize_checkpoint(self, step: int):
     """Executes final actions just before the checkpoint write completes.
@@ -2457,61 +2203,32 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       # since program start.
       if self.reached_preemption(step):
         assert not self._checkpoints.empty()
-        duration = self._checkpoints[-1].time - self._prior_checkpoint_time
-        jax.monitoring.record_event_duration_secs(
-            '/jax/checkpoint/write/preempt/duration_saved_secs',
-            duration.total_seconds(),
-            continuous_checkpointing_enabled=int(
+        telemetry.record_preemption_duration_saved(
+            self._checkpoints[-1].time,
+            self._prior_checkpoint_time,
+            continuous_checkpointing_enabled=(
                 self._is_continuous_checkpointing_enabled()
             ),
         )
 
   def _finalize(self, step: int, steps_to_remove: List[int]):
     """Finalizes individual items and starts garbage collection."""
-    process_index = multihost.process_index()
-    current_thread = threading.current_thread()
-    try:
+
+    def wait_for_save():
       self._non_blocking_metadata_store.wait_until_finished()
       self._wait_for_checkpointers()
-      finalize_thread = self._finalize_thread.get()
-      if (
-          finalize_thread is not None
-          and not finalize_thread.try_begin_finalize()
-      ):
-        logging.info(
-            '[process=%s][thread=%s][step=%s] Checkpoint save was cancelled;'
-            ' skipping finalization and garbage collection.',
-            process_index,
-            current_thread.name,
-            step,
-        )
-        return
-      # If an error is encountered while waiting for commit futures to complete,
-      # we will not proceed past this point.
-      self._finalize_checkpoint(step)
-      remove_steps_start_time = time.time()
-      self._checkpoint_deleter.delete_steps(steps_to_remove)
-      jax.monitoring.record_event_duration_secs(
-          '/jax/checkpoint/write/remove_steps_duration_secs',
-          time.time() - remove_steps_start_time,
+
+    try:
+      save_finalization.finalize(
+          step,
+          steps_to_remove,
+          finalize_thread=self._finalize_thread,
+          wait_for_save=wait_for_save,
+          finalize_checkpoint=self._finalize_checkpoint,
+          checkpoint_deleter=self._checkpoint_deleter,
+          save_progress_tracker=self._save_progress_tracker,
       )
     finally:
-      logging.info(
-          '[process=%s][thread=%s][step=%s] CheckpointManager Save Finalize is'
-          ' syncing with other hosts...',
-          process_index,
-          current_thread.name,
-          step,
-      )
-      # Set save in progress does a barrier sync so we don't need to do it here.
-      self._save_progress_tracker.set(False)
-      logging.info(
-          '[process=%s][thread=%s][step=%s] CheckpointManager Save Finalize is'
-          ' done on all hosts.',
-          process_index,
-          current_thread.name,
-          step,
-      )
       # This time is tracked for metric purposes only.
       self._last_save_time = time.time()
 
