@@ -91,7 +91,7 @@ def add_internal_checkpointables(
     The updated dictionary of checkpointables.
   """
   # Global registration ties metrics key to JsonHandler.
-  if metrics:
+  if metrics is not None:
     checkpointables[checkpoint_layout.METRICS_CHECKPOINTABLE_KEY] = metrics
   return checkpointables
 
@@ -216,6 +216,9 @@ class _SaveResponse(AsyncResponse[None]):
           '[process=%s] Finished writing checkpoint metadata.',
           multihost.process_index(),
       )
+      callback = self._context.async_options.post_finalization_callback
+      if callback is not None:
+        callback()
       await atomicity.on_commit_callback(
           self._temporary_path.temporary_path,
           checkpoint_start_time=self._start_time,
@@ -414,8 +417,26 @@ def save_checkpointables_impl(
     overwrite: bool,
     custom_metadata: tree_types.JsonType | None,
     partial_save: bool = False,
+    metrics: tree_types.JsonType | None = None,
 ) -> async_types.AsyncResponse[None]:
-  """See caller docstrings."""
+  """Starts saving `checkpointables` to `path` and returns an `AsyncResponse`.
+
+  Args:
+    path: Destination checkpoint directory.
+    checkpointables: Mapping from checkpointable name to object to save.
+    async_origin: Whether this save originates from an async API.
+    overwrite: Whether to overwrite an existing checkpoint at `path` instead of
+      raising an error.
+    custom_metadata: Optional user metadata to record in the step metadata.
+    partial_save: Whether to write only the provided checkpointables into an
+      unfinalized checkpoint without committing a whole checkpoint.
+    metrics: Metrics saved as the reserved `metrics` checkpointable. Used by
+      `training.Checkpointer`, not exposed by the public free functions.
+
+  Returns:
+    An `AsyncResponse` whose `result()` blocks until the save completes and
+    returns `None`.
+  """
   validation.validate_save_checkpointables(checkpointables)
   start_time = time.time()
   event_tracking.OperationRecorder(
@@ -438,7 +459,7 @@ def save_checkpointables_impl(
   # Prevent internal mutation from affecting the caller.
   checkpointables = dict(checkpointables)
   checkpointables = add_internal_checkpointables(
-      checkpointables, context=context
+      checkpointables, context=context, metrics=metrics
   )
   snapshot_type = snapshot_lib.SnapshotType.EMPTY if partial_save else None
   temporary_path = _TemporaryPathAwaitingCreation(
