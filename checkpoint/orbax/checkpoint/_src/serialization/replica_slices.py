@@ -54,6 +54,20 @@ class SliceArgs:
   axis: int
 
 
+@functools.cache
+def _get_device_mesh(devices: tuple[jax.Device, ...]) -> jax.sharding.Mesh:
+  """Returns a cached 1D Mesh for the given device tuple."""
+  return jax.sharding.Mesh(np.array(devices), ('data',))
+
+
+def _device_key(arr: jax.Array) -> tuple[jax.Device, ...]:
+  """Returns a deterministic hashable device tuple for an array's sharding."""
+  device_set = arr.sharding.device_set  # pyrefly: ignore[missing-attribute]
+  if len(device_set) == 1:
+    return tuple(device_set)
+  return tuple(sorted(device_set, key=lambda d: d.id))
+
+
 @dataclasses.dataclass(frozen=True)
 class ReplicaSlice:
   """ReplicaSlice.
@@ -83,6 +97,16 @@ class ReplicaSlice:
   def is_on_host(self):
     return isinstance(self.unsliced_data, np.ndarray)
 
+  def _slice_in_current_mesh(self) -> jax.Array:
+    """Slices `unsliced_data` assuming a compatible mesh is already active."""
+    assert self.slice_args is not None
+    return jax.lax.slice_in_dim(
+        self.unsliced_data,
+        start_index=self.slice_args.start_index,
+        limit_index=self.slice_args.limit_index,
+        axis=self.slice_args.axis,
+    )
+
   def data(self):
     """Returns the sliced data for this replica.
 
@@ -91,21 +115,12 @@ class ReplicaSlice:
     """
     if self.slice_args is None:
       return self.unsliced_data
-    else:
-      # If a global mesh is set, slice_in_dim can fail with incompatible device
-      # errors. To avoid this, we temporarily set a mesh constructed from
-      # array's devices.
-      mesh = jax.sharding.Mesh(
-          np.array(list(self.unsliced_data.sharding.device_set)), ('data',)  # pyrefly: ignore[missing-attribute]
-      )
-      with jax.sharding.set_mesh(mesh):
-        sliced_data = jax.lax.slice_in_dim(
-            self.unsliced_data,
-            start_index=self.slice_args.start_index,
-            limit_index=self.slice_args.limit_index,
-            axis=self.slice_args.axis,
-        )
-      return sliced_data
+    # If a global mesh is set, slice_in_dim can fail with incompatible device
+    # errors. To avoid this, we temporarily set a cached mesh constructed from
+    # the array's devices.
+    mesh = _get_device_mesh(_device_key(self.unsliced_data))  # pyrefly: ignore[bad-argument-type]
+    with jax.sharding.set_mesh(mesh):
+      return self._slice_in_current_mesh()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -599,9 +614,9 @@ def transfer_arrays_to_host(
 
   def async_transfer_slice(
       rslice: ReplicaSlice,
+      data: jax.Array,
   ) -> tuple[ReplicaSlice, jax.Array]:
     assert not rslice.is_on_host
-    data = rslice.data()
     assert isinstance(data, jax.Array)
     device = data.device
     # Start the asynchronous device-to-host copy
@@ -630,10 +645,34 @@ def transfer_arrays_to_host(
       )
       for arr, arr_replica_id in zip(arrays, replica_ids)
   ]
+  # Group slices requiring on-device slicing by device so we enter `set_mesh`
+  # once per device instead of once per leaf/slice.
+  sliced_data_by_pos: dict[tuple[int, int], jax.Array] = {}
+  slices_by_device: dict[
+      tuple[jax.Device, ...], list[tuple[int, int, ReplicaSlice]]
+  ] = collections.defaultdict(list)
+  for arr_idx, rslices in enumerate(rslices_per_array):
+    for sl_idx, rslice in enumerate(rslices.replica_slices):
+      if rslice.slice_args is not None:
+        dev_key = _device_key(rslice.unsliced_data)  # pyrefly: ignore[bad-argument-type]
+        slices_by_device[dev_key].append((arr_idx, sl_idx, rslice))
+  for dev_key, items in slices_by_device.items():
+    with jax.sharding.set_mesh(_get_device_mesh(dev_key)):
+      for arr_idx, sl_idx, rslice in items:
+        sliced_data_by_pos[(arr_idx, sl_idx)] = rslice._slice_in_current_mesh()  # pylint: disable=protected-access
+
   # Kick off transfers for all replica slices to be saved.
   transfers_per_array = [
-      [async_transfer_slice(rslice) for rslice in rslices.replica_slices]
-      for rslices in rslices_per_array
+      [
+          async_transfer_slice(
+              rslice,
+              rslice.unsliced_data  # pyrefly: ignore[bad-argument-type]
+              if rslice.slice_args is None
+              else sliced_data_by_pos[(arr_idx, sl_idx)],
+          )
+          for sl_idx, rslice in enumerate(rslices.replica_slices)
+      ]
+      for arr_idx, rslices in enumerate(rslices_per_array)
   ]
   # Wait for all the transferred data to be ready.
   return [
