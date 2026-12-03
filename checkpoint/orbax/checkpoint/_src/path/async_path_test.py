@@ -24,6 +24,7 @@ from etils import epath
 from orbax.checkpoint._src.path import async_path
 
 
+
 class AsyncPathTest(parameterized.TestCase):
 
   def setUp(self):
@@ -243,6 +244,17 @@ class AsyncPathTest(parameterized.TestCase):
       self.assertEqual(list(matches), [child])
 
     asyncio.run(_test())
+
+  def test_rename(self):
+    src = self.test_dir / 'src'
+    src.mkdir()
+    dst = self.test_dir / 'dst'
+
+    asyncio.run(async_path.rename(src, dst))
+
+    self.assertFalse(src.exists())
+    self.assertTrue(dst.exists())
+
 
 
 if __name__ == '__main__':

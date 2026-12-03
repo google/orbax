@@ -153,7 +153,12 @@ def _background_wait_for_commit_futures(
       ) from e
 
   if utils.is_primary_host(primary_host):
-    on_commit_callback()
+    # Give the final rename only the time left, so a stuck rename cannot hang
+    # the save.
+    with async_path.rename_deadline(
+        thread_start_time + timeout_secs, timeout_secs
+    ):
+      on_commit_callback()
   if process_count > 1:
     # Block until process 0 completes on_commit_callback.
     try:
