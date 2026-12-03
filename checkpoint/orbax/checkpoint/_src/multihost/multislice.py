@@ -332,9 +332,18 @@ def _globalize_single_replica_arrays(
 def _sum_over_replica_axis(
     tree: tuple[jax.Array, ...],
 ) -> tuple[jax.Array, ...]:
-  # Module-level so JAX's jit cache, keyed on the function object, can hit
-  # across chunks and across calls instead of recompiling each one.
-  return jax.tree.map(lambda x: jnp.sum(x, axis=0, dtype=x.dtype), tree)
+  def sum_leaf(x):
+    # Typed keys cannot use arithmetic operations. Reduce on the raw key
+    # buffers then wrap the result with the original PRNG implementation
+    # https://docs.jax.dev/en/latest/jep/9263-typed-keys.html#key-arithmetic
+    if jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+      impl = jax.random.key_impl(x)
+      raw = jax.random.key_data(x)
+      raw = jnp.sum(raw, axis=0, dtype=raw.dtype)
+      return jax.random.wrap_key_data(raw, impl=impl)
+    return jnp.sum(x, axis=0, dtype=x.dtype)
+
+  return jax.tree.map(sum_leaf, tree)
 
 
 def _merge_program(
