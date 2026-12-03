@@ -597,5 +597,170 @@ class SaveDecisionPolicyTest(parameterized.TestCase):
     self.assertEqual(cancel_calls, 1)
 
 
+class _FakePolicy(save_decision_policy_lib.SaveDecisionPolicy):
+  """Returns `result`, optionally setting `context.skip_reason`."""
+
+  def __init__(self, result: bool, skip_reason: str | None = None):
+    self.result = result
+    self.skip_reason = skip_reason
+    self.steps: list[int] = []
+
+  def should_save(
+      self,
+      step: save_decision_policy_lib.PolicyCheckpointInfo,
+      previous_steps: Sequence[save_decision_policy_lib.PolicyCheckpointInfo],
+      *,
+      context: DecisionContext,
+  ) -> bool:
+    del previous_steps
+    self.steps.append(step.step)
+    if self.skip_reason is not None:
+      context.skip_reason = self.skip_reason
+    return self.result
+
+
+class ShouldSaveTest(parameterized.TestCase):
+
+  def should_save(
+      self,
+      step: int,
+      policy: save_decision_policy_lib.SaveDecisionPolicy,
+      *,
+      latest_step: int | None = None,
+      reached_preemption: bool = False,
+      is_saving_in_progress: bool = False,
+      previous_steps: Sequence[CheckpointInfo] = (),
+  ) -> tuple[bool, list[str]]:
+    """Returns the decision and the recorded preemption skip reasons."""
+    reasons: list[str] = []
+    context = DecisionContext(
+        is_saving_in_progress=is_saving_in_progress,
+        in_progress_step=None,
+        reached_preemption=reached_preemption,
+        multiprocessing_options=options_lib.MultiprocessingOptions(),
+        cancel_in_progress_save=lambda: None,
+    )
+    result = save_decision_policy_lib.should_save(
+        step,
+        policy=policy,
+        previous_steps=previous_steps,
+        latest_step=latest_step,
+        context=context,
+        directory="/root",
+        record_preemption_save_skipped=lambda s, t, r: reasons.append(r),
+    )
+    return result, reasons
+
+  @parameterized.parameters(True, False)
+  def test_returns_policy_decision(self, policy_result):
+    policy = _FakePolicy(policy_result)
+    self.assertEqual(
+        self.should_save(5, policy, latest_step=4), (policy_result, [])
+    )
+    self.assertEqual(policy.steps, [5])
+
+  @parameterized.parameters(4, 5)
+  def test_skips_at_or_before_latest_step(self, step):
+    policy = _FakePolicy(True)
+    self.assertEqual(self.should_save(step, policy, latest_step=5), (False, []))
+    self.assertEmpty(policy.steps)
+
+  def test_records_step_already_saved_on_preemption(self):
+    self.assertEqual(
+        self.should_save(
+            5, _FakePolicy(True), latest_step=5, reached_preemption=True
+        ),
+        (False, ["step_already_saved"]),
+    )
+
+  def test_records_nothing_when_saving_on_preemption(self):
+    self.assertEqual(
+        self.should_save(5, _FakePolicy(True), reached_preemption=True),
+        (True, []),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="save_in_progress",
+          policy=_FakePolicy(False),
+          is_saving_in_progress=True,
+          previous_steps=(),
+          expected_reason="save_in_progress",
+      ),
+      dict(
+          testcase_name="minimum_interval_not_met",
+          policy=save_decision_policy_lib.AnySavePolicy([
+              _FakePolicy(False),
+              ContinuousCheckpointingPolicy(minimum_interval_secs=3600),
+          ]),
+          is_saving_in_progress=False,
+          # Saved just now, so the minimum interval is not met.
+          previous_steps=(
+              CheckpointInfo(
+                  step=4,
+                  time=datetime.datetime.now(tz=datetime.timezone.utc),
+                  metrics=None,
+              ),
+          ),
+          expected_reason="minimum_interval_not_met",
+      ),
+      dict(
+          testcase_name="reason_from_policy",
+          policy=_FakePolicy(False, skip_reason="deferred_for_target_step"),
+          is_saving_in_progress=False,
+          previous_steps=(),
+          expected_reason="deferred_for_target_step",
+      ),
+      dict(
+          testcase_name="policy_rejected",
+          policy=_FakePolicy(False),
+          is_saving_in_progress=False,
+          previous_steps=(),
+          expected_reason="policy_rejected",
+      ),
+  )
+  def test_records_reason_when_rejected_on_preemption(
+      self, policy, is_saving_in_progress, previous_steps, expected_reason
+  ):
+    self.assertEqual(
+        self.should_save(
+            5,
+            policy,
+            latest_step=4,
+            reached_preemption=True,
+            is_saving_in_progress=is_saving_in_progress,
+            previous_steps=previous_steps,
+        ),
+        (False, [expected_reason]),
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="none", policy=None, expected=False),
+      dict(
+          testcase_name="fixed_interval",
+          policy=save_decision_policy_lib.FixedIntervalPolicy(1),
+          expected=False,
+      ),
+      dict(
+          testcase_name="continuous",
+          policy=ContinuousCheckpointingPolicy(),
+          expected=True,
+      ),
+      dict(
+          testcase_name="any_with_continuous",
+          policy=save_decision_policy_lib.AnySavePolicy([
+              save_decision_policy_lib.FixedIntervalPolicy(1),
+              ContinuousCheckpointingPolicy(),
+          ]),
+          expected=True,
+      ),
+  )
+  def test_is_continuous_checkpointing_enabled(self, policy, expected):
+    self.assertEqual(
+        save_decision_policy_lib.is_continuous_checkpointing_enabled(policy),
+        expected,
+    )
+
+
 if __name__ == "__main__":
   absltest.main()
