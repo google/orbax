@@ -71,6 +71,37 @@ class TransferPriority(enum.Enum):
   UNKNOWN = 3
 
 
+def validate_transfer_priority(
+    priority: TransferPriority | None,
+    *,
+    keypath: tree_types.PyTreePath | None = None,
+) -> TransferPriority | None:
+  """Validates a ``key_priority`` return value and returns it unchanged.
+
+  Args:
+    priority: Value returned by ``SerializationStatusCallback.key_priority``: a
+      ``TransferPriority``, or ``None`` to abstain from assigning a priority.
+    keypath: Optional PyTree keypath used in error messages.
+
+  Returns:
+    ``priority``.
+
+  Raises:
+    ValueError: If ``priority`` is ``TransferPriority.UNKNOWN``, or is neither a
+      ``TransferPriority`` nor ``None``.
+  """
+  if priority is None:
+    return None
+  if not isinstance(priority, TransferPriority):
+    raise ValueError(
+        f'Invalid transfer priority {priority!r} for key {keypath}: expected a'
+        ' TransferPriority or None.'
+    )
+  if priority == TransferPriority.UNKNOWN:
+    raise ValueError(f'Prioritization is unknown for key {keypath}.')
+  return priority
+
+
 class IoDirection(enum.Enum):
   READ = 'read'
   WRITE = 'write'
@@ -126,19 +157,25 @@ class SerializationStatusCallback(Protocol):
     )
   """
 
-  def key_priority(self, keypath: tree_types.PyTreePath) -> TransferPriority:
+  def key_priority(
+      self, keypath: tree_types.PyTreePath
+  ) -> TransferPriority | None:
     """Returns the transfer priority for a parameter.
 
     Called during save initialization when a device-to-host transfer concurrency
     limit is configured (via ``transfer_concurrent_bytes`` or
     ``regulator_options``).
 
+    Returning ``None`` abstains from assigning a priority to ``keypath``. A
+    parameter that no callback assigns a priority to is transferred with
+    ``TransferPriority.SYNCHRONOUS``, which preserves buffer donation safety.
+
     Args:
       keypath: The PyTree keypath of the parameter being checked.
 
     Returns:
       A :py:class:`TransferPriority` indicating how the transfer should be
-      scheduled.
+      scheduled, or ``None`` to abstain.
     """
     ...
 
@@ -195,7 +232,7 @@ class DefaultSerializationStatusCallback(SerializationStatusCallback):
   :py:class:`SerializationStatusCallback` methods.
   """
 
-  def key_priority(self, _: tree_types.PyTreePath) -> TransferPriority:
+  def key_priority(self, _: tree_types.PyTreePath) -> TransferPriority | None:
     """Callback for when the parameter is checked for transfer priority."""
     return TransferPriority.SYNCHRONOUS
 
