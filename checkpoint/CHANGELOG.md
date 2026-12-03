@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Deferral starts once 3 saves have completed. Off by default.
 - #v1 Add `find_latest` in `orbax.checkpoint.v1.path.step` to find the latest
   committed checkpoint step metadata without initializing a `Checkpointer`.
+- Added `CompressionPreset` (`NONE`, `ZSTD`) to `orbax.checkpoint.options`,
+  and added `compression` options to `PyTreeCheckpointHandler` and
+  `PyTreeCheckpointer` (deprecating `use_compression: bool`).
 
 ### Changed
 
