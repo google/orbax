@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `CompressionPreset` (`NONE`, `ZSTD`) to `orbax.checkpoint.options`,
   and added `compression` options to `PyTreeCheckpointHandler` and
   `PyTreeCheckpointer` (deprecating `use_compression: bool`).
+- `ReplicatorCheckpointManager.all_steps()` works with colocated Python
+  (`use_colocated_python=True`) instead of raising `NotImplementedError`. It
+  returns the steps present on every worker, from at most each worker's latest
+  128 (`MAX_TRACKED_STEPS`). `read=True` still raises in that mode, as
+  `reload()` does.
 
 ### Changed
 
