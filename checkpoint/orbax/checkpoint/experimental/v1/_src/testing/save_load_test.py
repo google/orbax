@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import re
 import threading
 import time
@@ -47,6 +48,7 @@ from orbax.checkpoint.experimental.v1._src.handlers import registration
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.path import async_utils
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
+from orbax.checkpoint.experimental.v1._src.saving import execution as saving_execution
 from orbax.checkpoint.experimental.v1._src.synchronization import multihost
 from orbax.checkpoint.experimental.v1._src.synchronization import synchronization
 from orbax.checkpoint.experimental.v1._src.testing import array_utils as array_test_utils
@@ -154,6 +156,40 @@ class SaveLoadTestSuite:
       self.save_and_wait(self.directory, self.pytree, use_async=use_async)
       loaded = self.load_and_wait(self.directory, use_async=use_async)
       test_utils.assert_tree_equal(self, self.pytree, loaded)
+
+    @parameterized.parameters((True,), (False,))
+    def test_post_finalization_callback(self, use_async):
+      committed_when_called = []
+      ctx = ocp.Context()
+      ctx.async_options.post_finalization_callback = (
+          lambda: committed_when_called.append(self.directory.exists())
+      )
+      with ctx:
+        self.save_and_wait(self.directory, self.pytree, use_async=use_async)
+      # Like v0, runs once on the primary host, before the atomic commit.
+      if multihost.is_primary_host(0):
+        self.assertEqual(committed_when_called, [False])
+      else:
+        self.assertEmpty(committed_when_called)
+      self.assertTrue(self.directory.exists())
+
+    @parameterized.parameters(({'loss': 0.5},), ({},))
+    def test_internal_metrics_param(self, metrics):
+      saving_execution.save_checkpointables_impl(
+          self.directory,
+          {'state': self.numpy_pytree},
+          async_origin=False,
+          overwrite=False,
+          custom_metadata=None,
+          metrics=metrics,
+      ).result()
+      self.assertEqual(
+          json.loads((self.directory / 'metrics' / 'metrics').read_text()),
+          metrics,
+      )
+      self.assertSameElements(
+          ocp.load_checkpointables(self.directory).keys(), ['state']
+      )
 
     def test_save_async(self):
       start_serialize = threading.Event()
