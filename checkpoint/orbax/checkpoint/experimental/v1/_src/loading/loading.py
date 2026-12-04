@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 import functools
 import time
 from typing import Any, Protocol, TypeVar
@@ -46,6 +46,7 @@ from typing_extensions import deprecated
 STATE_CHECKPOINTABLE_KEY = checkpoint_layout.STATE_CHECKPOINTABLE_KEY
 AUTO_CHECKPOINTABLE_KEY = checkpoint_layout.AUTO_CHECKPOINTABLE_KEY
 AbstractPyTree = tree_types.PyTreeOf[tree_types.AbstractLeaf]
+_PyTree = tree_types.PyTreeOf[tree_types.Leaf]
 CheckpointMetadata = metadata_types.CheckpointMetadata
 PLACEHOLDER = ...
 
@@ -108,6 +109,47 @@ def _standardize_abstract_checkpointables(
         _resolve_abstract_mesh, abstract_checkpointables
     )
   return abstract_checkpointables
+
+
+def _run_recorded_load(
+    path: path_types.PathLike,
+    fn: Callable[[float, event_tracking.OperationRecorder], _T],
+    *,
+    async_origin: bool,
+) -> _T:
+  """Synchronizes operation ID, starts a load recorder, and runs `fn`.
+
+  Args:
+    path: Target checkpoint path being loaded.
+    fn: Callable receiving `(start_time, recorder)` to execute the load.
+    async_origin: Whether the load operation runs asynchronously.
+
+  Returns:
+    The return value of `fn`.
+  """
+  start_time = time.time()
+  ctx = context_lib.get_context()
+  # Ensure the operation ID is incremented as soon as possible. This must be
+  # done uniquely for each load operation.
+  asyncio_utils.run_sync(
+      synchronization.synchronize_next_operation_id(
+          prefix=ctx.multiprocessing_options.barrier_sync_key_prefix,
+          processes=ctx.multiprocessing_options.active_processes,
+      )
+  )
+  recorder = event_tracking.OperationRecorder(
+      # path_types.PathLike is not narrowed to epath.PathLike by pyrefly.
+      path,  # pyrefly: ignore[bad-argument-type]
+      operation_type=event_tracking.OperationType.LOAD,
+      async_origin=async_origin,
+      operation_id=synchronization.get_operation_id(),
+  )
+  recorder.record_start(start_time)
+  try:
+    return fn(start_time, recorder)
+  except BaseException as e:
+    recorder.record_failure(e)
+    raise
 
 
 def load(
@@ -194,13 +236,29 @@ def load(
   Returns:
     The restored `PyTree`.
   """
-  start_time = time.time()
-  event_tracking.OperationRecorder(
-      path,  # pyrefly: ignore[bad-argument-type]
-      operation_type=event_tracking.OperationType.LOAD,
+  return _run_recorded_load(
+      path,
+      functools.partial(
+          _load_pytree_impl,
+          path=path,
+          abstract_state=abstract_state,
+          checkpointable_name=checkpointable_name,
+      ),
       async_origin=False,
-  ).record_start(start_time)
+  )
 
+
+def _load_pytree_impl(
+    start_time: float,
+    recorder: event_tracking.OperationRecorder,
+    *,
+    path: path_types.PathLike,
+    abstract_state: (
+        AbstractPyTree | CheckpointMetadata[AbstractPyTree] | None
+    ),
+    checkpointable_name: str | None,
+) -> _PyTree:
+  """See `load` docstring."""
   abstract_state = _standardize_abstract_checkpointables(abstract_state)
   validation.validate_state_checkpointable_name(checkpointable_name)
   validation.validate_abstract_state(abstract_state)
@@ -222,6 +280,7 @@ def load(
           abstract_state=abstract_state,
       ),
       start_time=start_time,
+      recorder=recorder,
   )
 
   return loaded_pytree
@@ -335,13 +394,29 @@ def load_checkpointables(
   Raises:
     FileNotFoundError: If the checkpoint path does not exist.
   """
-  start_time = time.time()
-  event_tracking.OperationRecorder(
-      path,  # pyrefly: ignore[bad-argument-type]
-      operation_type=event_tracking.OperationType.LOAD,
+  return _run_recorded_load(
+      path,
+      functools.partial(
+          _load_checkpointables_impl,
+          path=path,
+          abstract_checkpointables=abstract_checkpointables,
+      ),
       async_origin=False,
-  ).record_start(start_time)
+  )
 
+
+def _load_checkpointables_impl(
+    start_time: float,
+    recorder: event_tracking.OperationRecorder,
+    *,
+    path: path_types.PathLike,
+    abstract_checkpointables: (
+        dict[str, AbstractCheckpointable]
+        | CheckpointMetadata[dict[str, AbstractCheckpointable]]
+        | None
+    ),
+) -> dict[str, Checkpointable]:
+  """See `load_checkpointables` docstring."""
   abstract_checkpointables = _standardize_abstract_checkpointables(
       abstract_checkpointables
   )
@@ -361,6 +436,7 @@ def load_checkpointables(
           abstract_checkpointables=abstract_checkpointables,
       ),
       start_time=start_time,
+      recorder=recorder,
   )
 
 
@@ -368,6 +444,7 @@ def _load_impl(
     path: path_types.Path,
     load_fn: LoadFn[_T],
     start_time: float,
+    recorder: event_tracking.OperationRecorder,
 ) -> _T:
   """Implementation of loading logic for both :py:func:`.load_checkpointables` and :py:func:`.load`.
 
@@ -376,6 +453,8 @@ def _load_impl(
     load_fn: A  function that returns an awaitable for loading the checkpoint
       based on either :py:func:`.load_checkpointables` or :py:func:`.load`.
     start_time: The time when the loading process started.
+    recorder: The recorder that recorded the start of this load, so that its
+      completion is reported under the same operation ID.
 
   Returns:
     The loaded checkpointables or PyTree itself.
@@ -384,23 +463,11 @@ def _load_impl(
     raise ValueError('Path must not be None.')
 
   ctx = context_lib.get_context()
-  # Ensure the operation ID is incremented as soon as possible. This must be
-  # done uniquely for each load operation.
-  asyncio_utils.run_sync(
-      synchronization.synchronize_next_operation_id(
-          prefix=ctx.multiprocessing_options.barrier_sync_key_prefix,
-          processes=ctx.multiprocessing_options.active_processes,
-      )
-  )
 
   async def _load() -> _T:
     load_awaitable = await load_fn()
     blocking_end_time = time.time()
-    event_tracking.OperationRecorder(
-        path,
-        operation_type=event_tracking.OperationType.LOAD,
-        async_origin=False,
-    ).record_blocking_completion(
+    recorder.record_blocking_completion(
         blocking_end_time - start_time,
         blocking_end_time,
     )
@@ -418,11 +485,7 @@ def _load_impl(
   result = asyncio_utils.run_sync(_load())
 
   duration_secs = time.time() - start_time
-  event_tracking.OperationRecorder(
-      path,
-      operation_type=event_tracking.OperationType.LOAD,
-      async_origin=False,
-  ).record_completion(duration_secs)
+  recorder.record_completion(duration_secs)
   return result
 
 
@@ -432,47 +495,50 @@ class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]):
   def __init__(
       self,
       operation_id: str,
-      path: path_types.Path,
       background_awaitable: Awaitable[tree_types.PyTreeOf[tree_types.Leaf]],
       *,
       start_time: float,
       context: context_lib.Context,
+      recorder: event_tracking.OperationRecorder,
   ):
     self._operation_id = operation_id
-    self._path = path
     self._background_awaitable = background_awaitable
     self._start_time = start_time
     self._context = context
+    self._recorder = recorder
     self._thread_runner = thread_utils.BackgroundThreadRunner[
         tree_types.PyTreeOf[tree_types.Leaf]
-    ](self._finalize_load())
+    ](self._run_finalize_load())
 
   @classmethod
   def create(
       cls,
       background_awaitable: Awaitable[tree_types.PyTreeOf[tree_types.Leaf]],
-      path: path_types.Path,
       start_time: float,
       *,
       context: context_lib.Context,
+      recorder: event_tracking.OperationRecorder,
   ) -> _LoadPyTreeResponse:
     """Creates and returns the final AsyncResponse for a load operation."""
     blocking_end_time = time.time()
-    event_tracking.OperationRecorder(
-        path,
-        operation_type=event_tracking.OperationType.LOAD,
-        async_origin=True,
-    ).record_blocking_completion(
+    recorder.record_blocking_completion(
         blocking_end_time - start_time,
         blocking_end_time,
     )
     return cls(
         synchronization.get_operation_id(),
-        path,
         background_awaitable,
         start_time=start_time,
         context=context,
+        recorder=recorder,
     )
+
+  async def _run_finalize_load(self) -> _PyTree:
+    try:
+      return await self._finalize_load()
+    except BaseException as e:
+      self._recorder.record_failure(e)
+      raise
 
   async def _finalize_load(self) -> tree_types.PyTreeOf[tree_types.Leaf]:
     logging.info(
@@ -493,15 +559,11 @@ class _LoadPyTreeResponse(AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]):
                 self._context.multiprocessing_options.barrier_sync_key_prefix
             ),
         ),
-        operation_id=synchronization.get_operation_id(),
+        operation_id=self._operation_id,
         processes=self._context.multiprocessing_options.active_processes,
     )
     total_duration_secs = time.time() - self._start_time
-    event_tracking.OperationRecorder(
-        self._path,
-        operation_type=event_tracking.OperationType.LOAD,
-        async_origin=True,
-    ).record_completion(total_duration_secs)
+    self._recorder.record_completion(total_duration_secs)
     return result
 
   def result(
@@ -519,23 +581,32 @@ def load_async(
     checkpointable_name: str | None = STATE_CHECKPOINTABLE_KEY,
 ) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:
   """Loads a PyTree asynchronously. Currently has limited support."""
-  start_time = time.time()
-  event_tracking.OperationRecorder(
-      path,  # pyrefly: ignore[bad-argument-type]
-      operation_type=event_tracking.OperationType.LOAD,
+  return _run_recorded_load(
+      path,
+      functools.partial(
+          _load_async_impl,
+          path=path,
+          abstract_state=abstract_state,
+          checkpointable_name=checkpointable_name,
+      ),
       async_origin=True,
-  ).record_start(start_time)
-  ctx = context_lib.get_context()
-  # Ensure the operation ID is incremented as soon as possible. This must be
-  # done uniquely for each load operation.
-  asyncio_utils.run_sync(
-      synchronization.synchronize_next_operation_id(
-          prefix=ctx.multiprocessing_options.barrier_sync_key_prefix,
-          processes=ctx.multiprocessing_options.active_processes,
-      )
   )
+
+
+def _load_async_impl(
+    start_time: float,
+    recorder: event_tracking.OperationRecorder,
+    *,
+    path: path_types.PathLike,
+    abstract_state: (
+        AbstractPyTree | CheckpointMetadata[AbstractPyTree] | None
+    ),
+    checkpointable_name: str | None,
+) -> async_types.AsyncResponse[_PyTree]:
+  """See `load_async` docstring."""
   if not path:
     raise ValueError('Path must not be None.')
+  ctx = context_lib.get_context()
   if ctx.checkpoint_layout != options_lib.CheckpointLayout.SAFETENSORS:
     raise NotImplementedError(
         'Asynchronous loading only supported for SAFETENSORS checkpoint '
@@ -559,9 +630,9 @@ def load_async(
   background_awaitable = asyncio_utils.run_sync(_blocking_load())
   response = _LoadPyTreeResponse.create(
       background_awaitable,
-      path,
       start_time=start_time,
       context=ctx,
+      recorder=recorder,
   )
   return response
 

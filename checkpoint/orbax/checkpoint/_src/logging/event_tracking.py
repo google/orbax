@@ -102,6 +102,7 @@ class OperationRecorder:
       primary_host: int = 0,
       step: int | None = None,
       operation_id: str | None = None,
+      partial_save: bool = False,
   ):
     """Initializes the instance.
 
@@ -113,12 +114,18 @@ class OperationRecorder:
       step: Checkpoint step number, or None to read from `step_context()`.
       operation_id: Shared operation identifier, or None to record no
         `monitoring.record_operation` events.
+      partial_save: Whether a `SAVE` operation is a partial checkpoint save.
     """
     self._path = epath.Path(path)
     self._operation_type = operation_type
-    self._monitoring_operation_type = _MONITORING_OPERATION_TYPES[
-        operation_type
-    ]
+    if operation_type == OperationType.SAVE and partial_save:
+      self._monitoring_operation_type = (
+          monitoring.OperationType.OPERATION_TYPE_PARTIAL_SAVE
+      )
+    else:
+      self._monitoring_operation_type = _MONITORING_OPERATION_TYPES[
+          operation_type
+      ]
     self._async_origin = async_origin
     self._primary_host = primary_host
     self._step = current_step() if step is None else step

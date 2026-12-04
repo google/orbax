@@ -34,6 +34,7 @@ import numpy as np
 from orbax.checkpoint import args as args_lib
 from orbax.checkpoint import checkpoint_manager
 from orbax.checkpoint._src.logging import abstract_logger
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint._src.multihost import multihost
 import orbax.checkpoint.experimental.v1 as ocp
 
@@ -509,6 +510,44 @@ class TelemetryParityTest(parameterized.TestCase):
         msg=f'Mismatched metric counts (v0, v1): {mismatches}',
     )
     self.assertEqual(v1_entries, v0_entries)
+
+  def test_operation_lifecycle_records_step_once(self):
+    directory = epath.Path(self.create_tempdir().full_path)
+    mock_record = self.enter_context(
+        mock.patch.object(monitoring, 'record_operation', autospec=True)
+    )
+    with ocp.training.Checkpointer(directory) as ckptr:
+      # PyTreeOf[Leaf] is an opaque runtime Generic in Orbax tree types.
+      ckptr.save(3, _STATE)  # pyrefly: ignore[bad-argument-type]
+      ckptr.load()  # Resolves latest step=3 implicitly.
+
+    begin, end = (
+        monitoring.OperationEvent.BEGIN,
+        monitoring.OperationEvent.END,
+    )
+    ok = monitoring.OperationStatus.STATUS_SUCCESS
+    save_op = monitoring.OperationType.OPERATION_TYPE_SAVE
+    load_op = monitoring.OperationType.OPERATION_TYPE_LOAD
+    self.assertEqual(
+        [
+            (
+                call.args[0],
+                call.args[2],
+                call.kwargs.get('step'),
+                call.kwargs.get('status'),
+            )
+            for call in mock_record.call_args_list
+        ],
+        [
+            (begin, save_op, 3, None),
+            (end, save_op, None, ok),
+            (begin, load_op, 3, None),
+            (end, load_op, None, ok),
+        ],
+    )
+    calls = mock_record.call_args_list
+    self.assertEqual(calls[0].args[1], calls[1].args[1])
+    self.assertEqual(calls[2].args[1], calls[3].args[1])
 
 
 if __name__ == '__main__':

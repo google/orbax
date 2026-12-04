@@ -25,6 +25,7 @@ from jax import sharding
 import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import test_utils
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
@@ -184,12 +185,18 @@ class LayoutLoadingTest(parameterized.TestCase):
     else:
       directory = self.orbax_pytree_path
 
+    mock_record = self.enter_context(
+        mock.patch.object(monitoring, 'record_operation', autospec=True)
+    )
     ctx = context_lib.Context()
     ctx.checkpoint_layout = layout
     with ctx:
       if layout != options_lib.CheckpointLayout.SAFETENSORS:
         with self.assertRaises(NotImplementedError):
           loading.load_async(directory)
+        self._assert_load_telemetry(
+            mock_record, monitoring.OperationStatus.STATUS_FAILURE
+        )
         return
 
       start = time.time()
@@ -199,6 +206,27 @@ class LayoutLoadingTest(parameterized.TestCase):
     loaded = response.result()
     self.assertGreater(time.time() - start, 2)
     test_utils.assert_tree_equal(self, pytree, loaded)
+    self._assert_load_telemetry(
+        mock_record, monitoring.OperationStatus.STATUS_SUCCESS
+    )
+
+  def _assert_load_telemetry(self, mock_record, expected_status):
+    begin, end = (
+        monitoring.OperationEvent.BEGIN,
+        monitoring.OperationEvent.END,
+    )
+    load_op = monitoring.OperationType.OPERATION_TYPE_LOAD
+    self.assertEqual(
+        [
+            (call.args[0], call.args[2], call.kwargs.get('status'))
+            for call in mock_record.call_args_list
+        ],
+        [(begin, load_op, None), (end, load_op, expected_status)],
+    )
+    self.assertEqual(
+        mock_record.call_args_list[0].args[1],
+        mock_record.call_args_list[1].args[1],
+    )
 
   # TODO(b/431045454): Add tests for abstract_checkpointables.
 
