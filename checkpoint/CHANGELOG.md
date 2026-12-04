@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ArrayHandler(callback=...)` and V1
+  `MemoryOptions.serialization_status_callback` now accept a sequence of
+  `SerializationStatusCallback` instances natively, triggering all callbacks at
+  the same lifecycle points and resolving key priority to the most urgent one
+  among non-abstaining callbacks.
+- `SerializationStatusCallback.key_priority` may now return `None` to abstain
+  from assigning a priority; the parameter is then transferred with
+  `TransferPriority.SYNCHRONOUS`.
 - `ContinuousCheckpointingPolicy(deferral_save_time_percentile=...)` opts in to
   deferring opportunistic saves before each `target_interval_steps` step when
   the time left is within that percentile of recent save durations (e.g. `0.9`).

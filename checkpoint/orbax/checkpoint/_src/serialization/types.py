@@ -71,6 +71,37 @@ class TransferPriority(enum.Enum):
   UNKNOWN = 3
 
 
+def validate_transfer_priority(
+    priority: TransferPriority | None,
+    *,
+    keypath: tree_types.PyTreePath | None = None,
+) -> TransferPriority | None:
+  """Validates a ``key_priority`` return value and returns it unchanged.
+
+  Args:
+    priority: Value returned by ``SerializationStatusCallback.key_priority``: a
+      ``TransferPriority``, or ``None`` to abstain from assigning a priority.
+    keypath: Optional PyTree keypath used in error messages.
+
+  Returns:
+    ``priority``.
+
+  Raises:
+    ValueError: If ``priority`` is ``TransferPriority.UNKNOWN``, or is neither a
+      ``TransferPriority`` nor ``None``.
+  """
+  if priority is None:
+    return None
+  if not isinstance(priority, TransferPriority):
+    raise ValueError(
+        f'Invalid transfer priority {priority!r} for key {keypath}: expected a'
+        ' TransferPriority or None.'
+    )
+  if priority == TransferPriority.UNKNOWN:
+    raise ValueError(f'Prioritization is unknown for key {keypath}.')
+  return priority
+
+
 class IoDirection(enum.Enum):
   READ = 'read'
   WRITE = 'write'
@@ -126,19 +157,25 @@ class SerializationStatusCallback(Protocol):
     )
   """
 
-  def key_priority(self, keypath: tree_types.PyTreePath) -> TransferPriority:
+  def key_priority(
+      self, keypath: tree_types.PyTreePath
+  ) -> TransferPriority | None:
     """Returns the transfer priority for a parameter.
 
     Called during save initialization when a device-to-host transfer concurrency
     limit is configured (via ``transfer_concurrent_bytes`` or
     ``regulator_options``).
 
+    Returning ``None`` abstains from assigning a priority to ``keypath``. A
+    parameter that no callback assigns a priority to is transferred with
+    ``TransferPriority.SYNCHRONOUS``, which preserves buffer donation safety.
+
     Args:
       keypath: The PyTree keypath of the parameter being checked.
 
     Returns:
       A :py:class:`TransferPriority` indicating how the transfer should be
-      scheduled.
+      scheduled, or ``None`` to abstain.
     """
     ...
 
@@ -195,7 +232,7 @@ class DefaultSerializationStatusCallback(SerializationStatusCallback):
   :py:class:`SerializationStatusCallback` methods.
   """
 
-  def key_priority(self, _: tree_types.PyTreePath) -> TransferPriority:
+  def key_priority(self, _: tree_types.PyTreePath) -> TransferPriority | None:
     """Callback for when the parameter is checked for transfer priority."""
     return TransferPriority.SYNCHRONOUS
 
@@ -214,6 +251,82 @@ class DefaultSerializationStatusCallback(SerializationStatusCallback):
   def on_write_end(self, _: tree_types.PyTreePath) -> None:
     """Callback for when the parameter write ends."""
     pass
+
+
+SerializationStatusCallbacks: TypeAlias = (
+    SerializationStatusCallback | Sequence[SerializationStatusCallback] | None
+)
+
+
+def _overrides_method(
+    obj: Any,
+    base_cls: type[Any],
+    method_name: str,
+) -> bool:
+  """Returns True if `obj` overrides `base_cls.<method_name>`."""
+  cls_attr = getattr(type(obj), method_name, None)
+  base_attr = getattr(base_cls, method_name, None)
+  if cls_attr is not None and cls_attr is not base_attr:
+    return True
+  obj_dict = getattr(obj, '__dict__', None)
+  return (
+      isinstance(obj_dict, dict)
+      and method_name in obj_dict
+      and obj_dict[method_name] is not None
+  )
+
+
+def overrides_key_priority(callback: SerializationStatusCallback) -> bool:
+  """Returns whether `callback` defines a custom `key_priority` method."""
+  return _overrides_method(
+      callback, DefaultSerializationStatusCallback, 'key_priority'
+  )
+
+
+def normalize_serialization_status_callbacks(
+    callback: SerializationStatusCallbacks,
+) -> tuple[SerializationStatusCallback, ...]:
+  """Normalizes `None`, a single callback, or a sequence into a tuple."""
+  if callback is None:
+    return ()
+  if isinstance(callback, Sequence):
+    return tuple(callback)
+  return (callback,)
+
+
+def resolve_callbacks_key_priority(
+    callbacks: Sequence[SerializationStatusCallback],
+    keypath: tree_types.PyTreePath,
+) -> TransferPriority:
+  """Resolves the effective `TransferPriority` across `callbacks`.
+
+  Consults each callback that overrides `key_priority`, ignores callbacks that
+  abstain (`None`), and returns the most urgent priority (the lowest
+  `TransferPriority.value`) among the remaining votes. Falls back to
+  `TransferPriority.SYNCHRONOUS`, which is always safe, when no callback
+  overrides `key_priority` or all callbacks abstain.
+
+  Args:
+    callbacks: Status callbacks to consult.
+    keypath: PyTree keypath of the parameter being scheduled.
+
+  Returns:
+    The resolved `TransferPriority`.
+  """
+  best: TransferPriority | None = None
+  for cb in callbacks:
+    if not overrides_key_priority(cb):
+      continue
+    priority = validate_transfer_priority(
+        cb.key_priority(keypath), keypath=keypath
+    )
+    if priority is None:
+      continue
+    if best is None or priority.value < best.value:
+      best = priority
+  if best is None:
+    return TransferPriority.SYNCHRONOUS
+  return best
 
 
 def is_supported_type(
