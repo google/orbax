@@ -1346,70 +1346,32 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       cancel_in_progress_save: Callable[[], None] = lambda: None,
   ) -> bool:
     """Evaluates whether `step` should be saved, optionally recording cancel intent."""
-    current_time = datetime.datetime.now(tz=datetime.timezone.utc)
     if self._options.read_only:
       logging.warning('%s is read only, save will be skipped', self.directory)
       if self.reached_preemption(step):
+        current_time = datetime.datetime.now(tz=datetime.timezone.utc)
         self._record_preemption_save_skipped(step, current_time, 'read_only')
       return False
-    last_checkpoint_step = self.latest_step()
-    # Ensure current step is between the last step and next step (accounting for
-    # save interval).
-    if last_checkpoint_step is not None and last_checkpoint_step >= step:
-      if last_checkpoint_step > step:
-        logging.log_first_n(
-            logging.WARNING,
-            'Skipping save at step %d because a newer checkpoint at step %d'
-            ' already exists in %s. Until a step greater than %d is saved, a'
-            ' restart restoring the latest step will resume step %d. To roll'
-            ' back, start a new checkpoint directory or delete checkpoints'
-            ' newer than the restored step before continuing training.',
-            1,
-            step,
-            last_checkpoint_step,
-            self.directory,
-            last_checkpoint_step,
-            last_checkpoint_step,
-        )
-      if self.reached_preemption(step):
-        self._record_preemption_save_skipped(
-            step, current_time, 'step_already_saved'
-        )
-      return False
-
     if self._options.enable_should_save_is_saving_in_progress_check:
       is_saving_in_progress = self.is_saving_in_progress()
     else:
       is_saving_in_progress = False
-    reached_preemption = self.reached_preemption(step)
-    current_step_info = checkpoint_info.CheckpointInfo(
-        step=step,
-        time=current_time,
-        metrics=None,
-    )
     context = save_decision_policy_lib.DecisionContext(
         is_saving_in_progress=is_saving_in_progress,
         in_progress_step=self._in_progress_step(),
-        reached_preemption=reached_preemption,
+        reached_preemption=self.reached_preemption(step),
         multiprocessing_options=self._multiprocessing_options,
         cancel_in_progress_save=cancel_in_progress_save,
     )
-    should_save_result = self._save_decision_policy.should_save(
-        current_step_info, previous_steps=self._checkpoints, context=context  # pyrefly: ignore[bad-argument-type]
+    return save_decision_policy_lib.should_save(
+        step,
+        policy=self._save_decision_policy,
+        previous_steps=self._checkpoints,  # pyrefly: ignore[bad-argument-type]
+        latest_step=self.latest_step(),
+        context=context,
+        directory=self.directory,
+        record_preemption_save_skipped=self._record_preemption_save_skipped,
     )
-    if not should_save_result and reached_preemption:
-      if is_saving_in_progress:
-        skip_reason = 'save_in_progress'
-      elif context.skip_reason is not None:
-        skip_reason = context.skip_reason
-      elif self._is_continuous_checkpointing_enabled():
-        skip_reason = (
-            save_decision_policy_lib.SKIP_REASON_MINIMUM_INTERVAL_NOT_MET
-        )
-      else:
-        skip_reason = 'policy_rejected'
-      self._record_preemption_save_skipped(step, current_time, skip_reason)
-    return should_save_result
 
   def _get_save_directory(
       self,
@@ -1834,15 +1796,8 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
   def _is_continuous_checkpointing_enabled(self) -> bool:
     """Returns True if continuous checkpointing is enabled."""
-    decision_policy = self._options.save_decision_policy
-    policies = (
-        decision_policy.policies
-        if isinstance(decision_policy, save_decision_policy_lib.AnySavePolicy)
-        else [decision_policy]
-    )
-    return any(
-        isinstance(p, save_decision_policy_lib.ContinuousCheckpointingPolicy)
-        for p in policies
+    return save_decision_policy_lib.is_continuous_checkpointing_enabled(
+        self._options.save_decision_policy
     )
 
   def _maybe_get_default_item(
