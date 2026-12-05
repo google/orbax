@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zstd. Compression ran in the background during training and used host CPU
   that slowed the steps after each save. Local checkpoints are larger;
   checkpoints written with compression still restore.
+- Fix for typed PRNG key handling in replica broadcasts during emergency
+  checkpoint recovery.
 
 ## [0.12.13] - 2026-11-30
 

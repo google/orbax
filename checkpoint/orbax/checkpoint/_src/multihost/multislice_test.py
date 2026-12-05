@@ -421,6 +421,136 @@ class UtilsTest(parameterized.TestCase):
       test_utils.assert_array_equal(self, expected_arr, out_arr)
 
 
+  def _typed_key_broadcast_inputs(self, impl, batched, primary_replica_id=0):
+    num_devices = len(jax.devices())
+    if num_devices < 2 or num_devices % 2:
+      self.skipTest('Need an even number of devices, at least two')
+    devices_per_replica = num_devices // 2
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()).reshape(2, devices_per_replica),
+        ('replica', 'data'),
+    )
+    source_mesh = jax.sharding.Mesh(
+        mesh.devices[primary_replica_id : primary_replica_id + 1],
+        mesh.axis_names,
+    )
+    key_shape = (2 * devices_per_replica,) if batched else ()
+    key_axes = jax.sharding.PartitionSpec('data') if batched else (
+        jax.sharding.PartitionSpec()
+    )
+    physical_key_axes = jax.sharding.PartitionSpec(*key_axes, None)
+    words_per_key = 2 if impl == 'threefry2x32' else 4
+    raw_shape = (*key_shape, words_per_key)
+    raw_key = (
+        np.arange(np.prod(raw_shape), dtype=np.uint32).reshape(raw_shape) + 7
+    )
+    numeric = np.arange(
+        2 * devices_per_replica, dtype=np.float32
+    ).reshape(2, devices_per_replica)
+    numeric_axes = jax.sharding.PartitionSpec(None, 'data')
+
+    def make_arrays(array_mesh):
+      return (
+          test_utils.create_sharded_array(numeric, array_mesh, numeric_axes),
+          jax.random.wrap_key_data(
+              test_utils.create_sharded_array(
+                  raw_key, array_mesh, physical_key_axes
+              ),
+              impl=impl,
+          ),
+      )
+
+    expected = make_arrays(mesh)
+    _, source_processes = multislice.get_primary_replica_ids_and_pids(
+        replica_axis_idx=0,
+        mesh=mesh,
+        primary_replica_id=primary_replica_id,
+    )
+    is_source = multihost.process_index() in source_processes
+    if is_source:
+      inputs = make_arrays(source_mesh)
+    else:
+      inputs = tuple(
+          jax.ShapeDtypeStruct(
+              x.shape,
+              x.dtype,
+              sharding=jax.sharding.NamedSharding(
+                  source_mesh, x.sharding.spec
+              ),
+          )
+          for x in expected
+      )
+    return inputs, expected, mesh, is_source
+
+  @parameterized.product(
+      impl=('threefry2x32', 'rbg', 'unsafe_rbg'),
+      batched=(False, True),
+      primary_replica_id=(0, 1),
+  )
+  def test_broadcast_preserves_typed_prng_keys(
+      self, impl, batched, primary_replica_id
+  ):
+    inputs, expected, mesh, is_source = self._typed_key_broadcast_inputs(
+        impl, batched, primary_replica_id
+    )
+    actual, _ = multislice.broadcast_one_replica_to_all(
+        inputs,
+        mesh,
+        replica_axis_index=0,
+        is_source=is_source,
+        memory_limit_bytes=1024 * 1024,
+    )
+    for actual_leaf, expected_leaf in zip(actual, expected):
+      self.assertEqual(actual_leaf.shape, expected_leaf.shape)
+      self.assertEqual(actual_leaf.dtype, expected_leaf.dtype)
+      self.assertEqual(actual_leaf.sharding, expected_leaf.sharding)
+      test_utils.assert_array_equal(self, expected_leaf, actual_leaf)
+    self.assertEqual(str(jax.random.key_impl(actual[1])), impl)
+
+  @parameterized.parameters('threefry2x32', 'rbg', 'unsafe_rbg')
+  def test_precompile_typed_key_broadcast_warms_cache(self, impl):
+    inputs, expected, mesh, is_source = self._typed_key_broadcast_inputs(
+        impl, batched=True
+    )
+    abstract_inputs = tuple(
+        jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding)
+        for x in inputs
+    )
+    jax.clear_caches()
+    previous_log_compiles = jax.config.jax_log_compiles
+    jax.config.update('jax_log_compiles', True)
+    self.addCleanup(
+        jax.config.update, 'jax_log_compiles', previous_log_compiles
+    )
+    compile_log = 'Compiling jit(_sum_over_replica_axis)'
+    with self.assertLogs(level='INFO') as precompile_logs:
+      multislice.precompile_broadcast(
+          abstract_inputs,
+          mesh,
+          replica_axis_index=0,
+          memory_limit_bytes=1024 * 1024,
+      )
+    self.assertIn(compile_log, '\n'.join(precompile_logs.output))
+
+    for attempt in range(2):
+      if attempt:
+        # Broadcasting deletes its inputs, so recreate the same signatures.
+        inputs, expected, _, _ = self._typed_key_broadcast_inputs(
+            impl, batched=True
+        )
+      with self.assertLogs(level='INFO') as broadcast_logs:
+        actual, _ = multislice.broadcast_one_replica_to_all(
+            inputs,
+            mesh,
+            replica_axis_index=0,
+            is_source=is_source,
+            memory_limit_bytes=1024 * 1024,
+        )
+      self.assertNotIn(compile_log, '\n'.join(broadcast_logs.output))
+      for actual_leaf, expected_leaf in zip(actual, expected):
+        test_utils.assert_array_equal(self, expected_leaf, actual_leaf)
+
+
 class ProcessReplicaAssignmentTest(parameterized.TestCase):
 
   def setUp(self):
