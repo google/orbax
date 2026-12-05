@@ -633,6 +633,81 @@ class ColocatedControllerInternalTest(parameterized.TestCase):
     self.assertEqual(mock_worker_dummy.call_count, 2)
     mock_sleep.assert_called_once_with(1)
 
+  def test_all_steps_returns_common_steps_in_order(self):
+    controller, _ = self._make_controller_for_restore()
+    controller._worker_manager = mock.Mock()
+    controller._worker_manager.all_steps.return_value = object()
+
+    with mock.patch.object(
+        controller_lib.colocated_utils,
+        'array_result_values',
+        return_value=[
+            _steps_array([5, 0, 3]),
+            _steps_array([3, 5, 0]),
+            _steps_array([0, 5, 3, 7]),
+        ],
+    ):
+      all_steps = controller.all_steps()
+
+    # Step 7 is only on the third worker.
+    self.assertEqual(all_steps, [0, 3, 5])
+    controller._worker_manager.all_steps.assert_called_once()
+
+  def test_all_steps_is_empty_without_common_steps(self):
+    controller, _ = self._make_controller_for_restore()
+    controller._worker_manager = mock.Mock()
+    controller._worker_manager.all_steps.return_value = object()
+
+    with mock.patch.object(
+        controller_lib.colocated_utils,
+        'array_result_values',
+        return_value=[
+            _steps_array([3]),
+            _steps_array([4]),
+        ],
+    ):
+      all_steps = controller.all_steps()
+
+    self.assertEqual(all_steps, [])
+
+  @parameterized.named_parameters(
+      dict(testcase_name='no_checkpoints', worker_steps=[[], []]),
+      dict(testcase_name='no_workers', worker_steps=[]),
+  )
+  def test_all_steps_is_empty_without_checkpoints(self, worker_steps):
+    controller, _ = self._make_controller_for_restore()
+    controller._worker_manager = mock.Mock()
+    controller._worker_manager.all_steps.return_value = object()
+
+    with mock.patch.object(
+        controller_lib.colocated_utils,
+        'array_result_values',
+        return_value=[_steps_array(steps) for steps in worker_steps],
+    ):
+      all_steps = controller.all_steps()
+
+    # The workers' NO_STEP_SENTINEL padding isn't a step.
+    self.assertEqual(all_steps, [])
+
+  def test_all_steps_retries_transient_runtime_error(self):
+    controller, _ = self._make_controller_for_restore()
+    controller._worker_manager = mock.Mock()
+    controller._worker_manager.all_steps.side_effect = [
+        RuntimeError('transient'),
+        object(),
+    ]
+
+    with mock.patch.object(
+        controller_lib.colocated_utils,
+        'array_result_values',
+        return_value=[_steps_array([4, 12])],
+    ), mock.patch.object(controller_lib.time, 'sleep') as mock_sleep:
+      all_steps = controller.all_steps()
+
+    self.assertEqual(all_steps, [4, 12])
+    self.assertEqual(controller._worker_manager.all_steps.call_count, 2)
+    mock_sleep.assert_called_once_with(1)
+
   def test_should_save_returns_worker_vote(self):
     controller, _ = self._make_controller_for_restore()
     controller._worker_manager = mock.Mock()
