@@ -1148,5 +1148,346 @@ class WorkerPrimaryHostTest(
     self.assertTrue((self.directory / 'array_metadatas' / 'process_0').exists())
 
 
+class _RecordingPriorityCallback(types.DefaultSerializationStatusCallback):
+  """Returns configured priorities per array name and records events."""
+
+  def __init__(self, priorities: dict[str, types.TransferPriority | None]):
+    self._priorities = priorities
+    self._lock = threading.Lock()
+    self.events: list[tuple[str, str]] = []
+
+  def key_priority(self, keypath: Any) -> types.TransferPriority | None:
+    return self._priorities[keypath[-1].key]
+
+  def on_transfer_end(self, keypath: Any) -> None:
+    with self._lock:
+      self.events.append(('transfer_end', keypath[-1].key))
+
+  def on_write_end(self, keypath: Any) -> None:
+    with self._lock:
+      self.events.append(('write_end', keypath[-1].key))
+
+
+_SYNC = types.TransferPriority.SYNCHRONOUS
+_ASYNC_PRIORITIZED = types.TransferPriority.ASYNCHRONOUS_PRIORITIZED
+_DEPRIORITIZED = types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED
+
+
+class KeyPriorityTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _infos(
+      self, names: Sequence[str], *, arrays_per_batch: int | None
+  ) -> list[types.ParamInfo]:
+    limiter = (
+        None
+        if arrays_per_batch is None
+        else limits.get_byte_limiter(arrays_per_batch * _ARRAY_BYTES)
+    )
+    return [
+        _param_info(name, self.directory, device_host_byte_limiter=limiter)
+        for name in names
+    ]
+
+  @parameterized.named_parameters(
+      dict(testcase_name='abstain', priority=None),
+      dict(testcase_name='synchronous', priority=_SYNC),
+      dict(testcase_name='prioritized', priority=_ASYNC_PRIORITIZED),
+      dict(testcase_name='deprioritized', priority=_DEPRIORITIZED),
+  )
+  def test_validate_returns_valid_priority(self, priority):
+    self.assertIs(types.validate_transfer_priority(priority), priority)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unknown', priority=types.TransferPriority.UNKNOWN),
+      dict(testcase_name='tuple', priority=(_ASYNC_PRIORITIZED, 0)),
+      dict(testcase_name='int', priority=1),
+      dict(testcase_name='str', priority='SYNCHRONOUS'),
+  )
+  def test_validate_rejects_invalid_priority(self, priority):
+    with self.assertRaises(ValueError):
+      types.validate_transfer_priority(priority)
+
+  async def test_abstained_key_is_transferred_synchronously(self):
+    callback = _RecordingPriorityCallback({
+        'opt': _DEPRIORITIZED,
+        'params': _ASYNC_PRIORITIZED,
+        'step': _SYNC,
+        'rng': None,
+    })
+    handler = jax_array_handlers.ArrayHandler(callback=callback)
+    names = ['opt', 'params', 'step', 'rng']
+
+    futures = await handler.serialize(
+        _sharded_arrays(len(names)), self._infos(names, arrays_per_batch=1)
+    )
+    for f in futures:
+      f.result()
+
+    # `rng` joins the SYNCHRONOUS arrays, which keep their input order.
+    self.assertEqual(
+        [name for event, name in callback.events if event == 'transfer_end'],
+        ['step', 'rng', 'params', 'opt'],
+    )
+
+  async def test_abstained_key_is_dispatched_with_synchronous_arrays(self):
+    dispatcher = _LocalDispatcher()
+    callback = _RecordingPriorityCallback({
+        'opt': _DEPRIORITIZED,
+        'params': _ASYNC_PRIORITIZED,
+        'step': _SYNC,
+        'rng': None,
+    })
+    handler = jax_array_handlers.ArrayHandler(
+        dispatcher=dispatcher, callback=callback
+    )
+
+    futures = await handler.serialize(
+        _sharded_arrays(4),
+        self._infos(['opt', 'params', 'step', 'rng'], arrays_per_batch=1),
+    )
+    for f in futures:
+      f.result()
+
+    self.assertEqual(
+        dispatcher.batches('_worker_serialize_arrays'),
+        [['step', 'rng'], ['params'], ['opt']],
+    )
+
+  async def test_without_limit_key_priority_is_not_consulted(self):
+    callback = _RecordingPriorityCallback({'a': _DEPRIORITIZED, 'b': _SYNC})
+    handler = jax_array_handlers.ArrayHandler(callback=callback)
+
+    futures = await handler.serialize(
+        _sharded_arrays(2), self._infos(['a', 'b'], arrays_per_batch=None)
+    )
+    for f in futures:
+      f.result()
+
+    self.assertEqual(
+        [name for event, name in callback.events if event == 'transfer_end'],
+        ['a', 'b'],
+    )
+
+
+class MultiCallbackTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _infos(
+      self, names: Sequence[str], *, arrays_per_batch: int
+  ) -> list[types.ParamInfo]:
+    limiter = limits.get_byte_limiter(arrays_per_batch * _ARRAY_BYTES)
+    return [
+        _param_info(name, self.directory, device_host_byte_limiter=limiter)
+        for name in names
+    ]
+
+  def test_normalize_callbacks_and_legacy_property(self):
+    cb_a = _RecordingPriorityCallback({})
+    cb_b = _RecordingPriorityCallback({})
+
+    self.assertEqual(types.normalize_serialization_status_callbacks(None), ())
+    self.assertEqual(types.normalize_serialization_status_callbacks(()), ())
+    self.assertEqual(
+        types.normalize_serialization_status_callbacks(cb_a), (cb_a,)
+    )
+    self.assertEqual(
+        types.normalize_serialization_status_callbacks([cb_a, cb_b]),
+        (cb_a, cb_b),
+    )
+
+    h_none = jax_array_handlers.ArrayHandler()
+    self.assertEqual(h_none._callbacks, ())
+    self.assertIsInstance(
+        h_none._callback, types.DefaultSerializationStatusCallback
+    )
+
+    h_one = jax_array_handlers.ArrayHandler(callback=cb_a)
+    self.assertEqual(h_one._callbacks, (cb_a,))
+    self.assertIs(h_one._callback, cb_a)
+
+    h_many = jax_array_handlers.ArrayHandler(callback=[cb_a, cb_b])
+    self.assertEqual(h_many._callbacks, (cb_a, cb_b))
+    self.assertEqual(h_many._callback, (cb_a, cb_b))
+
+  def test_resolve_callbacks_key_priority_rules(self):
+    kp = lambda name: (jax.tree_util.DictKey(name),)
+    trainer_cb = _RecordingPriorityCallback({
+        'step': _SYNC,
+        'params': _ASYNC_PRIORITIZED,
+        'rng': _ASYNC_PRIORITIZED,
+        'opt': _DEPRIORITIZED,
+    })
+    eval_cb = _RecordingPriorityCallback({
+        'step': None,
+        'params': _SYNC,
+        'rng': _DEPRIORITIZED,
+        'opt': None,
+    })
+    default_cb = types.DefaultSerializationStatusCallback()
+
+    # Default callbacks without custom key_priority are ignored (do not
+    # force SYNCHRONOUS), and the most urgent vote wins.
+    callbacks = (default_cb, trainer_cb, eval_cb)
+    self.assertEqual(
+        types.resolve_callbacks_key_priority(callbacks, kp('step')), _SYNC
+    )
+    self.assertEqual(
+        types.resolve_callbacks_key_priority(callbacks, kp('params')), _SYNC
+    )
+    self.assertEqual(
+        types.resolve_callbacks_key_priority(callbacks, kp('rng')),
+        _ASYNC_PRIORITIZED,
+    )
+    self.assertEqual(
+        types.resolve_callbacks_key_priority(callbacks, kp('opt')),
+        _DEPRIORITIZED,
+    )
+
+    # All-abstaining or empty callback list falls back to SYNCHRONOUS.
+    self.assertEqual(types.resolve_callbacks_key_priority((), kp('x')), _SYNC)
+    abstainer = _RecordingPriorityCallback({'x': None})
+    self.assertEqual(
+        types.resolve_callbacks_key_priority((default_cb, abstainer), kp('x')),
+        _SYNC,
+    )
+
+    # Invalid return from any callback raises ValueError.
+    bad = _RecordingPriorityCallback({'params': types.TransferPriority.UNKNOWN})
+    with self.assertRaises(ValueError):
+      types.resolve_callbacks_key_priority((trainer_cb, bad), kp('params'))
+
+  @parameterized.named_parameters(
+      dict(testcase_name='without_dispatcher', use_dispatcher=False),
+      dict(testcase_name='with_dispatcher', use_dispatcher=True),
+  )
+  async def test_multiple_callbacks_triggered_at_same_timing(
+      self, use_dispatcher
+  ):
+    shared_log: list[tuple[str, str, str]] = []
+
+    class _LoggedCallback(types.DefaultSerializationStatusCallback):
+
+      def __init__(
+          self,
+          tag: str,
+          priorities: dict[str, types.TransferPriority | None],
+      ):
+        self._tag = tag
+        self._priorities = priorities
+
+      def key_priority(self, keypath: Any) -> types.TransferPriority | None:
+        return self._priorities[keypath[-1].key]
+
+      def on_transfer_end(self, keypath: Any) -> None:
+        shared_log.append((self._tag, 'transfer_end', keypath[-1].key))
+
+      def on_write_end(self, keypath: Any) -> None:
+        shared_log.append((self._tag, 'write_end', keypath[-1].key))
+
+    trainer_cb = _LoggedCallback(
+        'trainer',
+        {
+            'opt': _DEPRIORITIZED,
+            'rng': _ASYNC_PRIORITIZED,
+            'params': _DEPRIORITIZED,
+            'step': _SYNC,
+        },
+    )
+    eval_cb = _LoggedCallback(
+        'eval',
+        {
+            'opt': None,
+            'rng': None,
+            'params': _ASYNC_PRIORITIZED,
+            'step': None,
+        },
+    )
+    dispatcher = _LocalDispatcher() if use_dispatcher else None
+    handler = jax_array_handlers.ArrayHandler(
+        dispatcher=dispatcher, callback=[trainer_cb, eval_cb]
+    )
+
+    futures = await handler.serialize(
+        _sharded_arrays(4),
+        self._infos(['opt', 'rng', 'params', 'step'], arrays_per_batch=1),
+    )
+    for f in futures:
+      f.result()
+
+    # `eval_cb` moves `params` ahead of `opt`. Both callbacks are triggered
+    # together for each key, in registration order.
+    self.assertEqual(
+        shared_log,
+        [
+            ('trainer', 'transfer_end', 'step'),
+            ('eval', 'transfer_end', 'step'),
+            ('trainer', 'write_end', 'step'),
+            ('eval', 'write_end', 'step'),
+            ('trainer', 'transfer_end', 'rng'),
+            ('eval', 'transfer_end', 'rng'),
+            ('trainer', 'write_end', 'rng'),
+            ('eval', 'write_end', 'rng'),
+            ('trainer', 'transfer_end', 'params'),
+            ('eval', 'transfer_end', 'params'),
+            ('trainer', 'write_end', 'params'),
+            ('eval', 'write_end', 'params'),
+            ('trainer', 'transfer_end', 'opt'),
+            ('eval', 'transfer_end', 'opt'),
+            ('trainer', 'write_end', 'opt'),
+            ('eval', 'write_end', 'opt'),
+        ],
+    )
+
+  def test_dispatch_serialize_batch_accepts_legacy_callback_kwarg(self):
+    dispatcher = mock.MagicMock()
+    dispatcher.dispatch.return_value = None
+    arrays = _sharded_arrays(1)
+    infos = self._infos(['p'], arrays_per_batch=1)
+    args = [types.SaveArgs()]
+    cb = _RecordingPriorityCallback({'p': _SYNC})
+    common_kwargs: dict[str, Any] = dict(
+        replica_id=0,
+        use_replica_parallel=False,
+        min_slice_bytes_for_replica_parallel=None,
+        max_replicas_for_replica_parallel=None,
+        primary_host=0,
+        metadata_key=None,
+        array_metadata_store=None,
+        enable_replica_parallel_separate_folder=False,
+        ext_metadata={},
+        balance_arrays_across_replicas=False,
+    )
+
+    jax_array_handlers._dispatch_serialize_batch(
+        dispatcher, arrays, infos, args, [0], callback=cb, **common_kwargs
+    )
+    self.assertEqual(cb.events, [('transfer_end', 'p'), ('write_end', 'p')])
+
+    with self.assertRaisesRegex(ValueError, 'at most one'):
+      jax_array_handlers._dispatch_serialize_batch(
+          dispatcher,
+          arrays,
+          infos,
+          args,
+          [0],
+          callbacks=(cb,),
+          callback=cb,
+          **common_kwargs,
+      )
+
+
 if __name__ == '__main__':
   absltest.main()

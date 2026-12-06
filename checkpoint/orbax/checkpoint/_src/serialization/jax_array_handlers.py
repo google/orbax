@@ -24,7 +24,7 @@ import functools
 import itertools
 import os
 import time
-from typing import Any, Callable, Dict, Iterable, Iterator, Sequence, Set, TypeAlias, Union, cast
+from typing import Any, Dict, Iterable, Iterator, Sequence, Set, TypeAlias, Union, cast
 import warnings
 
 from absl import logging
@@ -596,11 +596,15 @@ def _get_deprioritized_batches_to_serialize(
 
 def _on_batch_callback(
     infos: Sequence[types.ParamInfo],
-    callback_fn: Callable[..., None],
+    callbacks: Sequence[types.SerializationStatusCallback],
+    method_name: str,
 ) -> None:
-  """Launches callback for each info."""
+  """Invokes `method_name(info.keypath)` on every callback for each info."""
+  if not callbacks:
+    return
   for info in infos:
-    callback_fn(info.keypath)
+    for cb in callbacks:
+      getattr(cb, method_name)(info.keypath)
 
 
 def _log_no_prioritized_params(
@@ -702,7 +706,7 @@ def _serialize_arrays_batches_without_dispatcher(
     enable_replica_parallel_separate_folder: bool,
     ext_metadata: Dict[str, Any],
     enable_pinned_host_transfer: bool,
-    callback: types.SerializationStatusCallback,
+    callbacks: Sequence[types.SerializationStatusCallback],
     prioritized_replica_ids: Sequence[int | None],
     deprioritized_replica_ids: Sequence[int | None],
 ) -> future.Future:
@@ -737,7 +741,7 @@ def _serialize_arrays_batches_without_dispatcher(
         prioritized_arrays,
         prioritized_replica_ids,
     )
-    _on_batch_callback(prioritized_infos, callback.on_transfer_end)
+    _on_batch_callback(prioritized_infos, callbacks, 'on_transfer_end')
   else:
     _log_no_prioritized_params(deprioritized)
   info_sample = next(
@@ -771,7 +775,7 @@ def _serialize_arrays_batches_without_dispatcher(
       )
       if b_metadatas:
         all_array_metadatas.extend(b_metadatas)
-      _on_batch_callback(batch_infos, callback.on_write_end)
+      _on_batch_callback(batch_infos, callbacks, 'on_write_end')
       return sum(v.nbytes for v in values_on_host)
 
     if prioritized_values_on_host:
@@ -796,7 +800,7 @@ def _serialize_arrays_batches_without_dispatcher(
         )
         # Release the device buffers before awaiting the (slower) write.
         del b_arrays
-        _on_batch_callback(b_infos, callback.on_transfer_end)
+        _on_batch_callback(b_infos, callbacks, 'on_transfer_end')
         logical_bytes += await _write_batch(b_arrays_on_host, b_infos, b_args)
 
     _log_io_metrics(
@@ -863,17 +867,18 @@ def _serialize_arrays(
     array_metadata_store: array_metadata_store_lib.Store | None,
     enable_replica_parallel_separate_folder: bool,
     ext_metadata: Dict[str, Any],
-    callback: types.SerializationStatusCallback,
+    callback: types.SerializationStatusCallbacks,
     balance_arrays_across_replicas: bool = False,
 ) -> future.Future:
   """D2H transfer and serialize arrays using dispatcher if provided."""
+  callbacks = types.normalize_serialization_status_callbacks(callback)
 
   device_host_max_bytes = None
   if byte_limiter := infos[0].device_host_byte_limiter:
     if isinstance(byte_limiter, limits.LimitInFlightBytes):
       device_host_max_bytes = byte_limiter.max_bytes
   prioritized, prioritized_async, deprioritized = _partition_arrays_by_priority(
-      arrays, infos, args, callback, device_host_max_bytes
+      arrays, infos, args, callbacks, device_host_max_bytes
   )
   deprioritized = prioritized_async + deprioritized
   prioritized_replica_ids, deprioritized_replica_ids = _assign_replica_ids(
@@ -917,7 +922,7 @@ def _serialize_arrays(
         enable_replica_parallel_separate_folder,
         ext_metadata,
         infos[0].enable_pinned_host_transfer,
-        callback,
+        callbacks,
         prioritized_replica_ids=prioritized_replica_ids,
         deprioritized_replica_ids=deprioritized_replica_ids,
     )
@@ -938,7 +943,7 @@ def _serialize_arrays(
           enable_replica_parallel_separate_folder
       ),
       ext_metadata=ext_metadata,
-      callback=callback,
+      callbacks=callbacks,
       balance_arrays_across_replicas=balance_arrays_across_replicas,
       prioritized_replica_ids=prioritized_replica_ids,
       deprioritized_replica_ids=deprioritized_replica_ids,
@@ -961,11 +966,17 @@ def _dispatch_serialize_batch(
     array_metadata_store: array_metadata_store_lib.Store | None,
     enable_replica_parallel_separate_folder: bool,
     ext_metadata: Dict[str, Any],
-    callback: types.SerializationStatusCallback,
+    callbacks: types.SerializationStatusCallbacks = (),
     balance_arrays_across_replicas: bool,
     d2h_start_time: float | None = None,
+    callback: types.SerializationStatusCallbacks = None,
 ) -> None:
   """Dispatches one host-staged batch to workers and awaits completion."""
+  if callback is not None and callbacks:
+    raise ValueError('Specify at most one of `callbacks` or `callback`.')
+  effective_callbacks = types.normalize_serialization_status_callbacks(
+      callback if callback is not None else callbacks
+  )
   func_kwargs: dict[str, Any] = {
       'infos': batch_infos,
       'args': batch_args,
@@ -1006,11 +1017,11 @@ def _dispatch_serialize_batch(
         custom_prefix='d2h',
     )
 
-  _on_batch_callback(batch_infos, callback.on_transfer_end)
+  _on_batch_callback(batch_infos, effective_callbacks, 'on_transfer_end')
 
   jax.block_until_ready(ret)
 
-  _on_batch_callback(batch_infos, callback.on_write_end)
+  _on_batch_callback(batch_infos, effective_callbacks, 'on_write_end')
 
 
 def _is_single_controller_dispatcher(
@@ -1073,7 +1084,7 @@ def _serialize_arrays_with_dispatcher(
     array_metadata_store: array_metadata_store_lib.Store | None,
     enable_replica_parallel_separate_folder: bool,
     ext_metadata: Dict[str, Any],
-    callback: types.SerializationStatusCallback,
+    callbacks: Sequence[types.SerializationStatusCallback],
     balance_arrays_across_replicas: bool,
     prioritized_replica_ids: Sequence[int | None],
     deprioritized_replica_ids: Sequence[int | None],
@@ -1135,7 +1146,7 @@ def _serialize_arrays_with_dispatcher(
             enable_replica_parallel_separate_folder
         ),
         ext_metadata=ext_metadata,
-        callback=callback,
+        callbacks=callbacks,
         balance_arrays_across_replicas=balance_arrays_across_replicas,
     )
     if prioritized_infos:
@@ -1180,7 +1191,7 @@ def _partition_arrays_by_priority(
     arrays: Sequence[jax.Array],
     infos: Sequence[types.ParamInfo],
     args: Sequence[types.SaveArgs],
-    callback: types.SerializationStatusCallback,
+    callbacks: Sequence[types.SerializationStatusCallback],
     device_host_max_bytes: int | None,
 ) -> tuple[
     list[_ArrayToSerialize],
@@ -1196,15 +1207,16 @@ def _partition_arrays_by_priority(
     return list(zip(arrays, infos, args)), prioritized_async, deprioritized
 
   for info, arg, value in zip(infos, args, arrays):
-    prioritization = callback.key_priority(info.keypath)  # pyrefly: ignore[bad-argument-type]
+    prioritization = types.resolve_callbacks_key_priority(
+        callbacks,
+        info.keypath,  # pyrefly: ignore[bad-argument-type]
+    )
     if prioritization == types.TransferPriority.SYNCHRONOUS:
       prioritized.append((value, info, arg))
     elif prioritization == types.TransferPriority.ASYNCHRONOUS_PRIORITIZED:
       prioritized_async.append((value, info, arg))
     elif prioritization == types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED:
       deprioritized.append((value, info, arg))
-    elif prioritization == types.TransferPriority.UNKNOWN:
-      raise ValueError(f'Prioritization is unknown for key {info.keypath}.')
 
   return prioritized, prioritized_async, deprioritized
 
@@ -1774,7 +1786,7 @@ class ArrayHandler(types.TypeHandler):
       array_metadata_store: array_metadata_store_lib.Store | None = None,
       enable_replica_parallel_separate_folder: bool = False,
       dispatcher: dispatchers.Dispatcher | None = None,
-      callback: types.SerializationStatusCallback | None = None,
+      callback: types.SerializationStatusCallbacks = None,
       balance_arrays_across_replicas: bool = False,
       *,
       dispatcher_restore_concurrent_bytes: int | None = None,
@@ -1809,7 +1821,10 @@ class ArrayHandler(types.TypeHandler):
       enable_replica_parallel_separate_folder: If True, save replica and sharded
         arrays in separate folders when use_replica_parallel is active.
       dispatcher: The dispatcher to use for executing operations on the workers.
-      callback: The callback to use for executing operations in handlers.
+      callback: A `SerializationStatusCallback` or sequence of callbacks to
+        prioritize and observe array serialization. All callbacks are triggered
+        at the same lifecycle timings, and key priority is resolved by taking
+        the most urgent priority among non-abstaining callbacks.
       balance_arrays_across_replicas: If True, each array that is not saved
         replica-parallel is saved whole by one replica, chosen to balance the
         bytes saved per replica (e.g. per slice), instead of by `replica_id`,
@@ -1859,10 +1874,8 @@ class ArrayHandler(types.TypeHandler):
     self._dispatcher_restore_concurrent_bytes = (
         dispatcher_restore_concurrent_bytes
     )
-    self._callback = (
-        callback
-        if callback is not None
-        else types.DefaultSerializationStatusCallback()
+    self._callbacks: tuple[types.SerializationStatusCallback, ...] = (
+        types.normalize_serialization_status_callbacks(callback)
     )
 
     logging.vlog(
@@ -1901,6 +1914,23 @@ class ArrayHandler(types.TypeHandler):
   def dispatcher(self) -> dispatchers.Dispatcher | None:
     """The dispatcher that runs (de)serialization on workers, if any."""
     return self._dispatcher
+
+  @property
+  def _callback(
+      self,
+  ) -> (
+      types.SerializationStatusCallback
+      | tuple[types.SerializationStatusCallback, ...]
+  ):
+    if not self._callbacks:
+      return types.DefaultSerializationStatusCallback()
+    if len(self._callbacks) == 1:
+      return self._callbacks[0]
+    return self._callbacks
+
+  @_callback.setter
+  def _callback(self, callback: types.SerializationStatusCallbacks) -> None:
+    self._callbacks = types.normalize_serialization_status_callbacks(callback)
 
   def typestr(self) -> str:
     return JAX_ARRAY_TYPE_STR
@@ -2085,7 +2115,7 @@ class ArrayHandler(types.TypeHandler):
             metadata_key=self._metadata_key,
             ext_metadata=self._ext_metadata,
             array_metadata_store=self._array_metadata_store,
-            callback=self._callback,
+            callback=self._callbacks,
             balance_arrays_across_replicas=self._balance_arrays_across_replicas,
         )
     )
