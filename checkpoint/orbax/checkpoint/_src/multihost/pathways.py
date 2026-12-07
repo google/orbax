@@ -15,7 +15,7 @@
 """Pathways-specific multihost utilities."""
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 import functools
 import re
 
@@ -175,6 +175,8 @@ def worker_primary_host(
     dispatcher: dispatchers.Dispatcher,
     devices: tuple[jax.Device, ...],
     primary_host: int,
+    *,
+    group_devices: Iterable[jax.Device] | None = None,
 ) -> int:
   """Returns the worker primary host among the workers holding `devices`.
 
@@ -189,6 +191,10 @@ def worker_primary_host(
     dispatcher: The dispatcher that runs work on the TPU workers.
     devices: The devices whose workers are eligible.
     primary_host: The configured primary host.
+    group_devices: If given, only the workers holding these devices, which must
+      be among `devices`, are eligible. For work that is dispatched separately
+      to groups of `devices`, e.g. one group per replica: the workers are still
+      asked for their devices only once, for all of `devices`.
 
   Returns:
     The worker primary host.
@@ -198,11 +204,17 @@ def worker_primary_host(
   device_to_worker_ids = worker_memory_utils._device_to_worker_ids(  # pylint: disable=protected-access
       dispatcher, devices
   )
-  worker_ids = set(device_to_worker_ids.values())
+  if group_devices is None:
+    worker_ids = set(device_to_worker_ids.values())
+  else:
+    worker_ids = {device_to_worker_ids[d.id] for d in group_devices}
   if not worker_ids or primary_host in worker_ids:
     return primary_host
   elected = min(worker_ids)
-  logging.info(
+  # A group without `primary_host` is routine (e.g. any replica but the first),
+  # unlike `primary_host` holding none of `devices`.
+  logging.log(
+      logging.INFO if group_devices is None else logging.DEBUG,
       'Primary host %s is not among active serialization workers %s; '
       'electing worker %s as worker primary host.',
       primary_host,
