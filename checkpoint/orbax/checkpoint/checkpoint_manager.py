@@ -38,6 +38,7 @@ from orbax.checkpoint._src import threading as threading_lib
 from orbax.checkpoint._src.checkpoint_managers import policy_checkpoint_info
 from orbax.checkpoint._src.checkpoint_managers import preservation_policy as preservation_policy_lib
 from orbax.checkpoint._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
+from orbax.checkpoint._src.checkpoint_managers import telemetry
 from orbax.checkpoint._src.checkpointers import abstract_checkpointer
 from orbax.checkpoint._src.checkpointers import async_checkpointer
 from orbax.checkpoint._src.checkpointers import checkpointer as checkpointer_lib
@@ -102,7 +103,6 @@ METADATA_ITEM_NAME = 'metadata'
 RESERVED_ITEM_NAMES = []
 
 _INIT_TIME = datetime.datetime.now(tz=datetime.timezone.utc)
-_WAIT_FOR_PREV_SAVE_WARNING_THRESHOLD_SECS = 1.0
 
 
 def _metrics_file_exists(metrics_item_path: epath.Path) -> bool:
@@ -1005,7 +1005,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # stashed before `self._checkpoints` appends step N and prunes old steps so
     # `cancel()` can roll back in-memory checkpoint state.
     self._prior_checkpoints: list[CheckpointInfo] = list(self._checkpoints)
-    self._last_preemption_skip_logged_step: Optional[int] = None
+    self._preemption_skip_recorder = telemetry.PreemptionSkipRecorder()
 
     logging.info(
         '[process=%s][thread=%s] CheckpointManager created,  primary_host=%s,'
@@ -1302,20 +1302,15 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       reason: str,
   ) -> None:
     """Records telemetry when a checkpoint save is skipped on a preemption step."""
-    if not multihost.is_primary_host(
-        self._multiprocessing_options.primary_host
-    ):
-      return
-    if self._last_preemption_skip_logged_step == step:
-      return
-    self._last_preemption_skip_logged_step = step
-    cc_enabled = int(self._is_continuous_checkpointing_enabled())
-    duration = current_time - self._latest_checkpoint_time
-    jax.monitoring.record_event_duration_secs(
-        '/jax/checkpoint/write/preempt/duration_lost_secs',
-        duration.total_seconds(),
-        reason=reason,
-        continuous_checkpointing_enabled=cc_enabled,
+    self._preemption_skip_recorder.record(
+        step,
+        current_time,
+        reason,
+        primary_host=self._multiprocessing_options.primary_host,
+        latest_checkpoint_time=self._latest_checkpoint_time,
+        continuous_checkpointing_enabled=(
+            self._is_continuous_checkpointing_enabled()
+        ),
     )
 
   def _in_progress_step(self) -> int | None:
@@ -1574,21 +1569,13 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # checkpointers are AsyncCheckpointers.
     # Must happen after `should_save` to avoid blocking callers.
     step_stats.wait_for_prev_start_time = time.time()
-    if self._last_save_time is not None:
-      # This may be negative if we arrive at
-      # wait_until_finished() before the save completed.
-      # TODO: b/448361885 - Investigate if we can make this more robust to
-      # manual wait_until_finished() calls.
-      step_stats.time_between_consecutive_saves_sec = (
-          step_stats.wait_for_prev_start_time - self._last_save_time
-      )
-      jax.monitoring.record_event_duration_secs(
-          '/jax/orbax/checkpoint_manager/time_between_consecutive_saves_secs',
-          step_stats.time_between_consecutive_saves_sec,
-          continuous_checkpointing_enabled=int(
-              self._is_continuous_checkpointing_enabled()
-          ),
-      )
+    telemetry.record_time_between_consecutive_saves(
+        step_stats,
+        last_save_time=self._last_save_time,
+        continuous_checkpointing_enabled=(
+            self._is_continuous_checkpointing_enabled()
+        ),
+    )
     in_save_wait_start_time = time.time()
     if cancel_in_progress:
       self.cancel()
@@ -1599,17 +1586,10 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # kept in step statistics but must not be attributed to this save's
     # blocking phase metrics.
     in_save_wait_duration_secs = time.time() - in_save_wait_start_time
-    step_stats.wait_for_prev_duration_secs = self._wait_for_prev_save_duration
+    telemetry.record_wait_for_prev_save(
+        step_stats, self._wait_for_prev_save_duration
+    )
     self._wait_for_prev_save_duration = 0.0
-    if (
-        step_stats.wait_for_prev_duration_secs
-        > _WAIT_FOR_PREV_SAVE_WARNING_THRESHOLD_SECS
-    ):
-      logging.warning(
-          'Waiting for previous save to complete took %f seconds. If this'
-          ' number is high, consider checkpointing less frequently.',
-          step_stats.wait_for_prev_duration_secs,
-      )
     # We consider the save in progress only when we have finished waiting for
     # previous save to complete.
     self._save_progress_tracker.set(True)
@@ -1702,13 +1682,9 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
             custom_metadata=custom_metadata,
             force=True,
         )
-        jax.monitoring.record_event_duration_secs(
-            '/jax/orbax/write/checkpoint_start_sync_duration_secs',
-            cm_start_sync_duration,
-        )
-        jax.monitoring.record_event_duration_secs(
-            '/jax/orbax/write/blocking_wait_prev_duration_secs',
-            in_save_wait_duration_secs,
+        telemetry.record_blocking_save_waits(
+            start_sync_duration_secs=cm_start_sync_duration,
+            wait_prev_duration_secs=in_save_wait_duration_secs,
         )
     step_stats.checkpointer_blocking_duration_secs = (
         time.time() - step_stats.checkpointer_blocking_start_time
@@ -2412,11 +2388,10 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       # since program start.
       if self.reached_preemption(step):
         assert not self._checkpoints.empty()
-        duration = self._checkpoints[-1].time - self._prior_checkpoint_time
-        jax.monitoring.record_event_duration_secs(
-            '/jax/checkpoint/write/preempt/duration_saved_secs',
-            duration.total_seconds(),
-            continuous_checkpointing_enabled=int(
+        telemetry.record_preemption_duration_saved(
+            self._checkpoints[-1].time,
+            self._prior_checkpoint_time,
+            continuous_checkpointing_enabled=(
                 self._is_continuous_checkpointing_enabled()
             ),
         )
