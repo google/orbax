@@ -1954,6 +1954,11 @@ absl::Status ApplyBfloat16OptimizationV2(
     FunctionInfo* xla_function_info,
     std::map<std::string, tensorflow::SignatureDef>* signature_def,
     const InternalOptions& internal_options) {
+  if (xla_function_info == nullptr ||
+      xla_function_info->get_graph() == nullptr) {
+    return absl::InvalidArgumentError(
+        "xla_function_info must have an initialized graph.");
+  }
   LOG(INFO) << "Applying bfloat16 optimization to "
             << xla_function_info->name();
 
