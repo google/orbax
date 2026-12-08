@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redundant D2H copies on unselected replicas). On Pathways, upgrade Orbax in
   the workload and `colocated-python-sidecar` images together before enabling
   `balance_arrays_across_replicas=True`.
+- `ArrayHandler.deserialize()` now falls back to `restore_args.dtype` to wrap
+  typed `jax.dtypes.prng_key` arrays when `array_metadata_store` is disabled or
+  `array_metadatas/` is absent from the checkpoint (matching
+  `SingleReplicaArrayHandler.deserialize()`). Stored `array_metadata_store`
+  metadata still takes precedence when present.
 
 ## [0.12.13] - 2026-11-30
 
