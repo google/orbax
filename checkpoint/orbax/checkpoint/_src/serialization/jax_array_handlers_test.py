@@ -588,6 +588,45 @@ class DispatcherRestoreBatchingTest(
       self.assertTrue(jax.dtypes.issubdtype(r.dtype, jax.dtypes.prng_key))
     test_utils.assert_tree_equal(self, keys, list(restored))
 
+  @parameterized.parameters('threefry2x32', 'rbg')
+  async def test_dispatcher_restore_prng_key_without_global_shape(
+      self, key_impl
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    keys = [
+        jax.device_put(
+            jax.random.key(0, impl=key_impl),
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        ),
+        jax.device_put(
+            jax.random.split(jax.random.key(1, impl=key_impl), _ARRAY_SIZE),
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x')),
+        ),
+    ]
+    infos = self._infos(['scalar', 'sharded'])
+    metadata_store = array_metadata_store_lib.Store()
+    save_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=metadata_store
+    )
+    for f in await save_handler.serialize(keys, infos):
+      f.result()
+
+    dispatcher = _LocalDispatcher()
+    handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=metadata_store, dispatcher=dispatcher
+    )
+    restore_args = [
+        ArrayRestoreArgs(sharding=k.sharding, dtype=k.dtype) for k in keys
+    ]
+    restored = await handler.deserialize(infos, restore_args)
+
+    [call] = dispatcher.calls_to('_sync_deserialize_arrays')
+    self.assertEqual(
+        [(s.shape, s.dtype, s.sharding) for s in call.result_specs],
+        [(k.shape, k.dtype, k.sharding) for k in keys],
+    )
+    test_utils.assert_tree_equal(self, keys, list(restored))
+
   @parameterized.named_parameters(
       dict(
           testcase_name='colocated_pinned_host_without_limit',

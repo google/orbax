@@ -2412,6 +2412,10 @@ class ArrayHandler(types.TypeHandler):
             arg = dataclasses.replace(
                 arg, global_shape=physical_shape, shape=physical_shape
             )
+            # Keep dtype physical to match physical_shape from metadata;
+            # array_metadata_store re-wraps keys (matching non-Pathways).
+            if _has_prng_key_dtype(arg):
+              arg = dataclasses.replace(arg, dtype=dtype)
           if arg.dtype is None:
             arg = dataclasses.replace(arg, dtype=dtype)
         result.append(arg)
