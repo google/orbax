@@ -24,6 +24,7 @@ from absl.testing import parameterized
 from etils import epath
 import numpy as np
 from orbax.checkpoint import test_utils
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint._src.path.snapshot import snapshot
 from orbax.checkpoint._src.tree import structure_utils as tree_structure_utils
 from orbax.checkpoint.experimental.v1._src.handlers import pytree_handler
@@ -363,12 +364,33 @@ class PartialSavingTest(parameterized.TestCase):
   def test_save_after_finalize(self):
     """Tests save() error if the final path already exists."""
     final_path = self.directory / 'save_after_finalize'
-    saving.save(final_path, {'a': 1})
+    with mock.patch.object(
+        monitoring, 'record_operation', autospec=True
+    ) as mock_record:
+      saving.save(final_path, {'a': 1})
+    begin, end = (
+        monitoring.OperationEvent.BEGIN,
+        monitoring.OperationEvent.END,
+    )
+    partial_op = monitoring.OperationType.OPERATION_TYPE_PARTIAL_SAVE
+    ok = monitoring.OperationStatus.STATUS_SUCCESS
+    self.assertEqual(
+        [
+            (call.args[0], call.args[2], call.kwargs.get('status'))
+            for call in mock_record.call_args_list
+        ],
+        [(begin, partial_op, None), (end, partial_op, ok)],
+    )
+    self.assertEqual(
+        mock_record.call_args_list[0].args[1],
+        mock_record.call_args_list[1].args[1],
+    )
     saving.finalize(final_path)
     self.assertTrue(final_path.exists())
 
     with self.assertRaises(FileExistsError):
       saving.save(final_path, {'b': 2})
+
 
 if __name__ == '__main__':
   absltest.main()

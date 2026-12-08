@@ -25,6 +25,7 @@ from jax import sharding
 import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import test_utils
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
@@ -160,13 +161,20 @@ class LayoutLoadingTest(parameterized.TestCase):
     test_utils.assert_tree_equal(self, self.checkpointables_to_save, loaded)
 
   @parameterized.parameters(
-      (options_lib.CheckpointLayout.SAFETENSORS,),
-      (options_lib.CheckpointLayout.ORBAX,),
+      (options_lib.CheckpointLayout.SAFETENSORS, False),
+      (options_lib.CheckpointLayout.SAFETENSORS, True),
+      (options_lib.CheckpointLayout.ORBAX, False),
   )
-  def test_load_async(self, layout: options_lib.CheckpointLayout):
+  def test_load_async(
+      self,
+      layout: options_lib.CheckpointLayout,
+      fail_in_finalize: bool,
+  ):
     original_finalize_load = loading._LoadPyTreeResponse._finalize_load
 
     async def sleep_and_load(*args, **kwargs):
+      if fail_in_finalize:
+        raise RuntimeError('boom')
       await asyncio.sleep(2)
       return await original_finalize_load(*args, **kwargs)
 
@@ -184,21 +192,56 @@ class LayoutLoadingTest(parameterized.TestCase):
     else:
       directory = self.orbax_pytree_path
 
+    mock_record = self.enter_context(
+        mock.patch.object(monitoring, 'record_operation', autospec=True)
+    )
     ctx = context_lib.Context()
     ctx.checkpoint_layout = layout
     with ctx:
       if layout != options_lib.CheckpointLayout.SAFETENSORS:
         with self.assertRaises(NotImplementedError):
           loading.load_async(directory)
+        self._assert_load_telemetry(
+            mock_record, monitoring.OperationStatus.STATUS_FAILURE
+        )
         return
 
       start = time.time()
       response = loading.load_async(directory)
 
+    if fail_in_finalize:
+      with self.assertRaisesRegex(RuntimeError, 'boom'):
+        response.result()
+      self._assert_load_telemetry(
+          mock_record, monitoring.OperationStatus.STATUS_FAILURE
+      )
+      return
+
     self.assertLess(time.time() - start, 1)
     loaded = response.result()
     self.assertGreater(time.time() - start, 2)
     test_utils.assert_tree_equal(self, pytree, loaded)
+    self._assert_load_telemetry(
+        mock_record, monitoring.OperationStatus.STATUS_SUCCESS
+    )
+
+  def _assert_load_telemetry(self, mock_record, expected_status):
+    begin, end = (
+        monitoring.OperationEvent.BEGIN,
+        monitoring.OperationEvent.END,
+    )
+    load_op = monitoring.OperationType.OPERATION_TYPE_LOAD
+    self.assertEqual(
+        [
+            (call.args[0], call.args[2], call.kwargs.get('status'))
+            for call in mock_record.call_args_list
+        ],
+        [(begin, load_op, None), (end, load_op, expected_status)],
+    )
+    self.assertEqual(
+        mock_record.call_args_list[0].args[1],
+        mock_record.call_args_list[1].args[1],
+    )
 
   # TODO(b/431045454): Add tests for abstract_checkpointables.
 

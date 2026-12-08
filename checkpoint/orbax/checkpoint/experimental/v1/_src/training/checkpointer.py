@@ -28,6 +28,7 @@ from etils import epy
 from orbax.checkpoint import checkpoint_manager
 from orbax.checkpoint._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
 from orbax.checkpoint._src.logging import abstract_logger
+from orbax.checkpoint._src.logging import event_tracking
 from orbax.checkpoint._src.logging import standard_logger
 from orbax.checkpoint._src.logging import step_statistics
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
@@ -971,10 +972,11 @@ class Checkpointer(epy.ContextManager):
       # TODO(b/568044767): Update RestoreStepStatistics field naming for V1 or
       # replace with trace-level telemetry.
       step_stats.checkpointer_start_time = time.time()
-      restored = loading.load_checkpointables(
-          restore_directory,
-          abstract_checkpointables,
-      )
+      with event_tracking.step_context(step):
+        restored = loading.load_checkpointables(
+            restore_directory,
+            abstract_checkpointables,
+        )
       step_stats.checkpointer_duration_secs = (
           time.time() - step_stats.checkpointer_start_time
       )

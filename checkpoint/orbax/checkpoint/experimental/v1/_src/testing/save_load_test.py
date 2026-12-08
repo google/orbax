@@ -37,6 +37,7 @@ from jax import numpy as jnp
 import numpy as np
 import optax
 from orbax.checkpoint import test_utils
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint._src.multihost import multihost as multihost_v0
 from orbax.checkpoint._src.path import async_path
 from orbax.checkpoint._src.path import atomicity
@@ -1350,6 +1351,9 @@ class SaveLoadTestSuite:
     def test_save_then_load_increments_operation_id_sequentially(self):
       initial_op_id = int(synchronization.get_operation_id())
       save_dir = self.directory / 'save_then_load_seq'
+      mock_record = self.enter_context(
+          mock.patch.object(monitoring, 'record_operation', autospec=True)
+      )
 
       # 1. Perform save (should increment by 1)
       ocp.save(save_dir, self.pytree)
@@ -1361,6 +1365,70 @@ class SaveLoadTestSuite:
       self.assertIsNotNone(restored)
       post_load_op_id = int(synchronization.get_operation_id())
       self.assertEqual(post_load_op_id, initial_op_id + 2)
+
+      # 3. Each logs one BEGIN and one END under its own operation ID.
+      begin, end = (
+          monitoring.OperationEvent.BEGIN,
+          monitoring.OperationEvent.END,
+      )
+      save_id, load_id = str(post_save_op_id), str(post_load_op_id)
+      self.assertEqual(
+          [call.args[:2] for call in mock_record.call_args_list],
+          [(begin, save_id), (end, save_id), (begin, load_id), (end, load_id)],
+      )
+
+    def test_async_and_failure_operation_telemetry(self):
+      mock_record = self.enter_context(
+          mock.patch.object(monitoring, 'record_operation', autospec=True)
+      )
+      save_dir = self.directory / 'async_telemetry'
+      ocp.save_async(save_dir, self.pytree).result()
+      with self.assertRaisesRegex(ValueError, 'already exists'):
+        ocp.save(save_dir, self.pytree)  # Destination already exists.
+      with self.assertRaisesRegex(
+          InvalidLayoutError, 'Could not recognize the checkpoint'
+      ):
+        ocp.load(self.directory / 'missing_telemetry')
+      with (
+          mock.patch.object(
+              ocp.handlers.PyTreeHandler,
+              '_finalize',
+              autospec=True,
+              side_effect=RuntimeError('boom'),
+          ),
+          self.assertRaisesRegex(RuntimeError, 'boom'),
+      ):
+        ocp.save_async(self.directory / 'async_fail', self.pytree).result()
+
+      begin, end = (
+          monitoring.OperationEvent.BEGIN,
+          monitoring.OperationEvent.END,
+      )
+      ok, fail = (
+          monitoring.OperationStatus.STATUS_SUCCESS,
+          monitoring.OperationStatus.STATUS_FAILURE,
+      )
+      save_op = monitoring.OperationType.OPERATION_TYPE_SAVE
+      load_op = monitoring.OperationType.OPERATION_TYPE_LOAD
+      self.assertEqual(
+          [
+              (call.args[0], call.args[2], call.kwargs.get('status'))
+              for call in mock_record.call_args_list
+          ],
+          [
+              (begin, save_op, None),
+              (end, save_op, ok),
+              (begin, save_op, None),
+              (end, save_op, fail),
+              (begin, load_op, None),
+              (end, load_op, fail),
+              (begin, save_op, None),
+              (end, save_op, fail),
+          ],
+      )
+      calls = mock_record.call_args_list
+      for idx in range(0, len(calls), 2):
+        self.assertEqual(calls[idx].args[1], calls[idx + 1].args[1])
 
 
 class SaveLoadTest(
