@@ -175,6 +175,11 @@ class OperationRecorder:
           '/jax/orbax/read/storage_type',
           storage_type=self._storage_type,
       )
+    elif self._operation_type == OperationType.LOAD:
+      jax.monitoring.record_event(
+          '/jax/orbax/read/storage_type',
+          storage_type=path_utils.get_storage_type(self._path),
+      )
 
     if self._operation_id is None:
       return
