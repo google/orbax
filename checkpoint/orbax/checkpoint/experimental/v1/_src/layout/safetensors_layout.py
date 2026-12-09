@@ -45,7 +45,6 @@ import asyncio
 import collections
 from collections.abc import Awaitable, Callable, Sequence
 import dataclasses
-import itertools
 import json
 import math
 import os
@@ -297,6 +296,50 @@ def _byte_strides(global_shape: arrays_types.Shape, itemsize: int) -> list[int]:
   return strides
 
 
+def _byte_run_offsets(
+    bounds: arrays_types.IndexBounds,
+    global_shape: arrays_types.Shape,
+    itemsize: int,
+    tensor_base: int,
+) -> tuple[np.ndarray, int]:
+  """Returns a shard's run offsets in file order, and the length of every run.
+
+  A safetensors tensor is a single contiguous row-major blob. The slice of it
+  a device owns is contiguous in the file only along trailing dimensions, so a
+  shard is a set of equally sized runs: exactly one run when the shard splits
+  only the leading dimension (the FSDP / 1-D case), and one run per index of
+  the outer dimensions when it splits an inner dimension.
+
+  Args:
+    bounds: Per-dimension `(start, stop)` of the shard, from `_normalize_index`.
+    global_shape: Shape of the whole tensor.
+    itemsize: Bytes per element.
+    tensor_base: Absolute byte offset of the tensor's first element in the file.
+
+  Returns:
+    The absolute byte offset of each run, ascending, and the run length.
+  """
+  if (ndim := len(global_shape)) == 0:  # Scalar.
+    return np.array([tensor_base], np.int64), itemsize
+  strides = _byte_strides(global_shape, itemsize)
+  full_trailing = 0
+  for i in range(ndim - 1, -1, -1):
+    if bounds[i] == (0, global_shape[i]):
+      full_trailing += 1
+    else:
+      break
+  if (boundary := ndim - full_trailing - 1) < 0:
+    return np.array([tensor_base], np.int64), strides[0] * global_shape[0]
+  run_length = (bounds[boundary][1] - bounds[boundary][0]) * strides[boundary]
+  offsets = np.array(
+      [tensor_base + bounds[boundary][0] * strides[boundary]], np.int64
+  )
+  for dim in range(boundary - 1, -1, -1):
+    outer = np.arange(*bounds[dim], dtype=np.int64) * strides[dim]
+    offsets = (outer[:, None] + offsets).ravel()
+  return offsets, run_length
+
+
 def index_domain_to_byte_runs(
     bounds: arrays_types.IndexBounds,
     global_shape: arrays_types.Shape,
@@ -304,12 +347,6 @@ def index_domain_to_byte_runs(
     tensor_base: int,
 ) -> list[tuple[int, int]]:
   """Maps one shard's index domain to `(offset, length)` byte runs in the file.
-
-  A safetensors tensor is a single contiguous row-major blob. The slice of it
-  a device owns is contiguous in the file only along trailing dimensions, so a
-  shard is a set of equally sized, equally spaced runs: exactly one run when
-  the shard splits only the leading dimension (the FSDP / 1-D case), and
-  several strided runs when it splits an inner dimension.
 
   Args:
     bounds: Per-dimension `(start, stop)` of the shard, from `_normalize_index`.
@@ -320,28 +357,10 @@ def index_domain_to_byte_runs(
   Returns:
     A list of `(offset, length)` byte runs, sorted by offset.
   """
-  if (ndim := len(global_shape)) == 0:  # Scalar.
-    return [(tensor_base, itemsize)]
-  strides = _byte_strides(global_shape, itemsize)
-  full_trailing = 0
-  for i in range(ndim - 1, -1, -1):
-    if bounds[i] == (0, global_shape[i]):
-      full_trailing += 1
-    else:
-      break
-  if (boundary := ndim - full_trailing - 1) < 0:
-    return [(tensor_base, strides[0] * global_shape[0])]
-  run_length = (bounds[boundary][1] - bounds[boundary][0]) * strides[boundary]
-  run_base = tensor_base + bounds[boundary][0] * strides[boundary]
-  outer_ranges = [range(bounds[i][0], bounds[i][1]) for i in range(boundary)]
-  runs = []
-  for outer_index in itertools.product(*outer_ranges):
-    offset = run_base
-    for dim, coord in enumerate(outer_index):
-      offset += coord * strides[dim]
-    runs.append((offset, run_length))
-  runs.sort()
-  return runs
+  offsets, length = _byte_run_offsets(
+      bounds, global_shape, itemsize, tensor_base
+  )
+  return [(offset, length) for offset in offsets.tolist()]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -354,7 +373,7 @@ class _CoalescedBlock:
 
 
 def _partition_runs(
-    runs: Sequence[tuple[int, int]],
+    runs: Sequence[tuple[int, int]] | np.ndarray,
     max_over_read_ratio: float,
     min_coalesce_gap: int = _DEFAULT_MIN_COALESCE_GAP,
 ) -> list[_CoalescedBlock]:
@@ -386,7 +405,8 @@ def _partition_runs(
   block per host.
 
   Args:
-    runs: `(offset, length)` byte runs; need not be sorted.
+    runs: `(offset, length)` byte runs, or an `(n, 2)` array of them; need
+      not be sorted. Assumed non-overlapping, as `_byte_run_offsets` produces.
     max_over_read_ratio: Upper bound on `block_size / needed_bytes` per block.
       Must be `>= 1.0`; `1.0` disables any over-read.
     min_coalesce_gap: Runs separated by at most this many bytes are always
@@ -398,44 +418,50 @@ def _partition_runs(
     serves. Members are in the order the partitioner encountered them after
     sorting by offset.
   """
-  if not runs:
+  runs = np.asarray(runs, dtype=np.int64).reshape(-1, 2)
+  if not runs.size:
     return []
   if max_over_read_ratio < 1.0:
     raise ValueError(
         f"max_over_read_ratio must be >= 1.0, got {max_over_read_ratio}."
     )
-  indexed = sorted(enumerate(runs), key=lambda x: x[1][0])
+  order = np.argsort(runs[:, 0], kind="stable")
+  offsets, lengths = runs[order, 0], runs[order, 1]
+  ends = offsets + lengths
+  # A run within `min_coalesce_gap` of the runs before it always joins their
+  # block, so the greedy pass only decides at the first run of each group of
+  # such runs, with that run's own size.
+  gaps = offsets[1:] - np.maximum.accumulate(ends)[:-1]
+  firsts = np.concatenate([[0], np.flatnonzero(gaps > min_coalesce_gap) + 1])
+  group_end = np.maximum.reduceat(ends, firsts).tolist()
+  group_needed = np.add.reduceat(lengths, firsts).tolist()
+  first_start = offsets[firsts].tolist()
+  first_end = ends[firsts].tolist()
+  first_length = lengths[firsts].tolist()
+  bounds = [*firsts.tolist(), len(runs)]
+
   blocks: list[_CoalescedBlock] = []
-  cur_start: int | None = None
-  cur_end = 0
-  cur_needed = 0
-  cur_members: list[int] = []
-  for orig_idx, (offset, length) in indexed:
-    end = offset + length
-    if cur_start is None:
-      cur_start, cur_end = offset, end
-      cur_needed = length
-      cur_members = [orig_idx]
+  head = 0
+  cur_start, cur_end, cur_needed = first_start[0], group_end[0], group_needed[0]
+  for g in range(1, len(bounds) - 1):
+    new_size = max(cur_end, first_end[g]) - cur_start
+    if new_size <= max_over_read_ratio * (cur_needed + first_length[g]):
+      cur_end = max(cur_end, group_end[g])
+      cur_needed += group_needed[g]
       continue
-    gap = offset - cur_end
-    new_end = max(cur_end, end)
-    new_size = new_end - cur_start
-    new_needed = cur_needed + length
-    if gap <= min_coalesce_gap or new_size <= max_over_read_ratio * new_needed:
-      cur_end = new_end
-      cur_needed = new_needed
-      cur_members.append(orig_idx)
-    else:
-      blocks.append(_CoalescedBlock(cur_start, cur_end, tuple(cur_members)))
-      cur_start, cur_end = offset, end
-      cur_needed = length
-      cur_members = [orig_idx]
-  if cur_start is not None:
-    blocks.append(_CoalescedBlock(cur_start, cur_end, tuple(cur_members)))
+    members = tuple(order[bounds[head] : bounds[g]].tolist())
+    blocks.append(_CoalescedBlock(cur_start, cur_end, members))
+    head = g
+    cur_start, cur_end = first_start[g], group_end[g]
+    cur_needed = group_needed[g]
+  members = tuple(order[bounds[head] :].tolist())
+  blocks.append(_CoalescedBlock(cur_start, cur_end, members))
   return blocks
 
 
-def _auto_over_read_ratio(runs: Sequence[tuple[int, int]]) -> float:
+def _auto_over_read_ratio(
+    runs: Sequence[tuple[int, int]] | np.ndarray,
+) -> float:
   """Picks one file's over-read ratio from its planned run geometry.
 
   No single ratio suits every sharding. A process reading a few large
@@ -447,8 +473,9 @@ def _auto_over_read_ratio(runs: Sequence[tuple[int, int]]) -> float:
   and the runs themselves decide it.
 
   Args:
-    runs: `(offset, length)` byte runs planned for one file; need not be sorted.
-      Assumed non-overlapping, as `index_domain_to_byte_runs` produces.
+    runs: `(offset, length)` byte runs planned for one file, or an `(n, 2)`
+      array of them; need not be sorted. Assumed non-overlapping, as
+      `_byte_run_offsets` produces.
 
   Returns:
     `1.0` when merging only sub-floor gaps already leaves at most
@@ -456,21 +483,18 @@ def _auto_over_read_ratio(runs: Sequence[tuple[int, int]]) -> float:
     `span / needed`, which bounds every block and collapses uniform strided
     plans into whole-span reads.
   """
-  if not runs:
+  runs = np.asarray(runs, dtype=np.int64).reshape(-1, 2)
+  if not runs.size:
     return 1.0
-  ordered = sorted(runs)
-  needed = 0
-  num_reads = 1
-  prev_end = ordered[0][0]
-  for offset, length in ordered:
-    needed += length
-    if offset - prev_end > _DEFAULT_MIN_COALESCE_GAP:
-      num_reads += 1
-    prev_end = max(prev_end, offset + length)
+  order = np.argsort(runs[:, 0], kind="stable")
+  offsets = runs[order, 0]
+  max_end = np.maximum.accumulate(offsets + runs[order, 1])
+  gaps = offsets[1:] - max_end[:-1]
+  num_reads = 1 + np.count_nonzero(gaps > _DEFAULT_MIN_COALESCE_GAP)
   if num_reads <= _AUTO_MAX_READS_PER_FILE:
     return 1.0
-  span = prev_end - ordered[0][0]
-  return max(1.0, span / needed)
+  span = max_end[-1] - offsets[0]
+  return max(1.0, float(span / runs[:, 1].sum()))
 
 
 def _replicated_sharding() -> jax.sharding.Sharding:
@@ -488,21 +512,22 @@ class _FileEntry(NamedTuple):
 
 
 class _Read(NamedTuple):
-  """One byte run a tensor needs, with its destination buffer."""
+  """Equal-length byte runs of one tensor, landing back to back in `dst`."""
 
-  offset: int  # Absolute byte offset of the run in the file.
-  length: int  # Length of the run in bytes.
-  dst: np.ndarray  # Flat `uint8` destination view, `length` bytes long.
-  tag: int = 0  # Which tensor of the file the run belongs to.
+  offsets: int | np.ndarray  # Ascending offset of each run; an int for one.
+  length: int  # Length of each run in bytes.
+  dst: np.ndarray  # Flat `uint8` destination view, `length` bytes per run.
+  tag: int = 0  # Which tensor of the file the runs belong to.
 
 
 class _ChunkWrite(NamedTuple):
-  """One precomputed chunk-to-buffer copy."""
+  """The pieces of one chunk that land in one destination buffer."""
 
-  dst: np.ndarray  # Flat `uint8` destination view, sliced to the copy length.
-  start: int  # Chunk-local start of the source bytes.
-  stop: int  # Chunk-local end of the source bytes.
-  tag: int = 0  # The `_Read.tag` of the run the bytes belong to.
+  dst: np.ndarray  # The destination `_Read.dst`.
+  tag: int  # The destination `_Read.tag`.
+  src: np.ndarray  # Chunk-local start of each piece, ascending.
+  size: np.ndarray  # Length of each piece in bytes.
+  at: np.ndarray  # Offset of each piece in `dst`.
 
 
 class _ChunkRead(NamedTuple):
@@ -546,48 +571,73 @@ def _plan_chunk_reads(
   Returns:
     The chunk reads covering every run, and the file's read accounting.
   """
-  runs = [(r.offset, r.length) for r in reads]
+  offsets = np.concatenate(
+      [np.atleast_1d(np.asarray(r.offsets, np.int64)) for r in reads]
+  )
+  counts = [np.size(r.offsets) for r in reads]
+  lengths = np.repeat([r.length for r in reads], counts)
+  owners = np.repeat(np.arange(len(reads)), counts)
+  dst_offsets = np.concatenate(
+      [np.arange(n, dtype=np.int64) * r.length for n, r in zip(counts, reads)]
+  )
+  ends = offsets + lengths
+  runs = np.stack([offsets, lengths], axis=1)
   if max_over_read_ratio is None:
     max_over_read_ratio = _auto_over_read_ratio(runs)
   blocks = _partition_runs(runs, max_over_read_ratio)
   chunks: list[_ChunkRead] = []
   for block in blocks:
-    members = block.members  # Sorted by run offset (see `_partition_runs`).
-    first = 0
+    members = np.asarray(block.members)  # Sorted by run offset.
+    member_offsets = offsets[members]
+    reached = np.maximum.accumulate(ends[members])
     for chunk_start in range(block.start, block.end, chunk_bytes):
       chunk_end = min(chunk_start + chunk_bytes, block.end)
-      # Runs are offset-sorted, so a member fully below `chunk_start`
-      # stays consumed for every later chunk of this block.
-      while first < len(members):
-        r = reads[members[first]]
-        if r.offset + r.length > chunk_start:
-          break
-        first += 1
-      writes = []
-      for member in itertools.islice(members, first, None):
-        r = reads[member]
-        if r.offset >= chunk_end:
-          break
-        lo = max(r.offset, chunk_start)
-        hi = min(r.offset + r.length, chunk_end)
-        if lo < hi:
-          writes.append(
-              _ChunkWrite(
-                  dst=r.dst[lo - r.offset : hi - r.offset],
-                  start=lo - chunk_start,
-                  stop=hi - chunk_start,
-                  tag=r.tag,
-              )
-          )
-      chunks.append(
-          _ChunkRead(chunk_start, chunk_end - chunk_start, tuple(writes))
+      first = np.searchsorted(reached, chunk_start, side="right")
+      last = np.searchsorted(member_offsets, chunk_end, side="left")
+      runs_in = members[first:last]
+      lo = np.maximum(offsets[runs_in], chunk_start)
+      hi = np.minimum(ends[runs_in], chunk_end)
+      keep = lo < hi
+      runs_in, lo, hi = runs_in[keep], lo[keep], hi[keep]
+      writes = _chunk_writes(
+          reads,
+          owners[runs_in],
+          src=lo - chunk_start,
+          size=hi - lo,
+          at=dst_offsets[runs_in] + lo - offsets[runs_in],
       )
+      chunks.append(_ChunkRead(chunk_start, chunk_end - chunk_start, writes))
   return chunks, _ReadStats(
-      needed_bytes=sum(r.length for r in reads),
+      needed_bytes=int(lengths.sum()),
       read_bytes=sum(b.end - b.start for b in blocks),
       num_reads=len(blocks),
       num_gets=len(chunks),
   )
+
+
+def _chunk_writes(
+    reads: Sequence[_Read],
+    owners: np.ndarray,
+    src: np.ndarray,
+    size: np.ndarray,
+    at: np.ndarray,
+) -> tuple[_ChunkWrite, ...]:
+  """Groups a chunk's pieces, given in file order, by destination read."""
+  if not owners.size:
+    return ()
+  order = np.argsort(owners, kind="stable")
+  owners, src, size, at = owners[order], src[order], size[order], at[order]
+  splits = np.flatnonzero(np.diff(owners)) + 1
+  writes = []
+  for o, s, z, a in zip(
+      np.split(owners, splits),
+      np.split(src, splits),
+      np.split(size, splits),
+      np.split(at, splits),
+  ):
+    read = reads[o[0]]
+    writes.append(_ChunkWrite(read.dst, read.tag, s, z, a))
+  return tuple(writes)
 
 
 # Runs at least this long in a local file are read straight into their
@@ -623,22 +673,56 @@ def _read_chunk_into(path: Path, chunk: _ChunkRead) -> None:
   if not chunk.writes:
     return
   if "://" not in str(path) and all(
-      w.stop - w.start >= _MIN_DIRECT_READ_BYTES for w in chunk.writes
+      w.size.min() >= _MIN_DIRECT_READ_BYTES for w in chunk.writes
   ):
+    pieces = sorted(
+        (start, size, at, w.dst)
+        for w in chunk.writes
+        for start, size, at in zip(
+            w.src.tolist(), w.size.tolist(), w.at.tolist()
+        )
+    )
     with open(path, "rb", buffering=0) as f:
-      for w in chunk.writes:
-        f.seek(chunk.offset + w.start)
-        _read_exactly(f, memoryview(w.dst), path, chunk.offset + w.start)
+      for start, size, at, dst in pieces:
+        f.seek(chunk.offset + start)
+        view = memoryview(dst)[at : at + size]
+        _read_exactly(f, view, path, chunk.offset + start)
     return
   with path.open("rb") as f:
     f.seek(chunk.offset)
-    data = memoryview(f.read(chunk.length))
+    data = np.frombuffer(f.read(chunk.length), np.uint8)
   if len(data) != chunk.length:
     raise EOFError(
         f"{path} ends inside a tensor at byte {chunk.offset + len(data)}."
     )
   for w in chunk.writes:
-    memoryview(w.dst)[:] = data[w.start : w.stop]
+    _copy_pieces(data, w)
+
+
+def _copy_pieces(data: np.ndarray, write: _ChunkWrite) -> None:
+  """Copies a write's pieces out of a chunk's bytes.
+
+  The pieces of one strided shard are equally long and equally spaced, so
+  each maximal run of such pieces is copied as one 2-D strided array instead
+  of piece by piece.
+
+  Args:
+    data: The chunk's bytes.
+    write: The pieces to copy and where they land.
+  """
+  src, size, at = write.src, write.size, write.at
+  step = np.diff(src)
+  breaks = np.ones(len(src), dtype=bool)
+  breaks[1:] = (size[1:] != size[:-1]) | (at[1:] != at[:-1] + size[:-1])
+  breaks[2:] |= step[1:] != step[:-1]
+  starts = [*np.flatnonzero(breaks).tolist(), len(src)]
+  for i, j in zip(starts[:-1], starts[1:]):
+    n, length = j - i, int(size[i])
+    stride = int(step[i]) if n > 1 else length
+    pieces = np.lib.stride_tricks.as_strided(
+        data[src[i] :], shape=(n, length), strides=(stride, 1), writeable=False
+    )
+    write.dst[at[i] : at[i] + n * length].reshape(n, length)[...] = pieces
 
 
 async def _read_chunk(
@@ -817,18 +901,10 @@ def _plan_sharded_tensor(
   for bounds, devices in index_to_devices.items():
     shard_shape = tuple(stop - start for start, stop in bounds)
     shard_buf, shard_flat_u8 = _allocate_buffer(shard_shape, file_dtype)
-    runs = index_domain_to_byte_runs(
+    offsets, run_length = _byte_run_offsets(
         bounds, global_shape, file_dtype.itemsize, tensor_base
     )
-    # Runs are already sorted by offset; their in-memory destination is the
-    # corresponding prefix of `shard_flat_u8` in the same order.
-    write_offset = 0
-    for off, length in runs:
-      end_byte = write_offset + length
-      reads.append(
-          _Read(off, length, shard_flat_u8[write_offset:end_byte], tag)
-      )
-      write_offset = end_byte
+    reads.append(_Read(offsets, run_length, shard_flat_u8, tag))
     shard_specs.append((shard_buf, devices))
 
   def build() -> jax.Array:

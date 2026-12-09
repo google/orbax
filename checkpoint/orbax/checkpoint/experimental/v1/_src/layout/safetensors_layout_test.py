@@ -680,6 +680,19 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
     received = await self._run(1.0, 16, [0], [64])
     self.assertEqual(received[0], self.payload[:64])
 
+  async def test_delivers_strided_runs_split_across_chunks(self):
+    offsets = np.array([0, 40, 80, 120, 300])
+    read = safetensors_layout._Read(offsets, 16, np.zeros(80, np.uint8))
+    await safetensors_layout._read_file(
+        self.file_path,
+        [read],
+        limits.LimitInFlightBytes(65),
+        max_over_read_ratio=1.0,
+        chunk_bytes=64,
+    )
+    expected = b''.join(self.payload[o : o + 16] for o in offsets)
+    self.assertEqual(read.dst.tobytes(), expected)
+
   async def test_each_tensor_is_ready_while_its_file_still_reads(self):
     first_ready = asyncio.Event()
     read_chunk = safetensors_layout._read_chunk
