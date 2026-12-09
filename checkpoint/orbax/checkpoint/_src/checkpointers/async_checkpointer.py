@@ -15,7 +15,9 @@
 """AsyncCheckpointer."""
 
 import asyncio
+from collections.abc import Iterator
 import concurrent.futures
+import contextlib
 import datetime
 import sys
 import threading
@@ -204,6 +206,31 @@ def _add_deadline_exceeded_notes(e: jax.errors.JaxRuntimeError):
   e.add_note('3. Make sure that the storage has enough throughput quota.')
 
 
+def _run_on_finish_callback(
+    on_finish_callback: Callable[[], None] | None,
+) -> None:
+  """Runs `on_finish_callback`, logging any error instead of raising it.
+
+  The callback releases resources held for the duration of a save. An error
+  raised here must not fail a save that already committed (in a multi-process
+  job, only the affected process would see the failure) or replace the error of
+  a save that failed.
+
+  Args:
+    on_finish_callback: The callback to run, or None to do nothing.
+  """
+  if on_finish_callback is None:
+    return
+  try:
+    on_finish_callback()
+  except Exception:  # pylint: disable=broad-exception-caught
+    logging.warning(
+        '[process=%s] Failed in on_finish_callback.',
+        multihost.process_index(),
+        exc_info=True,
+    )
+
+
 class _AsyncManager:
   """Helper class for background checkpoint saving work orchestration."""
 
@@ -260,6 +287,8 @@ class _AsyncManager:
           Callable[[monitoring.OperationStatus, BaseException | None], None]
           | None
       ) = None,
+      *,
+      on_finish_callback: Callable[[], None] | None = None,
   ):
     """Awaits on commit futures and finalizes the checkpoint."""
     commit_completed = False
@@ -327,6 +356,9 @@ class _AsyncManager:
     else:
       if self._cancel_requested:
         _notify_failure(monitoring.OperationStatus.STATUS_CANCELLED, None)
+    finally:
+      # Runs last, once the outcome of the save has been recorded above.
+      _run_on_finish_callback(on_finish_callback)
 
   def start_async_commit(
       self,
@@ -338,6 +370,8 @@ class _AsyncManager:
           Callable[[monitoring.OperationStatus, BaseException | None], None]
           | None
       ) = None,
+      *,
+      on_finish_callback: Callable[[], None] | None = None,
   ):
     """Completes checkpoint save in a background thread."""
     self._cancel_requested = False
@@ -352,6 +386,7 @@ class _AsyncManager:
             on_commit_complete,
             on_commit_failure,
         ),
+        kwargs={'on_finish_callback': on_finish_callback},
     )
     self._thread.start()
 
@@ -726,6 +761,17 @@ class AsyncCheckpointer(checkpointer.Checkpointer):
 
     return commit_ops
 
+  @contextlib.contextmanager
+  def _save_lifecycle(self) -> Iterator[None]:
+    """Context manager spanning both blocking and background phases of save.
+
+    Entered on the calling thread. Exited on the background save thread once
+    the save finishes, or on the calling thread if the save fails before the
+    background thread starts. It is exited without exception details even when
+    the save fails, and an error raised on exit is logged instead of raised.
+    """
+    yield
+
   def save(
       self,
       directory: epath.PathLike,
@@ -799,6 +845,8 @@ class AsyncCheckpointer(checkpointer.Checkpointer):
         ),
     )
     operation_recorder.record_start(start_time=checkpoint_start_time)
+    # Holds `_save_lifecycle()` open until the save finishes.
+    save_stack = contextlib.ExitStack()
     try:
       jax.monitoring.record_event_duration_secs(
           '/jax/orbax/write/checkpoint_start_sync_duration_secs',
@@ -812,6 +860,7 @@ class AsyncCheckpointer(checkpointer.Checkpointer):
       on_commit_callback = self._make_on_commit_callback(
           tmpdir, custom_metadata, checkpoint_start_time
       )
+      save_stack.enter_context(self._save_lifecycle())
       commit_ops = asyncio_utils.run_sync(
           self._save(
               tmpdir,
@@ -838,9 +887,12 @@ class AsyncCheckpointer(checkpointer.Checkpointer):
                   err, status=status
               )
           ),
+          on_finish_callback=save_stack.close,
       )
     except BaseException as e:
       operation_recorder.record_failure(e)
+      # The background thread did not start, so the save lifecycle ends here.
+      _run_on_finish_callback(save_stack.close)
       raise
 
   def restore(self, directory: epath.PathLike, *args, **kwargs) -> Any:

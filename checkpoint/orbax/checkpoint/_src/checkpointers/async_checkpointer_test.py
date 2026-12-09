@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent import futures
+import contextlib
 import dataclasses
 import threading
 import time
@@ -267,6 +268,31 @@ class MockPathAwaitingCreation(path_types.PathAwaitingCreation):
 
 
 MockDeferredWritableTemporaryPath = test_utils.MockDeferredWritableTemporaryPath
+
+
+class _LifecycleRecordingCheckpointer(AsyncCheckpointer):
+  """Records when `_save_lifecycle` is entered and exited."""
+
+  def __init__(
+      self,
+      *args,
+      events: list[Any],
+      exit_error: Exception | None = None,
+      **kwargs,
+  ):
+    super().__init__(*args, **kwargs)
+    self._events = events
+    self._exit_error = exit_error
+
+  @contextlib.contextmanager
+  def _save_lifecycle(self):
+    self._events.append('lifecycle_enter')
+    try:
+      yield
+    finally:
+      self._events.append('lifecycle_exit')
+      if self._exit_error is not None:
+        raise self._exit_error
 
 
 @test_utils.barrier_compatible_test
@@ -846,6 +872,72 @@ class AsyncCheckpointerTest(
         events[step2_begin:],
     )
 
+  def test_save_lifecycle_spans_background_phase(self):
+    events = []
+    with (
+        mock.patch.object(
+            monitoring,
+            'record_operation',
+            autospec=True,
+            side_effect=lambda ev, *unused_a, **unused_kw: events.append(ev),
+        ),
+        _LifecycleRecordingCheckpointer(
+            PyTreeCheckpointHandler(), events=events
+        ) as ckptr,
+    ):
+      ckptr.save(self.directory / 'step_1', args=PyTreeSaveArgs({'a': 1}))
+      ckptr.wait_until_finished()
+    self.assertEqual(
+        events,
+        [
+            monitoring.OperationEvent.BEGIN,
+            'lifecycle_enter',
+            monitoring.OperationEvent.END,
+            'lifecycle_exit',
+        ],
+    )
+
+  def test_save_lifecycle_exits_on_blocking_failure(self):
+    events = []
+    with (
+        _LifecycleRecordingCheckpointer(
+            PyTreeCheckpointHandler(),
+            events=events,
+            # A failing lifecycle exit must not replace the save error.
+            exit_error=RuntimeError('lifecycle exit failed'),
+        ) as ckptr,
+        mock.patch.object(
+            ckptr,
+            '_save',
+            autospec=True,
+            side_effect=RuntimeError('save failed'),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'save failed'):
+        ckptr.save(self.directory / 'step_1', args=PyTreeSaveArgs({'a': 1}))
+    self.assertEqual(events, ['lifecycle_enter', 'lifecycle_exit'])
+
+  def test_save_lifecycle_exits_on_background_handoff_failure(self):
+    events = []
+    with (
+        _LifecycleRecordingCheckpointer(
+            PyTreeCheckpointHandler(),
+            events=events,
+            # A failing lifecycle exit must not replace the handoff error.
+            exit_error=RuntimeError('lifecycle exit failed'),
+        ) as ckptr,
+        mock.patch.object(ckptr, '_save', autospec=True, return_value=[]),
+        mock.patch.object(
+            ckptr._async_manager,
+            'start_async_commit',
+            autospec=True,
+            side_effect=RuntimeError('handoff failed'),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'handoff failed'):
+        ckptr.save(self.directory / 'step_1', args=PyTreeSaveArgs({'a': 1}))
+    self.assertEqual(events, ['lifecycle_enter', 'lifecycle_exit'])
+
 
 def _noop_callback() -> None:
   pass
@@ -859,6 +951,12 @@ def _failure_callback(
     status: monitoring.OperationStatus, error: BaseException | None
 ) -> None:
   del status, error
+
+
+def _complete_commit(*unused_args, on_commit_complete=None, **unused_kwargs):
+  """Stands in for a `_background_wait_for_commit_futures` that succeeds."""
+  if on_commit_complete is not None:
+    on_commit_complete()
 
 
 class BackgroundWaitForCommitFuturesTest(parameterized.TestCase):
@@ -897,6 +995,7 @@ class BackgroundWaitForCommitFuturesTest(parameterized.TestCase):
       cancel_requested: bool = False,
       on_commit_complete=None,
       on_commit_failure=None,
+      on_finish_callback=None,
   ):
     manager = async_checkpointer._AsyncManager(
         barrier_sync_fn=lambda **unused_kwargs: None,
@@ -916,6 +1015,7 @@ class BackgroundWaitForCommitFuturesTest(parameterized.TestCase):
           mock.create_autospec(_noop_callback),
           on_commit_complete=on_commit_complete,
           on_commit_failure=on_commit_failure,
+          on_finish_callback=on_finish_callback,
       )
     return manager
 
@@ -1129,6 +1229,95 @@ class BackgroundWaitForCommitFuturesTest(parameterized.TestCase):
     self.assertIs(manager._exception, commit_err)
     self.assertIn(
         'Failed in on_commit_failure callback', '\n'.join(log_context.output)
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='success',
+          side_effect=_complete_commit,
+          cancel_requested=False,
+          expected_events=['on_commit_complete', 'on_finish_callback'],
+      ),
+      dict(
+          testcase_name='failure',
+          side_effect=RuntimeError('boom'),
+          cancel_requested=False,
+          expected_events=['on_commit_failure', 'on_finish_callback'],
+      ),
+      dict(
+          testcase_name='cancelled_exception',
+          side_effect=futures.CancelledError(),
+          cancel_requested=False,
+          expected_events=['on_commit_failure', 'on_finish_callback'],
+      ),
+      dict(
+          testcase_name='cancelled_cleanly',
+          side_effect=None,
+          cancel_requested=True,
+          expected_events=['on_commit_failure', 'on_finish_callback'],
+      ),
+  )
+  def test_async_manager_on_finish_callback_runs_after_outcome_is_recorded(
+      self, side_effect, cancel_requested, expected_events
+  ):
+    events = []
+    self._run_thread_func(
+        side_effect=side_effect,
+        cancel_requested=cancel_requested,
+        on_commit_complete=mock.create_autospec(
+            _noop_callback,
+            side_effect=lambda: events.append('on_commit_complete'),
+        ),
+        on_commit_failure=mock.create_autospec(
+            _failure_callback,
+            side_effect=lambda status, error: events.append(
+                'on_commit_failure'
+            ),
+        ),
+        on_finish_callback=mock.create_autospec(
+            _noop_callback,
+            side_effect=lambda: events.append('on_finish_callback'),
+        ),
+    )
+    self.assertEqual(events, expected_events)
+
+  def test_async_manager_on_finish_callback_error_does_not_fail_save(self):
+    on_commit_failure = mock.create_autospec(_failure_callback)
+    on_finish_callback = mock.create_autospec(
+        _noop_callback, side_effect=RuntimeError('finish boom')
+    )
+    with self.assertLogs(level='WARNING') as log_context:
+      manager = self._run_thread_func(
+          side_effect=_complete_commit,
+          on_commit_failure=on_commit_failure,
+          on_finish_callback=on_finish_callback,
+      )
+    on_finish_callback.assert_called_once()
+    on_commit_failure.assert_not_called()
+    self.assertIsNone(manager._exception)
+    self.assertIn(
+        'Failed in on_finish_callback', '\n'.join(log_context.output)
+    )
+
+  def test_async_manager_on_finish_callback_error_preserves_commit_error(self):
+    commit_err = RuntimeError('commit boom')
+    on_commit_failure = mock.create_autospec(_failure_callback)
+    on_finish_callback = mock.create_autospec(
+        _noop_callback, side_effect=RuntimeError('finish boom')
+    )
+    with self.assertLogs(level='WARNING') as log_context:
+      manager = self._run_thread_func(
+          side_effect=commit_err,
+          on_commit_failure=on_commit_failure,
+          on_finish_callback=on_finish_callback,
+      )
+    on_finish_callback.assert_called_once()
+    on_commit_failure.assert_called_once_with(
+        monitoring.OperationStatus.STATUS_FAILURE, commit_err
+    )
+    self.assertIs(manager._exception, commit_err)
+    self.assertIn(
+        'Failed in on_finish_callback', '\n'.join(log_context.output)
     )
 
 

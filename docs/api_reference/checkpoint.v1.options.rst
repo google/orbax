@@ -1,9 +1,9 @@
 ``ocp.v1.options`` module
 ============================================================================
 
-.. currentmodule:: orbax.checkpoint.v1.options
-
 .. automodule:: orbax.checkpoint.experimental.v1.options
+
+.. currentmodule:: orbax.checkpoint.v1.options
 
 
 AsyncOptions
