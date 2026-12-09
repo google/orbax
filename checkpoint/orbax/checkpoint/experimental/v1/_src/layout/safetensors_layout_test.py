@@ -164,6 +164,21 @@ class SafetensorsLayoutTest(
         metadata.commit_timestamp_nsecs, 1_000_000_000_000_000_000
     )
 
+  async def test_header_is_reread_only_after_the_file_changes(self):
+    layout = SafetensorsLayout()
+    with mock.patch.object(
+        safetensors_layout,
+        '_read_header',
+        wraps=safetensors_layout._read_header,
+    ) as read_header:
+      await layout.metadata(self.safetensors_path, None)
+      await (await layout.load(self.safetensors_path))
+      self.assertEqual(read_header.call_count, 1)
+      np_save_file({'c': np.arange(5, dtype=np.int16)}, self.safetensors_path)
+      loaded = await (await layout.load(self.safetensors_path))
+    self.assertEqual(read_header.call_count, 2)
+    np.testing.assert_array_equal(loaded['c'], np.arange(5, dtype=np.int16))
+
   async def test_checkpointables_metadata_raises(self):
     layout = SafetensorsLayout()
     with self.assertRaisesRegex(
@@ -462,7 +477,8 @@ class ByteMathHelpersTest(parameterized.TestCase):
   def test_normalize_index_integer(self):
     self.assertEqual(
         safetensors_layout._normalize_index(
-            (2, slice(None, None)), (8, 16)  # pyrefly: ignore[bad-argument-type]
+            # pyrefly: ignore[bad-argument-type]
+            (2, slice(None, None)), (8, 16)
         ),
         ((2, 3), (0, 16)),
     )

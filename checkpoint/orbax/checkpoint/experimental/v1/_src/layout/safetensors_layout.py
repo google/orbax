@@ -48,8 +48,10 @@ import dataclasses
 import itertools
 import json
 import math
+import os
+import threading
 import time
-from typing import Any, NamedTuple, cast
+from typing import Any, cast, NamedTuple
 
 from absl import logging
 import humanize
@@ -176,9 +178,56 @@ async def _discover_files(path: Path) -> list[Path]:
   return [path]
 
 
-async def _read_all_headers(
-    path: Path,
-) -> list[tuple[Path, dict[str, Any], int]]:
+@dataclasses.dataclass(frozen=True)
+class _FileHeader:
+  path: Path
+  header: dict[str, Any]
+  data_start: int
+  length: int
+  mtime: float
+
+
+# Parsed headers by file path, with the `(length, mtime)` they were read at.
+# Repeated loads of one checkpoint, such as one load per group of weights,
+# then cost one `stat` per file instead of an open and two reads.
+_HEADER_CACHE_MAX_FILES = 4096
+_header_cache: collections.OrderedDict[
+    str, tuple[tuple[int, float], dict[str, Any], int]
+] = collections.OrderedDict()
+_header_cache_lock = threading.Lock()
+
+
+async def _read_file_header(path: Path) -> _FileHeader:
+  """Stats `path` and reads its header, or reuses it if the file is unchanged.
+
+  Args:
+    path: A `.safetensors` file.
+
+  Returns:
+    The file's parsed header, data-section offset, length and mtime.
+  """
+  stat = await async_path.async_stat(path)
+  key, version = os.fspath(path), (stat.length, stat.mtime)
+  with _header_cache_lock:
+    cached = _header_cache.get(key)
+    hit = cached is not None and cached[0] == version
+    if hit:
+      _header_cache.move_to_end(key)
+  if hit:
+    _, header, data_start = cached
+  else:
+    header, data_start = await _read_header(path)
+    # Without an mtime a rewrite of the same length would go unnoticed.
+    if stat.mtime:
+      with _header_cache_lock:
+        _header_cache[key] = (version, header, data_start)
+        _header_cache.move_to_end(key)
+        while len(_header_cache) > _HEADER_CACHE_MAX_FILES:
+          _header_cache.popitem(last=False)
+  return _FileHeader(path, header, data_start, stat.length, stat.mtime)
+
+
+async def _read_all_headers(path: Path) -> list[_FileHeader]:
   """Reads every file's header concurrently.
 
   A sharded HuggingFace checkpoint can span hundreds of files; reading their
@@ -189,46 +238,40 @@ async def _read_all_headers(
     path: A `.safetensors` file, or a directory containing such files.
 
   Returns:
-    One `(file_path, header, data_start)` tuple per file, in sorted file
-    order.
+    One entry per file, in sorted file order.
   """
   files = await _discover_files(path)
-  headers = await asyncio.gather(*[_read_header(f) for f in files])
-  return [(f, h, ds) for f, (h, ds) in zip(files, headers)]
+  return list(await asyncio.gather(*map(_read_file_header, files)))
 
 
-async def _check_file_length(
-    path: Path, header: dict[str, Any], data_start: int
-) -> None:
-  """Fails fast if `path` is too short to hold the tensors its header declares.
+def _check_file_length(file: _FileHeader) -> None:
+  """Fails fast if a file is too short to hold the tensors its header declares.
 
   The header records each tensor's `data_offsets` relative to the start of the
   data section (`data_start` bytes in). A truncated or partially-copied file
   still parses, but the byte-range reads that follow would run past EOF and
   surface as a confusing mid-load failure on whichever host owns the missing
-  bytes. One `stat` here turns that into a clear up-front error.
+  bytes. The file's `stat` turns that into a clear up-front error.
 
   Args:
-    path: The `.safetensors` file to check.
-    header: The file's parsed JSON header, mapping tensor name to its entry.
-    data_start: Byte offset where the data section begins (`8 + header_size`).
+    file: The file's header and stat.
 
   Raises:
     ValueError: If the file is shorter than the data its header declares.
   """
-  required = data_start + max(
+  required = file.data_start + max(
       (
           info["data_offsets"][1]
-          for name, info in header.items()
+          for name, info in file.header.items()
           if name != "__metadata__"
       ),
       default=0,
   )
-  actual = (await async_path.async_stat(path)).length
-  if actual < required:
+  if file.length < required:
     raise ValueError(
-        f"SafeTensors file {path} is truncated: its header declares tensor data"
-        f" through byte {required}, but the file is only {actual} bytes."
+        f"SafeTensors file {file.path} is truncated: its header declares tensor"
+        f" data through byte {required}, but the file is only {file.length}"
+        " bytes."
     )
 
 
@@ -240,7 +283,8 @@ def _normalize_index(
   for s in resolved:  # pyrefly: ignore[not-iterable]
     if s.step not in (None, 1):
       raise ValueError(f"Strided shard index is unsupported: {s}.")
-  return tuple((int(s.start), int(s.stop)) for s in resolved)  # pyrefly: ignore[not-iterable]
+  # pyrefly: ignore[not-iterable]
+  return tuple((int(s.start), int(s.stop)) for s in resolved)
 
 
 def _byte_strides(global_shape: arrays_types.Shape, itemsize: int) -> list[int]:
@@ -915,19 +959,14 @@ class SafetensorsLayout(CheckpointLayout):
   ) -> metadata_types.CheckpointMetadata[AbstractCheckpointable]:
     """Returns the flat checkpoint metadata for the Safetensors checkpoint."""
     del checkpointable_name  # Safetensors is always flat; name is unused.
-    entries = await _read_all_headers(path)
-    stats = await asyncio.gather(
-        *[async_path.async_stat(file_path) for file_path, _, _ in entries]
-    )
+    files = await _read_all_headers(path)
     commit_timestamp_nsecs = (
-        max(int(stat.mtime * 1_000_000_000) for stat in stats)
-        if stats
-        else None
+        max(int(f.mtime * 1_000_000_000) for f in files) if files else None
     )
     item_metadata: dict[str, jax.ShapeDtypeStruct] = {}
     custom_metadata: dict[str, Any] = {}
-    for _, header, _ in entries:
-      for name, info in header.items():
+    for f in files:
+      for name, info in f.header.items():
         if name == "__metadata__":
           if info:
             custom_metadata.update(info)
@@ -999,18 +1038,17 @@ class SafetensorsLayout(CheckpointLayout):
 
   async def _build_file_index(self, path: Path) -> dict[str, _FileEntry]:
     """Maps each tensor name to where to find it (`_FileEntry`)."""
-    entries = await _read_all_headers(path)
-    await asyncio.gather(
-        *[_check_file_length(f, header, ds) for f, header, ds in entries]
-    )
+    files = await _read_all_headers(path)
+    for f in files:
+      _check_file_length(f)
     file_index: dict[str, _FileEntry] = {}
-    for file_path, header, data_start in entries:
-      for name, info in header.items():
+    for f in files:
+      for name, info in f.header.items():
         if name == "__metadata__":
           continue
         if name in file_index:
           raise ValueError(f"Duplicate tensor {name} found in multiple files.")
-        file_index[name] = _FileEntry(file_path, info, data_start)
+        file_index[name] = _FileEntry(f.path, info, f.data_start)
     return file_index
 
   async def _load(
