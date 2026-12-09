@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- #v1 SafeTensors loads are faster. A file's header is read once per process
+  and reused while the file's length and mtime are unchanged. Chunks are read
+  and copied out on their read threads, with long runs of local files read
+  straight into their destination. Each tensor moves to its devices as soon as
+  its own bytes are in, while the rest of its file is still reading. A shard
+  that splits an inner dimension is planned as one array of run offsets
+  instead of one object per run.
 - The preemption `duration_lost_secs` metric for
   `ContinuousCheckpointingPolicy` now reports why the save was skipped
   (`save_in_progress`, `deferred_for_target_step` or
