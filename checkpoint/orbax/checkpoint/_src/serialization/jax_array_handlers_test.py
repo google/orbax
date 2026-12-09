@@ -14,8 +14,10 @@
 
 """Tests for ArrayHandler device list validation and dispatcher restores."""
 
+import base64
 from collections.abc import Sequence
 import dataclasses
+import json
 import os
 import threading
 from typing import Any
@@ -34,6 +36,7 @@ from orbax.checkpoint import test_utils
 from orbax.checkpoint._src.handlers import base_pytree_checkpoint_handler
 from orbax.checkpoint._src.handlers import pytree_checkpoint_handler
 from orbax.checkpoint._src.metadata import array_metadata_store as array_metadata_store_lib
+from orbax.checkpoint._src.metadata import sharding as sharding_metadata
 from orbax.checkpoint._src.multihost import colocated_transport
 from orbax.checkpoint._src.multihost import dispatchers
 from orbax.checkpoint._src.multihost import multihost
@@ -43,6 +46,7 @@ from orbax.checkpoint._src.serialization import type_handler_registry
 from orbax.checkpoint._src.serialization import types
 from orbax.checkpoint._src.serialization import worker_memory_utils
 from orbax.checkpoint.experimental.v1._src.serialization import compatibility
+import tensorstore as ts
 
 ArrayRestoreArgs = jax_array_handlers.ArrayRestoreArgs
 
@@ -1543,6 +1547,158 @@ class KeyPriorityTest(
         [name for event, name in callback.events if event == 'transfer_end'],
         ['a', 'b'],
     )
+
+
+class AsyncSerializeShardingsTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(
+        self.create_tempdir(name='async_serialize_shardings_test').full_path
+    )
+    self.ts_context = ts.Context()
+
+  async def test_caches_unique_shardings_and_writes_sharding_file(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    # Distinct equal NamedSharding instances must share a single cache entry.
+    sharded_a = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('x')
+    )
+    sharded_b = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('x')
+    )
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    shardings = [sharded_a, sharded_b, replicated, None, sharded_a]
+    names = ['p0', 'p1', 'p2', 'p3', 'p4']
+    infos = [
+        _param_info(name, self.directory, ts_context=self.ts_context)
+        for name in names
+    ]
+
+    with mock.patch.object(
+        sharding_metadata,
+        'from_jax_sharding',
+        autospec=True,
+        wraps=sharding_metadata.from_jax_sharding,
+    ) as mock_from_sharding:
+      await jax_array_handlers._async_serialize_shardings(
+          shardings, infos, primary_host=multihost.process_index()
+      )
+
+    # Only 2 unique non-None shardings (sharded + replicated) should be encoded.
+    self.assertEqual(mock_from_sharding.call_count, 2)
+
+    sharding_file = self.directory / '_sharding'
+    self.assertTrue(sharding_file.exists())
+    data = json.loads(sharding_file.read_text())
+    sharded_meta = sharding_metadata.from_jax_sharding(sharded_a)
+    if sharded_meta is None:
+      raise AssertionError('Expected NamedShardingMetadata for sharded_a.')
+    expected_sharded = sharded_meta.to_serialized_string()
+    replicated_meta = sharding_metadata.from_jax_sharding(replicated)
+    if replicated_meta is None:
+      raise AssertionError('Expected NamedShardingMetadata for replicated.')
+    expected_replicated = replicated_meta.to_serialized_string()
+    expected = {
+        base64.urlsafe_b64encode(b'p0').decode('utf-8'): expected_sharded,
+        base64.urlsafe_b64encode(b'p1').decode('utf-8'): expected_sharded,
+        base64.urlsafe_b64encode(b'p2').decode('utf-8'): expected_replicated,
+        base64.urlsafe_b64encode(b'p4').decode('utf-8'): expected_sharded,
+    }
+    self.assertEqual(data, expected)
+
+  async def test_raises_when_parent_dir_is_none_on_non_primary_host(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    non_primary_host = multihost.process_index() + 1
+
+    invalid_info = mock.create_autospec(types.ParamInfo, instance=True)
+    invalid_info.parent_dir = None
+    with self.assertRaisesRegex(ValueError, 'parent_dir cannot be None'):
+      await jax_array_handlers._async_serialize_shardings(
+          [sharding], [invalid_info], primary_host=non_primary_host
+      )
+    invalid_info.await_path_creation.assert_awaited_once()
+
+  async def test_skips_write_on_non_primary_host(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    non_primary_host = multihost.process_index() + 1
+
+    await jax_array_handlers._async_serialize_shardings(
+        [sharding],
+        [_param_info('p0', self.directory, ts_context=self.ts_context)],
+        primary_host=non_primary_host,
+    )
+    self.assertFalse((self.directory / '_sharding').exists())
+
+  async def test_caches_unsupported_sharding_and_skips_file_when_empty(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    infos = [
+        _param_info('p0', self.directory, ts_context=self.ts_context),
+        _param_info('p1', self.directory, ts_context=self.ts_context),
+    ]
+
+    with mock.patch.object(
+        sharding_metadata,
+        'from_jax_sharding',
+        autospec=True,
+        return_value=None,
+    ) as mock_from_sharding:
+      await jax_array_handlers._async_serialize_shardings(
+          [sharding, sharding], infos, primary_host=multihost.process_index()
+      )
+
+    self.assertEqual(mock_from_sharding.call_count, 1)
+    self.assertFalse((self.directory / '_sharding').exists())
+
+  async def test_unhashable_sharding_bypasses_cache(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+
+    class _UnhashableNamedSharding(jax.sharding.NamedSharding):
+      __hash__ = None  # type: ignore[assignment]
+
+    unhashable = _UnhashableNamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    infos = [
+        _param_info('p0', self.directory, ts_context=self.ts_context),
+        _param_info('p1', self.directory, ts_context=self.ts_context),
+    ]
+    with mock.patch.object(
+        sharding_metadata,
+        'from_jax_sharding',
+        autospec=True,
+        wraps=sharding_metadata.from_jax_sharding,
+    ) as mock_from_sharding:
+      await jax_array_handlers._async_serialize_shardings(
+          [unhashable, unhashable],
+          infos,
+          primary_host=multihost.process_index(),
+      )
+
+    self.assertEqual(mock_from_sharding.call_count, 2)
+    data = json.loads((self.directory / '_sharding').read_text())
+    self.assertEqual(
+        set(data.keys()),
+        {
+            base64.urlsafe_b64encode(b'p0').decode('utf-8'),
+            base64.urlsafe_b64encode(b'p1').decode('utf-8'),
+        },
+    )
+
+  async def test_all_none_shardings_returns_early(self):
+    info = mock.create_autospec(types.ParamInfo, instance=True)
+    info.parent_dir = None
+    await jax_array_handlers._async_serialize_shardings(
+        [None, None],
+        [info, info],
+        primary_host=multihost.process_index(),
+    )
+    info.await_path_creation.assert_not_called()
+    self.assertFalse((self.directory / '_sharding').exists())
 
 
 if __name__ == '__main__':

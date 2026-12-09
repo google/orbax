@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from collections.abc import MutableMapping
 import copy
 import dataclasses
 import functools
@@ -197,41 +198,143 @@ def _is_replicated_sharding(sharding: jax.sharding.Sharding) -> bool:
     return False
 
 
+_SHARDING_WRITE_MAX_CONCURRENCY = 64
+
+
+def _serialize_sharding_cached(
+    sharding: jax.sharding.Sharding,
+    cache: MutableMapping[jax.sharding.Sharding, str | None],
+) -> str | None:
+  """Serializes `sharding` once per unique value using a call-local `cache`.
+
+  Most arrays in a checkpoint share a small set of `NamedSharding` values, while
+  `from_jax_sharding()` + `to_serialized_string()` walks and JSON-encodes the
+  full device mesh on every call. Caching by `sharding` avoids redundant mesh
+  encoding across repeated shardings.
+
+  Examples:
+    (s0, {})            -> encodes s0, sets cache[s0]=json_s0, returns json_s0
+    (s0, {s0: json_s0}) -> returns json_s0 without calling from_jax_sharding()
+    (unsupported, {})   -> sets cache[unsupported]=None, returns None
+
+  Args:
+    sharding: JAX sharding to serialize.
+    cache: Call-local mapping from `Sharding` to its serialized JSON string (or
+      `None` if unsupported); mutated on cache miss for hashable shardings.
+
+  Returns:
+    The serialized sharding string, or `None` if `sharding` has no metadata
+    representation.
+  """
+  try:
+    return cache[sharding]
+  except KeyError:
+    is_hashable = True
+  except TypeError:
+    is_hashable = False
+
+  serialized_sharding = None
+  sharding_metadata_value = sharding_metadata.from_jax_sharding(sharding)
+  if sharding_metadata_value is not None:
+    serialized_sharding = sharding_metadata_value.to_serialized_string()
+  if is_hashable:
+    cache[sharding] = serialized_sharding
+  return serialized_sharding
+
+
+async def _write_sharding_entry(
+    parent_dir: epath.Path,
+    info: types.ParamInfo,
+    serialized_sharding: str,
+    txn: ts.Transaction,
+) -> None:
+  """Stages one `<info.name>: <serialized_sharding>` entry into `txn`."""
+  tspec_sharding = ts_utils.get_sharding_tensorstore_spec(
+      parent_dir.as_posix(), info.name
+  )
+  # OCDBT is not used for sharding metadata.
+  sharding_store = await ts.open(
+      tspec_sharding,
+      open=True,
+      context=info.ts_context,
+  )
+  await sharding_store.with_transaction(txn).write(serialized_sharding)
+
+
 async def _async_serialize_shardings(
     shardings: Sequence[jax.sharding.Sharding | None],
     infos: Sequence[types.ParamInfo],
     *,
     primary_host: int | None,
-):
-  """Serializes sharding metadata."""
-  sharding_metadata_txn = ts.Transaction()
+) -> None:
+  """Serializes sharding metadata into `<parent_dir>/_sharding`.
 
-  for sharding, info in zip(shardings, infos):
-    if sharding is None:
-      continue
+  Awaits path creation and validates `info.parent_dir` across all hosts, then on
+  the primary host deduplicates sharding JSON encoding across identical
+  shardings and stages TensorStore JSON writes concurrently into a single
+  isolated transaction.
+
+  Example:
+    shardings: [s0, s0, s1, None]
+    names:     ['p0', 'p1', 'p2', 'p3']
+    result:    2 JSON encodings (s0, s1); writes 3 entries ('p0', 'p1', 'p2')
+               into `<parent_dir>/_sharding` and skips 'p3'.
+
+  Args:
+    shardings: Per-parameter JAX shardings (or `None` to skip).
+    infos: Per-parameter `ParamInfo` entries aligned with `shardings`.
+    primary_host: Primary host index responsible for writing `_sharding`, or
+      `None` to write on every host.
+
+  Raises:
+    ValueError: If any non-`None` sharding has `info.parent_dir is None`.
+  """
+  active_pairs = [
+      (sharding, info)
+      for sharding, info in zip(shardings, infos, strict=True)
+      if sharding is not None
+  ]
+  if not active_pairs:
+    return
+
+  validated_entries: list[
+      tuple[jax.sharding.Sharding, epath.Path, types.ParamInfo]
+  ] = []
+  for sharding, info in active_pairs:
     await info.await_path_creation()
-    if info.parent_dir is None:
+    parent_dir = info.parent_dir
+    if parent_dir is None:
       raise ValueError('parent_dir cannot be None')
-    tspec_sharding = ts_utils.get_sharding_tensorstore_spec(
-        info.parent_dir.as_posix(), info.name
-    )
-    if multihost.is_primary_host(primary_host):
-      # OCDBT is not used for sharding metadata.
-      sharding_ts_context = info.ts_context
-      t = await ts.open(
-          tspec_sharding,
-          open=True,
-          context=sharding_ts_context,
-      )
-      serialized_sharding = None
-      sharding_metadata_value = sharding_metadata.from_jax_sharding(sharding)
-      if sharding_metadata_value is not None:
-        serialized_sharding = sharding_metadata_value.to_serialized_string()
-      if serialized_sharding is not None:
-        await t.with_transaction(sharding_metadata_txn).write(
-            serialized_sharding
-        )
+    validated_entries.append((sharding, parent_dir, info))
 
+  if not multihost.is_primary_host(primary_host):
+    return
+
+  serialized_by_sharding: dict[jax.sharding.Sharding, str | None] = {}
+  staged_writes: list[tuple[epath.Path, types.ParamInfo, str]] = []
+  for sharding, parent_dir, info in validated_entries:
+    serialized_sharding = _serialize_sharding_cached(
+        sharding, serialized_by_sharding
+    )
+    if serialized_sharding is not None:
+      staged_writes.append((parent_dir, info, serialized_sharding))
+
+  if not staged_writes:
+    return
+
+  sharding_metadata_txn = ts.Transaction()
+  await asyncio_utils.gather_bounded(
+      (
+          _write_sharding_entry(
+              parent_dir,
+              info,
+              serialized_sharding,
+              sharding_metadata_txn,
+          )
+          for parent_dir, info, serialized_sharding in staged_writes
+      ),
+      max_concurrency=_SHARDING_WRITE_MAX_CONCURRENCY,
+  )
   commit_future = sharding_metadata_txn.commit_async()
   await asyncio_utils.cancellable(commit_future)
 

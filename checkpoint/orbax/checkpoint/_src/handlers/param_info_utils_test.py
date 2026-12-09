@@ -88,6 +88,19 @@ class BuildParamInfosTest(absltest.TestCase):
     self.assertTrue(param_infos['a'].use_zarr3)
     self.assertEqual(param_infos['a'].ocdbt_target_data_file_size, 123)
 
+  def test_shares_single_ts_context_across_leaves(self):
+    directory = epath.Path(self.create_tempdir().full_path)
+    item = {'a': np.arange(4), 'b': {'c': np.arange(2), 'd': 1.0}}
+
+    param_infos = param_info_utils.build_param_infos(item, directory)
+
+    leaves = jax.tree.leaves(param_infos)
+    self.assertNotEmpty(leaves)
+    shared_ts_context = leaves[0].ts_context
+    self.assertIsNotNone(shared_ts_context)
+    for info in leaves[1:]:
+      self.assertIs(info.ts_context, shared_ts_context)
+
 
 class ToValueMetadataTreeTest(absltest.TestCase):
 
