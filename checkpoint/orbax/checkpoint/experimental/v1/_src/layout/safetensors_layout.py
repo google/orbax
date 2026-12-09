@@ -543,10 +543,61 @@ def _plan_chunk_reads(
   )
 
 
+# Runs at least this long in a local file are read straight into their
+# destination. A user-space copy into newly allocated memory is several times
+# slower than the kernel filling it during the read, but one read call per tiny
+# strided run would cost more than the copy it saves. Remote files are always
+# read with one call per chunk: their `readinto` copies anyway, and each call
+# can be a separate request.
+_MIN_DIRECT_READ_BYTES = 64 * 1024
+
+
+def _read_exactly(f: Any, dst: memoryview, path: Path, offset: int) -> None:
+  done = 0
+  while done < len(dst):
+    n = f.readinto(dst[done:])
+    if not n:
+      raise EOFError(f"{path} ends inside a tensor at byte {offset + done}.")
+    done += n
+
+
+def _read_chunk_into(path: Path, chunk: _ChunkRead) -> None:
+  """Reads one chunk into its destination buffers, on the calling thread.
+
+  When the file is local and every run is long, each run is read straight
+  into its destination, seeking over gaps, so no byte is copied twice.
+  Otherwise the chunk is read once and its runs are copied out. Either way the
+  copying happens on the reading thread, so chunks are copied in parallel.
+
+  Args:
+    path: The file to read from.
+    chunk: The byte range to read and the buffer copies it serves.
+  """
+  if not chunk.writes:
+    return
+  if "://" not in str(path) and all(
+      w.stop - w.start >= _MIN_DIRECT_READ_BYTES for w in chunk.writes
+  ):
+    with open(path, "rb", buffering=0) as f:
+      for w in chunk.writes:
+        f.seek(chunk.offset + w.start)
+        _read_exactly(f, memoryview(w.dst), path, chunk.offset + w.start)
+    return
+  with path.open("rb") as f:
+    f.seek(chunk.offset)
+    data = memoryview(f.read(chunk.length))
+  if len(data) != chunk.length:
+    raise EOFError(
+        f"{path} ends inside a tensor at byte {chunk.offset + len(data)}."
+    )
+  for w in chunk.writes:
+    memoryview(w.dst)[:] = data[w.start : w.stop]
+
+
 async def _read_chunk(
     path: Path, chunk: _ChunkRead, byte_budget: limits.LimitInFlightBytes
 ) -> None:
-  """Reads one chunk and copies its bytes into the destination buffers.
+  """Reads one chunk into its destination buffers.
 
   Args:
     path: The file to read from. Each read opens its own handle, so chunks are
@@ -559,11 +610,7 @@ async def _read_chunk(
   async with limits.reserved_bytes(byte_budget, chunk.length):
     wait_time = time.time() - start_reserve
     start_read = time.time()
-    async with async_path.open_file(path, mode="rb") as f:
-      await f.seek(chunk.offset)
-      # `AsyncFile.read` is declared `bytes | str`; `mode="rb"` guarantees
-      # bytes at runtime but pytype can't narrow that statically.
-      data = cast(bytes, await f.read(chunk.length))
+    await asyncio.to_thread(_read_chunk_into, path, chunk)
     read_time = time.time() - start_read
     logging.vlog(
         1,
@@ -575,9 +622,6 @@ async def _read_chunk(
         wait_time,
         read_time,
     )
-    src = memoryview(data)
-    for w in chunk.writes:
-      w.dst[:] = np.frombuffer(src[w.start : w.stop], dtype=np.uint8)
 
 
 async def _read_file(
