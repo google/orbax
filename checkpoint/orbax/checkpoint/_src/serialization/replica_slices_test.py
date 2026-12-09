@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from typing import cast
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -57,7 +58,7 @@ def make_multi_device_array(shape, partitioned, pinned_host=False):
   return data, num_partitions, num_replicas
 
 
-def make_replicated_array(shape, num_replicas, dtype=np.float32):
+def make_replicated_array(shape, num_replicas, dtype=np.float32, offset=0):
   """Returns an array sharded within, and replicated across, replicas."""
   num_data = jax.device_count() // num_replicas
   devices = np.asarray(jax.devices()[: num_replicas * num_data])
@@ -67,7 +68,7 @@ def make_replicated_array(shape, num_replicas, dtype=np.float32):
   sharding = jax.sharding.NamedSharding(
       mesh, jax.sharding.PartitionSpec('data')
   )
-  x = np.arange(np.prod(shape), dtype=dtype).reshape(shape)
+  x = np.arange(np.prod(shape), dtype=dtype).reshape(shape) + offset
   return jax.device_put(x, sharding)
 
 
@@ -1134,6 +1135,99 @@ class ReplicaSlicesTest(parameterized.TestCase):
       for rslice in rslices.replica_slices:
         self.assertTrue(np.all(np.isnan(combined[rslice.index])))
         combined[rslice.index] = rslice.data()
+      np.testing.assert_array_equal(combined, arr)
+
+  def test_transfer_caches_mesh_and_hoists_set_mesh_per_device(self):
+    if jax.device_count() < 2:
+      self.skipTest('Test requires at least 2 devices.')
+    num_arrays = 6
+    arrays = [
+        make_replicated_array(
+            (jax.device_count(), 4), jax.device_count(), offset=i * 1000
+        )
+        for i in range(num_arrays)
+    ]
+    replica_slices._get_device_mesh.cache_clear()  # pylint: disable=protected-access
+    mesh_calls = 0
+    set_mesh_calls = 0
+    orig_mesh = jax.sharding.Mesh
+    orig_set_mesh = jax.sharding.set_mesh
+
+    def counting_mesh(*args, **kwargs):
+      nonlocal mesh_calls
+      mesh_calls += 1
+      return orig_mesh(*args, **kwargs)
+
+    def counting_set_mesh(*args, **kwargs):
+      nonlocal set_mesh_calls
+      set_mesh_calls += 1
+      return orig_set_mesh(*args, **kwargs)
+
+    global_mesh = orig_mesh(np.asarray(jax.devices()), ('global_data',))
+    with orig_set_mesh(global_mesh):
+      with (
+          mock.patch.object(jax.sharding, 'Mesh', side_effect=counting_mesh),
+          mock.patch.object(
+              jax.sharding, 'set_mesh', side_effect=counting_set_mesh
+          ),
+      ):
+        out1 = replica_slices.transfer_arrays_to_host(
+            arrays, [0] * num_arrays, use_replica_parallel=True
+        )
+        out2 = replica_slices.transfer_arrays_to_host(
+            arrays, [0] * num_arrays, use_replica_parallel=True
+        )
+
+    # Mesh is constructed once per local device across both calls; set_mesh is
+    # entered once per device per transfer call (not once per leaf/slice).
+    local_dev_count = jax.local_device_count()
+    self.assertEqual(mesh_calls, local_dev_count)
+    self.assertEqual(set_mesh_calls, 2 * local_dev_count)
+    for out in (out1, out2):
+      for arr, rslices in zip(arrays, out):
+        combined = np.full(arr.shape, np.nan)
+        for rslice in rslices.replica_slices:
+          self.assertTrue(np.all(np.isnan(combined[rslice.index])))
+          combined[rslice.index] = rslice.data()
+        np.testing.assert_array_equal(combined, arr)
+
+  def test_replica_slice_data_caches_mesh_under_global_mesh(self):
+    if jax.device_count() < 2:
+      self.skipTest('Test requires at least 2 devices.')
+    num_arrays = 4
+    arrays = [
+        make_replicated_array(
+            (jax.device_count(), 4), jax.device_count(), offset=i * 1000
+        )
+        for i in range(num_arrays)
+    ]
+    rslices_list = [
+        replica_slices.get_replica_slices(arr, 0, use_replica_parallel=True)
+        for arr in arrays
+    ]
+    replica_slices._get_device_mesh.cache_clear()  # pylint: disable=protected-access
+    mesh_calls = 0
+    orig_mesh = jax.sharding.Mesh
+    orig_set_mesh = jax.sharding.set_mesh
+
+    def counting_mesh(*args, **kwargs):
+      nonlocal mesh_calls
+      mesh_calls += 1
+      return orig_mesh(*args, **kwargs)
+
+    global_mesh = orig_mesh(np.asarray(jax.devices()), ('global_data',))
+    reconstructed = []
+    with orig_set_mesh(global_mesh):
+      with mock.patch.object(jax.sharding, 'Mesh', side_effect=counting_mesh):
+        for arr, rslices in zip(arrays, rslices_list):
+          combined = np.full(arr.shape, np.nan)
+          for rslice in rslices.replica_slices:
+            self.assertTrue(np.all(np.isnan(combined[rslice.index])))
+            combined[rslice.index] = np.asarray(rslice.data())
+          reconstructed.append(combined)
+
+    self.assertEqual(mesh_calls, jax.local_device_count())
+    for arr, combined in zip(arrays, reconstructed):
       np.testing.assert_array_equal(combined, arr)
 
 
