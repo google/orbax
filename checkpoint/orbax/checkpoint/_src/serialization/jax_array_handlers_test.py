@@ -1701,5 +1701,307 @@ class AsyncSerializeShardingsTest(
     self.assertFalse((self.directory / '_sharding').exists())
 
 
+class _OutputRecordingLocalDispatcher(_LocalDispatcher):
+  """`_LocalDispatcher` that records `(result_specs, result)` per dispatch."""
+
+  def __init__(self):
+    super().__init__()
+    self.dispatched_outputs: list[
+        tuple[Sequence[jax.ShapeDtypeStruct], Sequence[jax.Array]]
+    ] = []
+
+  def dispatch(
+      self,
+      func,
+      *,
+      input_arrays=None,
+      result_specs=None,
+      func_args=(),
+      func_kwargs=None,
+  ):
+    result = super().dispatch(
+        func,
+        input_arrays=input_arrays,
+        result_specs=result_specs,
+        func_args=func_args,
+        func_kwargs=func_kwargs,
+    )
+    if isinstance(result_specs, Sequence):
+      self.dispatched_outputs.append((list(result_specs), list(result)))
+    return result
+
+
+class PrngKeyRestoreFallbackTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _infos(self, names: Sequence[str]) -> list[types.ParamInfo]:
+    return [_param_info(name, self.directory) for name in names]
+
+  def _assert_restored_matches(
+      self,
+      expected: Sequence[jax.Array],
+      actual: Sequence[jax.Array],
+  ):
+    for exp, act in zip(expected, actual, strict=True):
+      self.assertEqual(act.shape, exp.shape)
+      self.assertEqual(act.dtype, exp.dtype)
+      self.assertEqual(act.sharding, exp.sharding)
+    test_utils.assert_tree_equal(self, list(expected), list(actual))
+
+  def _assert_worker_outputs_match_specs(
+      self,
+      dispatcher: _OutputRecordingLocalDispatcher,
+      *,
+      expected_batches: int,
+      expected_logical: Sequence[jax.Array] | None = None,
+  ):
+    self.assertLen(dispatcher.dispatched_outputs, expected_batches)
+    all_specs = []
+    for specs, worker_arrays in dispatcher.dispatched_outputs:
+      self.assertEqual(
+          [(arr.shape, arr.dtype, arr.sharding) for arr in worker_arrays],
+          [(spec.shape, spec.dtype, spec.sharding) for spec in specs],
+      )
+      all_specs.extend(specs)
+    if expected_logical is not None:
+      self.assertEqual(
+          [(spec.shape, spec.dtype) for spec in all_specs],
+          [(arr.shape, arr.dtype) for arr in expected_logical],
+      )
+
+  @parameterized.product(
+      use_dispatcher=[False, True],
+      provide_global_shape=[True, False],
+      use_restore_store=[False, True],
+  )
+  async def test_restores_prng_keys_from_restore_args_without_array_metadata(
+      self,
+      use_dispatcher: bool,
+      provide_global_shape: bool,
+      use_restore_store: bool,
+  ):
+    if jax.device_count() < 8:
+      self.skipTest('Requires at least 8 devices.')
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()[:8]).reshape(2, 4), ('x', 'y')
+    )
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    sharded_1d = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('x')
+    )
+    sharded_2d = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec('x', 'y')
+    )
+    arrays = [
+        jax.device_put(jax.random.key(0, impl='threefry2x32'), replicated),
+        jax.device_put(
+            jax.random.split(jax.random.key(1, impl='rbg'), 16), sharded_1d
+        ),
+        jax.device_put(
+            jax.random.split(jax.random.key(2, impl='unsafe_rbg'), (4, 8)),
+            sharded_2d,
+        ),
+        jax.device_put(jax.random.PRNGKey(3), replicated),
+        jax.device_put(np.arange(_ARRAY_SIZE, dtype=np.float32), sharded_1d),
+    ]
+    infos = self._infos(
+        ['scalar_fry', 'sharded_rbg', 'sharded_2d_unsafe', 'legacy', 'regular']
+    )
+
+    # Save without `array_metadata_store` so no `array_metadatas/` is written.
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=None)
+    for save_future in await save_handler.serialize(arrays, infos):
+      save_future.result()
+    self.assertFalse((self.directory / 'array_metadatas').exists())
+
+    dispatcher = _OutputRecordingLocalDispatcher() if use_dispatcher else None
+    restore_store = (
+        array_metadata_store_lib.Store() if use_restore_store else None
+    )
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=restore_store,
+        dispatcher=dispatcher,
+    )
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=arr.sharding,
+            global_shape=arr.shape if provide_global_shape else None,
+            dtype=arr.dtype,
+        )
+        for arr in arrays
+    ]
+    restored = await restore_handler.deserialize(infos, restore_args)
+
+    self._assert_restored_matches(arrays, restored)
+    if dispatcher is not None:
+      self._assert_worker_outputs_match_specs(
+          dispatcher,
+          expected_batches=1,
+          expected_logical=arrays if provide_global_shape else None,
+      )
+
+  @parameterized.parameters(True, False)
+  async def test_batched_dispatcher_restore_without_array_metadata(
+      self, provide_global_shape: bool
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    arrays = [
+        jax.device_put(jax.random.key(0, impl='rbg'), replicated),
+        jax.device_put(np.arange(_ARRAY_SIZE, dtype=np.float32), sharded),
+        jax.device_put(
+            jax.random.split(
+                jax.random.key(1, impl='threefry2x32'), _ARRAY_SIZE
+            ),
+            sharded,
+        ),
+    ]
+    infos = self._infos(['key_0', 'regular', 'key_1'])
+
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=None)
+    for save_future in await save_handler.serialize(arrays, infos):
+      save_future.result()
+
+    dispatcher = _OutputRecordingLocalDispatcher()
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=None,
+        dispatcher=dispatcher,
+        dispatcher_restore_concurrent_bytes=1,
+    )
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=arr.sharding,
+            global_shape=arr.shape if provide_global_shape else None,
+            dtype=arr.dtype,
+        )
+        for arr in arrays
+    ]
+    restored = await restore_handler.deserialize(infos, restore_args)
+
+    self._assert_restored_matches(arrays, restored)
+    self._assert_worker_outputs_match_specs(
+        dispatcher,
+        expected_batches=len(arrays),
+        expected_logical=arrays if provide_global_shape else None,
+    )
+
+  @parameterized.product(
+      use_dispatcher=[False, True],
+      provide_global_shape=[False, True],
+  )
+  async def test_array_metadata_store_takes_precedence_over_restore_args(
+      self, use_dispatcher: bool, provide_global_shape: bool
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rbg_key = jax.device_put(jax.random.key(0, impl='rbg'), replicated)
+    infos = self._infos(['key'])
+    metadata_store = array_metadata_store_lib.Store()
+
+    save_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=metadata_store
+    )
+    for save_future in await save_handler.serialize([rbg_key], infos):
+      save_future.result()
+
+    dispatcher = _OutputRecordingLocalDispatcher() if use_dispatcher else None
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=metadata_store,
+        dispatcher=dispatcher,
+    )
+    # Caller requests a different key impl: `threefry2x32` (different physical
+    # shape) when `global_shape=None`, or `unsafe_rbg` (same `uint32[4]`
+    # physical shape) when `global_shape` is explicit. In both cases the
+    # persisted `array_metadata_store` (`rbg`) must remain authoritative.
+    other_impl = 'unsafe_rbg' if provide_global_shape else 'threefry2x32'
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape if provide_global_shape else None,
+            dtype=jax.random.key(0, impl=other_impl).dtype,
+        )
+    ]
+    restored = await restore_handler.deserialize(infos, restore_args)
+    self._assert_restored_matches([rbg_key], restored)
+    if dispatcher is not None:
+      self._assert_worker_outputs_match_specs(
+          dispatcher, expected_batches=1, expected_logical=[rbg_key]
+      )
+
+  @parameterized.parameters(False, True)
+  async def test_single_replica_restores_prng_keys_without_array_metadata(
+      self, use_dispatcher: bool
+  ):
+    if jax.device_count() < 8:
+      self.skipTest('Requires at least 8 devices.')
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()[:8]).reshape(2, 4), ('replica', 'data')
+    )
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    data_sharded = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(None, 'data')
+    )
+    arrays = [
+        jax.device_put(jax.random.key(0, impl='rbg'), replicated),
+        jax.device_put(
+            jax.random.split(jax.random.key(1, impl='threefry2x32'), (2, 8)),
+            data_sharded,
+        ),
+        jax.device_put(
+            np.arange(32, dtype=np.float32).reshape(4, 8), data_sharded
+        ),
+    ]
+    infos = self._infos(['scalar_rbg', 'sharded_fry', 'regular'])
+
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=None)
+    for save_future in await save_handler.serialize(arrays, infos):
+      save_future.result()
+
+    dispatcher = _OutputRecordingLocalDispatcher() if use_dispatcher else None
+    restore_handler = jax_array_handlers.SingleReplicaArrayHandler(
+        replica_axis_index=0,
+        primary_replica_id=0,
+        array_metadata_store=None,
+        dispatcher=dispatcher,
+    )
+    restore_args = [
+        jax_array_handlers.SingleReplicaArrayRestoreArgs(
+            sharding=arr.sharding,
+            global_shape=arr.shape,
+            dtype=arr.dtype,
+        )
+        for arr in arrays
+    ]
+    restored = await restore_handler.deserialize(infos, restore_args)
+
+    self._assert_restored_matches(arrays, restored)
+    if dispatcher is not None:
+      self._assert_worker_outputs_match_specs(dispatcher, expected_batches=1)
+
+  def test_wrap_key_data_with_dtype_legacy_jax_fallback(self):
+    key = jax.random.key(42, impl='rbg')
+    key_dtype: Any = key.dtype
+    raw_data = jax.random.key_data(key)
+    with (
+        mock.patch.object(jax, '__version_info__', (0, 6, 0)),
+        mock.patch.object(
+            jax.random, 'wrap_key_data', wraps=jax.random.wrap_key_data
+        ) as mock_wrap,
+    ):
+      wrapped = jax_array_handlers._wrap_key_data_with_dtype(
+          raw_data, key_dtype
+      )
+    mock_wrap.assert_called_once_with(raw_data, impl=key_dtype._impl)
+    self.assertEqual(wrapped.dtype, key.dtype)
+    test_utils.assert_tree_equal(self, key, wrapped)
+
+
 if __name__ == '__main__':
   absltest.main()

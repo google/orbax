@@ -1825,6 +1825,61 @@ def _wrap_random_key_data(
   return deserialized_arrays
 
 
+def _wrap_key_data_with_dtype(arr: jax.Array, key_dtype: Any) -> jax.Array:
+  """Wraps raw PRNG key data into a typed PRNG key array.
+
+  Uses the public `dtype=` argument on JAX >= 0.10.1 and falls back to
+  `KeyTy._impl` on older supported JAX versions (`jax >= 0.6.0`).
+
+  Args:
+    arr: Physical `uint32` array of PRNG key data bits.
+    key_dtype: Target typed `jax.dtypes.prng_key` dtype.
+
+  Returns:
+    Typed PRNG key array with `dtype == key_dtype`.
+  """
+  if jax.__version_info__ >= (0, 10, 1):
+    return jax.random.wrap_key_data(arr, dtype=key_dtype)
+  # pylint: disable-next=protected-access
+  return jax.random.wrap_key_data(arr, impl=key_dtype._impl)
+
+
+def _wrap_prng_keys_from_restore_args(
+    arrays: Sequence[jax.Array],
+    args: Sequence[types.RestoreArgs],
+) -> Sequence[jax.Array]:
+  """Wraps unwrapped PRNG key data arrays using dtypes from `args`.
+
+  When `array_metadata_store` is `None` or the checkpoint has no
+  `array_metadatas/` entries for a PRNG key, deserialization returns raw
+  physical `uint32` key data. If `args` specifies a typed `jax.dtypes.prng_key`
+  dtype, this wraps the raw bits back into a typed PRNG key array while leaving
+  already-wrapped keys (e.g. from `array_metadata_store`) untouched so stored
+  `random_key_impl` metadata takes precedence.
+
+  Example:
+    arrays: [uint32[4],       key<rbg>[],      float32[8]]
+    args:   [dtype=key<rbg>,  dtype=key<fry>,  dtype=float32]
+    output: [key<rbg>[],      key<rbg>[],      float32[8]]
+
+  Args:
+    arrays: Deserialized arrays aligned with `args`.
+    args: Restore args whose `dtype` may specify a typed `prng_key` dtype.
+
+  Returns:
+    Sequence of arrays with any unwrapped PRNG key data re-wrapped.
+  """
+  if not any(_has_prng_key_dtype(arg) for arg in args):
+    return arrays
+  ret = list(arrays)
+  for i, (arr, arg) in enumerate(zip(ret, args, strict=True)):
+    if _has_prng_key_dtype(arg) and not jax.dtypes.issubdtype(
+        arr.dtype, jax.dtypes.prng_key
+    ):
+      ret[i] = _wrap_key_data_with_dtype(arr, arg.dtype)
+  return ret
+
+
 def _validate_ocdbt_settings(infos: Sequence[types.ParamInfo]) -> bool:
   """Checks that all parameters have matching OCDBT flags set."""
   assert infos
@@ -2035,7 +2090,7 @@ def _sync_deserialize_arrays(
   """Deserializes arrays and applies array_metadata if available."""
 
 
-  return asyncio_utils.run_sync(
+  ret = asyncio_utils.run_sync(
       _deserialize_arrays(
           infos,
           args,
@@ -2044,6 +2099,10 @@ def _sync_deserialize_arrays(
           array_metadata_store,
       )
   )
+  # Wrap on the worker so outputs match logical PRNG key `result_specs` when
+  # `global_shape` is explicit (kept out of `_deserialize_arrays` because
+  # `SingleReplicaArrayHandler` broadcasts physical key data before wrapping).
+  return _wrap_prng_keys_from_restore_args(ret, args)
 
 
 async def _get_abstract_arrays(
@@ -2555,6 +2614,7 @@ class ArrayHandler(types.TypeHandler):
     sharding_file_exists = await async_path.exists(sharding_file_path)
     shardings = await _deserialize_shardings(infos, args, sharding_file_exists)
 
+    original_args = args
     if self._dispatcher is None:
       ret = await _deserialize_arrays(
           infos,
@@ -2613,6 +2673,9 @@ class ArrayHandler(types.TypeHandler):
         )
         jax.block_until_ready(batch_ret)
         ret.extend(batch_ret)
+    # Use `original_args` because `_maybe_read_metadata_and_update_restore_args`
+    # rewrites PRNG key dtypes to physical `uint32` when `global_shape` is None.
+    ret = _wrap_prng_keys_from_restore_args(ret, original_args)
     if logging.vlog_is_on(1):
       for a in ret:
         logging.vlog(
@@ -2996,12 +3059,4 @@ class SingleReplicaArrayHandler(ArrayHandler):
       if array_metadatas:
         ret = _wrap_random_key_data(array_metadatas, infos, list(ret))
 
-    if any(_has_prng_key_dtype(arg) for arg in args):
-      ret = list(ret)
-      for i, (arr, arg) in enumerate(zip(ret, args)):
-        if _has_prng_key_dtype(arg) and not jax.dtypes.issubdtype(
-            arr.dtype, jax.dtypes.prng_key
-        ):
-          ret[i] = jax.random.wrap_key_data(arr, impl=arg.dtype)
-
-    return ret
+    return _wrap_prng_keys_from_restore_args(ret, args)
