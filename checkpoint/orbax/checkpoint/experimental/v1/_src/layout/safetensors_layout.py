@@ -45,11 +45,12 @@ import asyncio
 import collections
 from collections.abc import Awaitable, Callable, Sequence
 import dataclasses
-import itertools
 import json
 import math
+import os
+import threading
 import time
-from typing import Any, NamedTuple, cast
+from typing import Any, cast, NamedTuple
 
 from absl import logging
 import humanize
@@ -145,6 +146,7 @@ def _get_dtypes() -> dict[str, Any]:
       "BF16": jnp.bfloat16,
       "F8_E5M2": jnp.float8_e5m2,
       "F8_E4M3": jnp.float8_e4m3fn,
+      "F8_E8M0": jnp.float8_e8m0fnu,
   }
 
 
@@ -176,9 +178,56 @@ async def _discover_files(path: Path) -> list[Path]:
   return [path]
 
 
-async def _read_all_headers(
-    path: Path,
-) -> list[tuple[Path, dict[str, Any], int]]:
+@dataclasses.dataclass(frozen=True)
+class _FileHeader:
+  path: Path
+  header: dict[str, Any]
+  data_start: int
+  length: int
+  mtime: float
+
+
+# Parsed headers by file path, with the `(length, mtime)` they were read at.
+# Repeated loads of one checkpoint, such as one load per group of weights,
+# then cost one `stat` per file instead of an open and two reads.
+_HEADER_CACHE_MAX_FILES = 4096
+_header_cache: collections.OrderedDict[
+    str, tuple[tuple[int, float], dict[str, Any], int]
+] = collections.OrderedDict()
+_header_cache_lock = threading.Lock()
+
+
+async def _read_file_header(path: Path) -> _FileHeader:
+  """Stats `path` and reads its header, or reuses it if the file is unchanged.
+
+  Args:
+    path: A `.safetensors` file.
+
+  Returns:
+    The file's parsed header, data-section offset, length and mtime.
+  """
+  stat = await async_path.async_stat(path)
+  key, version = os.fspath(path), (stat.length, stat.mtime)
+  with _header_cache_lock:
+    cached = _header_cache.get(key)
+    hit = cached is not None and cached[0] == version
+    if hit:
+      _header_cache.move_to_end(key)
+  if hit:
+    _, header, data_start = cached
+  else:
+    header, data_start = await _read_header(path)
+    # Without an mtime a rewrite of the same length would go unnoticed.
+    if stat.mtime:
+      with _header_cache_lock:
+        _header_cache[key] = (version, header, data_start)
+        _header_cache.move_to_end(key)
+        while len(_header_cache) > _HEADER_CACHE_MAX_FILES:
+          _header_cache.popitem(last=False)
+  return _FileHeader(path, header, data_start, stat.length, stat.mtime)
+
+
+async def _read_all_headers(path: Path) -> list[_FileHeader]:
   """Reads every file's header concurrently.
 
   A sharded HuggingFace checkpoint can span hundreds of files; reading their
@@ -189,46 +238,40 @@ async def _read_all_headers(
     path: A `.safetensors` file, or a directory containing such files.
 
   Returns:
-    One `(file_path, header, data_start)` tuple per file, in sorted file
-    order.
+    One entry per file, in sorted file order.
   """
   files = await _discover_files(path)
-  headers = await asyncio.gather(*[_read_header(f) for f in files])
-  return [(f, h, ds) for f, (h, ds) in zip(files, headers)]
+  return list(await asyncio.gather(*map(_read_file_header, files)))
 
 
-async def _check_file_length(
-    path: Path, header: dict[str, Any], data_start: int
-) -> None:
-  """Fails fast if `path` is too short to hold the tensors its header declares.
+def _check_file_length(file: _FileHeader) -> None:
+  """Fails fast if a file is too short to hold the tensors its header declares.
 
   The header records each tensor's `data_offsets` relative to the start of the
   data section (`data_start` bytes in). A truncated or partially-copied file
   still parses, but the byte-range reads that follow would run past EOF and
   surface as a confusing mid-load failure on whichever host owns the missing
-  bytes. One `stat` here turns that into a clear up-front error.
+  bytes. The file's `stat` turns that into a clear up-front error.
 
   Args:
-    path: The `.safetensors` file to check.
-    header: The file's parsed JSON header, mapping tensor name to its entry.
-    data_start: Byte offset where the data section begins (`8 + header_size`).
+    file: The file's header and stat.
 
   Raises:
     ValueError: If the file is shorter than the data its header declares.
   """
-  required = data_start + max(
+  required = file.data_start + max(
       (
           info["data_offsets"][1]
-          for name, info in header.items()
+          for name, info in file.header.items()
           if name != "__metadata__"
       ),
       default=0,
   )
-  actual = (await async_path.async_stat(path)).length
-  if actual < required:
+  if file.length < required:
     raise ValueError(
-        f"SafeTensors file {path} is truncated: its header declares tensor data"
-        f" through byte {required}, but the file is only {actual} bytes."
+        f"SafeTensors file {file.path} is truncated: its header declares tensor"
+        f" data through byte {required}, but the file is only {file.length}"
+        " bytes."
     )
 
 
@@ -240,7 +283,8 @@ def _normalize_index(
   for s in resolved:  # pyrefly: ignore[not-iterable]
     if s.step not in (None, 1):
       raise ValueError(f"Strided shard index is unsupported: {s}.")
-  return tuple((int(s.start), int(s.stop)) for s in resolved)  # pyrefly: ignore[not-iterable]
+  # pyrefly: ignore[not-iterable]
+  return tuple((int(s.start), int(s.stop)) for s in resolved)
 
 
 def _byte_strides(global_shape: arrays_types.Shape, itemsize: int) -> list[int]:
@@ -253,6 +297,50 @@ def _byte_strides(global_shape: arrays_types.Shape, itemsize: int) -> list[int]:
   return strides
 
 
+def _byte_run_offsets(
+    bounds: arrays_types.IndexBounds,
+    global_shape: arrays_types.Shape,
+    itemsize: int,
+    tensor_base: int,
+) -> tuple[np.ndarray, int]:
+  """Returns a shard's run offsets in file order, and the length of every run.
+
+  A safetensors tensor is a single contiguous row-major blob. The slice of it
+  a device owns is contiguous in the file only along trailing dimensions, so a
+  shard is a set of equally sized runs: exactly one run when the shard splits
+  only the leading dimension (the FSDP / 1-D case), and one run per index of
+  the outer dimensions when it splits an inner dimension.
+
+  Args:
+    bounds: Per-dimension `(start, stop)` of the shard, from `_normalize_index`.
+    global_shape: Shape of the whole tensor.
+    itemsize: Bytes per element.
+    tensor_base: Absolute byte offset of the tensor's first element in the file.
+
+  Returns:
+    The absolute byte offset of each run, ascending, and the run length.
+  """
+  if (ndim := len(global_shape)) == 0:  # Scalar.
+    return np.array([tensor_base], np.int64), itemsize
+  strides = _byte_strides(global_shape, itemsize)
+  full_trailing = 0
+  for i in range(ndim - 1, -1, -1):
+    if bounds[i] == (0, global_shape[i]):
+      full_trailing += 1
+    else:
+      break
+  if (boundary := ndim - full_trailing - 1) < 0:
+    return np.array([tensor_base], np.int64), strides[0] * global_shape[0]
+  run_length = (bounds[boundary][1] - bounds[boundary][0]) * strides[boundary]
+  offsets = np.array(
+      [tensor_base + bounds[boundary][0] * strides[boundary]], np.int64
+  )
+  for dim in range(boundary - 1, -1, -1):
+    outer = np.arange(*bounds[dim], dtype=np.int64) * strides[dim]
+    offsets = (outer[:, None] + offsets).ravel()
+  return offsets, run_length
+
+
 def index_domain_to_byte_runs(
     bounds: arrays_types.IndexBounds,
     global_shape: arrays_types.Shape,
@@ -260,12 +348,6 @@ def index_domain_to_byte_runs(
     tensor_base: int,
 ) -> list[tuple[int, int]]:
   """Maps one shard's index domain to `(offset, length)` byte runs in the file.
-
-  A safetensors tensor is a single contiguous row-major blob. The slice of it
-  a device owns is contiguous in the file only along trailing dimensions, so a
-  shard is a set of equally sized, equally spaced runs: exactly one run when
-  the shard splits only the leading dimension (the FSDP / 1-D case), and
-  several strided runs when it splits an inner dimension.
 
   Args:
     bounds: Per-dimension `(start, stop)` of the shard, from `_normalize_index`.
@@ -276,28 +358,10 @@ def index_domain_to_byte_runs(
   Returns:
     A list of `(offset, length)` byte runs, sorted by offset.
   """
-  if (ndim := len(global_shape)) == 0:  # Scalar.
-    return [(tensor_base, itemsize)]
-  strides = _byte_strides(global_shape, itemsize)
-  full_trailing = 0
-  for i in range(ndim - 1, -1, -1):
-    if bounds[i] == (0, global_shape[i]):
-      full_trailing += 1
-    else:
-      break
-  if (boundary := ndim - full_trailing - 1) < 0:
-    return [(tensor_base, strides[0] * global_shape[0])]
-  run_length = (bounds[boundary][1] - bounds[boundary][0]) * strides[boundary]
-  run_base = tensor_base + bounds[boundary][0] * strides[boundary]
-  outer_ranges = [range(bounds[i][0], bounds[i][1]) for i in range(boundary)]
-  runs = []
-  for outer_index in itertools.product(*outer_ranges):
-    offset = run_base
-    for dim, coord in enumerate(outer_index):
-      offset += coord * strides[dim]
-    runs.append((offset, run_length))
-  runs.sort()
-  return runs
+  offsets, length = _byte_run_offsets(
+      bounds, global_shape, itemsize, tensor_base
+  )
+  return [(offset, length) for offset in offsets.tolist()]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -310,7 +374,7 @@ class _CoalescedBlock:
 
 
 def _partition_runs(
-    runs: Sequence[tuple[int, int]],
+    runs: Sequence[tuple[int, int]] | np.ndarray,
     max_over_read_ratio: float,
     min_coalesce_gap: int = _DEFAULT_MIN_COALESCE_GAP,
 ) -> list[_CoalescedBlock]:
@@ -342,7 +406,8 @@ def _partition_runs(
   block per host.
 
   Args:
-    runs: `(offset, length)` byte runs; need not be sorted.
+    runs: `(offset, length)` byte runs, or an `(n, 2)` array of them; need
+      not be sorted. Assumed non-overlapping, as `_byte_run_offsets` produces.
     max_over_read_ratio: Upper bound on `block_size / needed_bytes` per block.
       Must be `>= 1.0`; `1.0` disables any over-read.
     min_coalesce_gap: Runs separated by at most this many bytes are always
@@ -354,44 +419,50 @@ def _partition_runs(
     serves. Members are in the order the partitioner encountered them after
     sorting by offset.
   """
-  if not runs:
+  runs = np.asarray(runs, dtype=np.int64).reshape(-1, 2)
+  if not runs.size:
     return []
   if max_over_read_ratio < 1.0:
     raise ValueError(
         f"max_over_read_ratio must be >= 1.0, got {max_over_read_ratio}."
     )
-  indexed = sorted(enumerate(runs), key=lambda x: x[1][0])
+  order = np.argsort(runs[:, 0], kind="stable")
+  offsets, lengths = runs[order, 0], runs[order, 1]
+  ends = offsets + lengths
+  # A run within `min_coalesce_gap` of the runs before it always joins their
+  # block, so the greedy pass only decides at the first run of each group of
+  # such runs, with that run's own size.
+  gaps = offsets[1:] - np.maximum.accumulate(ends)[:-1]
+  firsts = np.concatenate([[0], np.flatnonzero(gaps > min_coalesce_gap) + 1])
+  group_end = np.maximum.reduceat(ends, firsts).tolist()
+  group_needed = np.add.reduceat(lengths, firsts).tolist()
+  first_start = offsets[firsts].tolist()
+  first_end = ends[firsts].tolist()
+  first_length = lengths[firsts].tolist()
+  bounds = [*firsts.tolist(), len(runs)]
+
   blocks: list[_CoalescedBlock] = []
-  cur_start: int | None = None
-  cur_end = 0
-  cur_needed = 0
-  cur_members: list[int] = []
-  for orig_idx, (offset, length) in indexed:
-    end = offset + length
-    if cur_start is None:
-      cur_start, cur_end = offset, end
-      cur_needed = length
-      cur_members = [orig_idx]
+  head = 0
+  cur_start, cur_end, cur_needed = first_start[0], group_end[0], group_needed[0]
+  for g in range(1, len(bounds) - 1):
+    new_size = max(cur_end, first_end[g]) - cur_start
+    if new_size <= max_over_read_ratio * (cur_needed + first_length[g]):
+      cur_end = max(cur_end, group_end[g])
+      cur_needed += group_needed[g]
       continue
-    gap = offset - cur_end
-    new_end = max(cur_end, end)
-    new_size = new_end - cur_start
-    new_needed = cur_needed + length
-    if gap <= min_coalesce_gap or new_size <= max_over_read_ratio * new_needed:
-      cur_end = new_end
-      cur_needed = new_needed
-      cur_members.append(orig_idx)
-    else:
-      blocks.append(_CoalescedBlock(cur_start, cur_end, tuple(cur_members)))
-      cur_start, cur_end = offset, end
-      cur_needed = length
-      cur_members = [orig_idx]
-  if cur_start is not None:
-    blocks.append(_CoalescedBlock(cur_start, cur_end, tuple(cur_members)))
+    members = tuple(order[bounds[head] : bounds[g]].tolist())
+    blocks.append(_CoalescedBlock(cur_start, cur_end, members))
+    head = g
+    cur_start, cur_end = first_start[g], group_end[g]
+    cur_needed = group_needed[g]
+  members = tuple(order[bounds[head] :].tolist())
+  blocks.append(_CoalescedBlock(cur_start, cur_end, members))
   return blocks
 
 
-def _auto_over_read_ratio(runs: Sequence[tuple[int, int]]) -> float:
+def _auto_over_read_ratio(
+    runs: Sequence[tuple[int, int]] | np.ndarray,
+) -> float:
   """Picks one file's over-read ratio from its planned run geometry.
 
   No single ratio suits every sharding. A process reading a few large
@@ -403,8 +474,9 @@ def _auto_over_read_ratio(runs: Sequence[tuple[int, int]]) -> float:
   and the runs themselves decide it.
 
   Args:
-    runs: `(offset, length)` byte runs planned for one file; need not be sorted.
-      Assumed non-overlapping, as `index_domain_to_byte_runs` produces.
+    runs: `(offset, length)` byte runs planned for one file, or an `(n, 2)`
+      array of them; need not be sorted. Assumed non-overlapping, as
+      `_byte_run_offsets` produces.
 
   Returns:
     `1.0` when merging only sub-floor gaps already leaves at most
@@ -412,21 +484,18 @@ def _auto_over_read_ratio(runs: Sequence[tuple[int, int]]) -> float:
     `span / needed`, which bounds every block and collapses uniform strided
     plans into whole-span reads.
   """
-  if not runs:
+  runs = np.asarray(runs, dtype=np.int64).reshape(-1, 2)
+  if not runs.size:
     return 1.0
-  ordered = sorted(runs)
-  needed = 0
-  num_reads = 1
-  prev_end = ordered[0][0]
-  for offset, length in ordered:
-    needed += length
-    if offset - prev_end > _DEFAULT_MIN_COALESCE_GAP:
-      num_reads += 1
-    prev_end = max(prev_end, offset + length)
+  order = np.argsort(runs[:, 0], kind="stable")
+  offsets = runs[order, 0]
+  max_end = np.maximum.accumulate(offsets + runs[order, 1])
+  gaps = offsets[1:] - max_end[:-1]
+  num_reads = 1 + np.count_nonzero(gaps > _DEFAULT_MIN_COALESCE_GAP)
   if num_reads <= _AUTO_MAX_READS_PER_FILE:
     return 1.0
-  span = prev_end - ordered[0][0]
-  return max(1.0, span / needed)
+  span = max_end[-1] - offsets[0]
+  return max(1.0, float(span / runs[:, 1].sum()))
 
 
 def _replicated_sharding() -> jax.sharding.Sharding:
@@ -444,19 +513,22 @@ class _FileEntry(NamedTuple):
 
 
 class _Read(NamedTuple):
-  """One byte run a tensor needs, with its destination buffer."""
+  """Equal-length byte runs of one tensor, landing back to back in `dst`."""
 
-  offset: int  # Absolute byte offset of the run in the file.
-  length: int  # Length of the run in bytes.
-  dst: np.ndarray  # Flat `uint8` destination view, `length` bytes long.
+  offsets: int | np.ndarray  # Ascending offset of each run; an int for one.
+  length: int  # Length of each run in bytes.
+  dst: np.ndarray  # Flat `uint8` destination view, `length` bytes per run.
+  tag: int = 0  # Which tensor of the file the runs belong to.
 
 
 class _ChunkWrite(NamedTuple):
-  """One precomputed chunk-to-buffer copy."""
+  """The pieces of one chunk that land in one destination buffer."""
 
-  dst: np.ndarray  # Flat `uint8` destination view, sliced to the copy length.
-  start: int  # Chunk-local start of the source bytes.
-  stop: int  # Chunk-local end of the source bytes.
+  dst: np.ndarray  # The destination `_Read.dst`.
+  tag: int  # The destination `_Read.tag`.
+  src: np.ndarray  # Chunk-local start of each piece, ascending.
+  size: np.ndarray  # Length of each piece in bytes.
+  at: np.ndarray  # Offset of each piece in `dst`.
 
 
 class _ChunkRead(NamedTuple):
@@ -500,53 +572,177 @@ def _plan_chunk_reads(
   Returns:
     The chunk reads covering every run, and the file's read accounting.
   """
-  runs = [(r.offset, r.length) for r in reads]
+  offsets = np.concatenate(
+      [np.atleast_1d(np.asarray(r.offsets, np.int64)) for r in reads]
+  )
+  counts = [np.size(r.offsets) for r in reads]
+  lengths = np.repeat([r.length for r in reads], counts)
+  owners = np.repeat(np.arange(len(reads)), counts)
+  dst_offsets = np.concatenate(
+      [np.arange(n, dtype=np.int64) * r.length for n, r in zip(counts, reads)]
+  )
+  ends = offsets + lengths
+  runs = np.stack([offsets, lengths], axis=1)
   if max_over_read_ratio is None:
     max_over_read_ratio = _auto_over_read_ratio(runs)
   blocks = _partition_runs(runs, max_over_read_ratio)
   chunks: list[_ChunkRead] = []
   for block in blocks:
-    members = block.members  # Sorted by run offset (see `_partition_runs`).
-    first = 0
+    members = np.asarray(block.members)  # Sorted by run offset.
+    member_offsets = offsets[members]
+    reached = np.maximum.accumulate(ends[members])
     for chunk_start in range(block.start, block.end, chunk_bytes):
       chunk_end = min(chunk_start + chunk_bytes, block.end)
-      # Runs are offset-sorted, so a member fully below `chunk_start`
-      # stays consumed for every later chunk of this block.
-      while first < len(members):
-        r = reads[members[first]]
-        if r.offset + r.length > chunk_start:
-          break
-        first += 1
-      writes = []
-      for member in itertools.islice(members, first, None):
-        r = reads[member]
-        if r.offset >= chunk_end:
-          break
-        lo = max(r.offset, chunk_start)
-        hi = min(r.offset + r.length, chunk_end)
-        if lo < hi:
-          writes.append(
-              _ChunkWrite(
-                  dst=r.dst[lo - r.offset : hi - r.offset],
-                  start=lo - chunk_start,
-                  stop=hi - chunk_start,
-              )
-          )
-      chunks.append(
-          _ChunkRead(chunk_start, chunk_end - chunk_start, tuple(writes))
+      first = np.searchsorted(reached, chunk_start, side="right")
+      last = np.searchsorted(member_offsets, chunk_end, side="left")
+      runs_in = members[first:last]
+      lo = np.maximum(offsets[runs_in], chunk_start)
+      hi = np.minimum(ends[runs_in], chunk_end)
+      keep = lo < hi
+      runs_in, lo, hi = runs_in[keep], lo[keep], hi[keep]
+      writes = _chunk_writes(
+          reads,
+          owners[runs_in],
+          src=lo - chunk_start,
+          size=hi - lo,
+          at=dst_offsets[runs_in] + lo - offsets[runs_in],
       )
+      chunks.append(_ChunkRead(chunk_start, chunk_end - chunk_start, writes))
   return chunks, _ReadStats(
-      needed_bytes=sum(r.length for r in reads),
+      needed_bytes=int(lengths.sum()),
       read_bytes=sum(b.end - b.start for b in blocks),
       num_reads=len(blocks),
       num_gets=len(chunks),
   )
 
 
+def _chunk_writes(
+    reads: Sequence[_Read],
+    owners: np.ndarray,
+    src: np.ndarray,
+    size: np.ndarray,
+    at: np.ndarray,
+) -> tuple[_ChunkWrite, ...]:
+  """Groups a chunk's pieces, given in file order, by destination read."""
+  if not owners.size:
+    return ()
+  order = np.argsort(owners, kind="stable")
+  owners, src, size, at = owners[order], src[order], size[order], at[order]
+  splits = np.flatnonzero(np.diff(owners)) + 1
+  writes = []
+  for o, s, z, a in zip(
+      np.split(owners, splits),
+      np.split(src, splits),
+      np.split(size, splits),
+      np.split(at, splits),
+  ):
+    read = reads[o[0]]
+    writes.append(_ChunkWrite(read.dst, read.tag, s, z, a))
+  return tuple(writes)
+
+
+# Runs at least this long in a local file are read straight into their
+# destination. A user-space copy into newly allocated memory is several times
+# slower than the kernel filling it during the read, but one read call per tiny
+# strided run would cost more than the copy it saves. Remote files are always
+# read with one call per chunk: their `readinto` copies anyway, and each call
+# can be a separate request.
+_MIN_DIRECT_READ_BYTES = 64 * 1024
+
+
+def _read_exactly(f: Any, dst: np.ndarray, path: Path, offset: int) -> None:
+  """Fills `dst` from the current position of `f`.
+
+  Args:
+    f: A file opened for unbuffered binary reads.
+    dst: A flat `uint8` view to fill.
+    path: The file's path, for the error message.
+    offset: The file offset `f` is positioned at.
+
+  Raises:
+    EOFError: If the file ends before `dst` is full.
+  """
+  done = 0
+  while done < len(dst):
+    n = f.readinto(dst[done:])
+    if not n:
+      raise EOFError(f"{path} ends inside a tensor at byte {offset + done}.")
+    done += n
+
+
+def _read_chunk_into(path: Path, chunk: _ChunkRead) -> None:
+  """Reads one chunk into its destination buffers, on the calling thread.
+
+  When the file is local and every run is long, each run is read straight
+  into its destination, seeking over gaps, so no byte is copied twice.
+  Otherwise the chunk is read once and its runs are copied out. Either way the
+  copying happens on the reading thread, so chunks are copied in parallel.
+
+  Args:
+    path: The file to read from.
+    chunk: The byte range to read and the buffer copies it serves.
+
+  Raises:
+    EOFError: If the file ends inside the chunk.
+  """
+  if not chunk.writes:
+    return
+  if "://" not in str(path) and all(
+      w.size.min() >= _MIN_DIRECT_READ_BYTES for w in chunk.writes
+  ):
+    pieces = []
+    for w in chunk.writes:
+      for start, size, at in zip(
+          w.src.tolist(), w.size.tolist(), w.at.tolist()
+      ):
+        pieces.append((start, w.dst[at : at + size]))
+    pieces.sort(key=lambda piece: piece[0])
+    with open(path, "rb", buffering=0) as f:
+      for start, dst in pieces:
+        f.seek(chunk.offset + start)
+        _read_exactly(f, dst, path, chunk.offset + start)
+    return
+  with path.open("rb") as f:
+    f.seek(chunk.offset)
+    data = np.frombuffer(f.read(chunk.length), np.uint8)
+  if len(data) != chunk.length:
+    raise EOFError(
+        f"{path} ends inside a tensor at byte {chunk.offset + len(data)}."
+    )
+  for w in chunk.writes:
+    _copy_pieces(data, w)
+
+
+def _copy_pieces(data: np.ndarray, write: _ChunkWrite) -> None:
+  """Copies a write's pieces out of a chunk's bytes.
+
+  The pieces of one strided shard are equally long and equally spaced, so
+  each maximal run of such pieces is copied as one 2-D strided array instead
+  of piece by piece.
+
+  Args:
+    data: The chunk's bytes.
+    write: The pieces to copy and where they land.
+  """
+  src, size, at = write.src, write.size, write.at
+  step = np.diff(src)
+  breaks = np.ones(len(src), dtype=bool)
+  breaks[1:] = (size[1:] != size[:-1]) | (at[1:] != at[:-1] + size[:-1])
+  breaks[2:] |= step[1:] != step[:-1]
+  starts = [*np.flatnonzero(breaks).tolist(), len(src)]
+  for i, j in zip(starts[:-1], starts[1:]):
+    n, length = j - i, int(size[i])
+    stride = int(step[i]) if n > 1 else length
+    pieces = np.lib.stride_tricks.as_strided(
+        data[src[i] :], shape=(n, length), strides=(stride, 1), writeable=False
+    )
+    write.dst[at[i] : at[i] + n * length].reshape(n, length)[...] = pieces
+
+
 async def _read_chunk(
     path: Path, chunk: _ChunkRead, byte_budget: limits.LimitInFlightBytes
 ) -> None:
-  """Reads one chunk and copies its bytes into the destination buffers.
+  """Reads one chunk into its destination buffers.
 
   Args:
     path: The file to read from. Each read opens its own handle, so chunks are
@@ -559,11 +755,7 @@ async def _read_chunk(
   async with limits.reserved_bytes(byte_budget, chunk.length):
     wait_time = time.time() - start_reserve
     start_read = time.time()
-    async with async_path.open_file(path, mode="rb") as f:
-      await f.seek(chunk.offset)
-      # `AsyncFile.read` is declared `bytes | str`; `mode="rb"` guarantees
-      # bytes at runtime but pytype can't narrow that statically.
-      data = cast(bytes, await f.read(chunk.length))
+    await asyncio.to_thread(_read_chunk_into, path, chunk)
     read_time = time.time() - start_read
     logging.vlog(
         1,
@@ -575,9 +767,6 @@ async def _read_chunk(
         wait_time,
         read_time,
     )
-    src = memoryview(data)
-    for w in chunk.writes:
-      w.dst[:] = np.frombuffer(src[w.start : w.stop], dtype=np.uint8)
 
 
 async def _read_file(
@@ -586,6 +775,7 @@ async def _read_file(
     byte_budget: limits.LimitInFlightBytes,
     max_over_read_ratio: float | None,
     chunk_bytes: int,
+    on_ready: Callable[[int], Awaitable[None]] | None = None,
 ) -> _ReadStats:
   """Serves all of one file's byte runs with concurrent ranged reads.
 
@@ -596,6 +786,8 @@ async def _read_file(
     max_over_read_ratio: Upper bound on `block_size / needed_bytes` per block.
       `None` picks the ratio from this file's runs (`_auto_over_read_ratio`).
     chunk_bytes: Maximum size of one ranged read.
+    on_ready: Awaited once per distinct `_Read.tag`, as soon as every run with
+      that tag has its bytes, while the file's other chunks keep reading.
 
   Returns:
     The file's read accounting.
@@ -603,7 +795,24 @@ async def _read_file(
   if not reads:
     return _ReadStats(needed_bytes=0, read_bytes=0, num_reads=0, num_gets=0)
   chunks, stats = _plan_chunk_reads(reads, max_over_read_ratio, chunk_bytes)
-  await asyncio.gather(*[_read_chunk(path, c, byte_budget) for c in chunks])
+  pending = collections.Counter()
+  for c in chunks:
+    pending.update({w.tag for w in c.writes})
+
+  async def read(chunk: _ChunkRead) -> None:
+    await _read_chunk(path, chunk, byte_budget)
+    if on_ready is None:
+      return
+    for tag in {w.tag for w in chunk.writes}:
+      pending[tag] -= 1
+      if not pending[tag]:
+        await on_ready(tag)
+
+  # Tags whose runs are all empty have no chunk to wait for.
+  ready_now = []
+  if on_ready is not None:
+    ready_now = [on_ready(t) for t in {r.tag for r in reads} - pending.keys()]
+  await asyncio.gather(*map(read, chunks), *ready_now)
   return stats
 
 
@@ -631,7 +840,7 @@ def _allocate_buffer(
 
 
 def _plan_whole_tensor(
-    entry: _FileEntry,
+    entry: _FileEntry, tag: int = 0
 ) -> tuple[list[_Read], Callable[[], np.ndarray]]:
   """Plans one full-tensor read into a host array.
 
@@ -642,6 +851,7 @@ def _plan_whole_tensor(
 
   Args:
     entry: The file entry describing the tensor's location and header info.
+    tag: The `_Read.tag` of the tensor's runs.
 
   Returns:
     The tensor's byte runs, and a builder that returns the materialised
@@ -651,12 +861,14 @@ def _plan_whole_tensor(
   dtype = np.dtype(dtype)
   begin, end = entry.info["data_offsets"]
   buf, flat_u8 = _allocate_buffer(shape, dtype)
-  return [_Read(entry.data_start + begin, end - begin, flat_u8)], lambda: buf
+  read = _Read(entry.data_start + begin, end - begin, flat_u8, tag)
+  return [read], lambda: buf
 
 
 def _plan_sharded_tensor(
     entry: _FileEntry,
     abstract_leaf: Any,
+    tag: int = 0,
 ) -> tuple[list[_Read], Callable[[], jax.Array]]:
   """Plans the shard reads this process's devices need for one tensor.
 
@@ -668,6 +880,7 @@ def _plan_sharded_tensor(
   Args:
     entry: The file entry describing the tensor's location and header info.
     abstract_leaf: The abstract array (shape, dtype, sharding) to build.
+    tag: The `_Read.tag` of the tensor's runs.
 
   Returns:
     The tensor's byte runs, and a builder that assembles the populated shard
@@ -702,16 +915,10 @@ def _plan_sharded_tensor(
   for bounds, devices in index_to_devices.items():
     shard_shape = tuple(stop - start for start, stop in bounds)
     shard_buf, shard_flat_u8 = _allocate_buffer(shard_shape, file_dtype)
-    runs = index_domain_to_byte_runs(
+    offsets, run_length = _byte_run_offsets(
         bounds, global_shape, file_dtype.itemsize, tensor_base
     )
-    # Runs are already sorted by offset; their in-memory destination is the
-    # corresponding prefix of `shard_flat_u8` in the same order.
-    write_offset = 0
-    for off, length in runs:
-      end_byte = write_offset + length
-      reads.append(_Read(off, length, shard_flat_u8[write_offset:end_byte]))
-      write_offset = end_byte
+    reads.append(_Read(offsets, run_length, shard_flat_u8, tag))
     shard_specs.append((shard_buf, devices))
 
   def build() -> jax.Array:
@@ -871,19 +1078,14 @@ class SafetensorsLayout(CheckpointLayout):
   ) -> metadata_types.CheckpointMetadata[AbstractCheckpointable]:
     """Returns the flat checkpoint metadata for the Safetensors checkpoint."""
     del checkpointable_name  # Safetensors is always flat; name is unused.
-    entries = await _read_all_headers(path)
-    stats = await asyncio.gather(
-        *[async_path.async_stat(file_path) for file_path, _, _ in entries]
-    )
+    files = await _read_all_headers(path)
     commit_timestamp_nsecs = (
-        max(int(stat.mtime * 1_000_000_000) for stat in stats)
-        if stats
-        else None
+        max(int(f.mtime * 1_000_000_000) for f in files) if files else None
     )
     item_metadata: dict[str, jax.ShapeDtypeStruct] = {}
     custom_metadata: dict[str, Any] = {}
-    for _, header, _ in entries:
-      for name, info in header.items():
+    for f in files:
+      for name, info in f.header.items():
         if name == "__metadata__":
           if info:
             custom_metadata.update(info)
@@ -955,18 +1157,17 @@ class SafetensorsLayout(CheckpointLayout):
 
   async def _build_file_index(self, path: Path) -> dict[str, _FileEntry]:
     """Maps each tensor name to where to find it (`_FileEntry`)."""
-    entries = await _read_all_headers(path)
-    await asyncio.gather(
-        *[_check_file_length(f, header, ds) for f, header, ds in entries]
-    )
+    files = await _read_all_headers(path)
+    for f in files:
+      _check_file_length(f)
     file_index: dict[str, _FileEntry] = {}
-    for file_path, header, data_start in entries:
-      for name, info in header.items():
+    for f in files:
+      for name, info in f.header.items():
         if name == "__metadata__":
           continue
         if name in file_index:
           raise ValueError(f"Duplicate tensor {name} found in multiple files.")
-        file_index[name] = _FileEntry(file_path, info, data_start)
+        file_index[name] = _FileEntry(f.path, info, f.data_start)
     return file_index
 
   async def _load(
@@ -1028,33 +1229,42 @@ class SafetensorsLayout(CheckpointLayout):
     )
     for name in names:
       entry = file_index[name]
+      tag = len(builds_by_file[entry.path])
       if abstract_state is None:
-        reads, build = _plan_whole_tensor(entry)
+        reads, build = _plan_whole_tensor(entry, tag)
       else:
-        reads, build = _plan_sharded_tensor(entry, abstract_state[name])
+        reads, build = _plan_sharded_tensor(entry, abstract_state[name], tag)
       reads_by_file[entry.path].extend(reads)
       builds_by_file[entry.path].append((name, build))
 
     # Phase 2 (async): every file's chunks in parallel, bounded together by
     # the shared limiter. The chunk reads fill the pre-allocated buffers in
-    # place. As soon as one file completes, its tensors are assembled --
-    # overlapping host-to-device transfer with the remaining reads -- and
-    # their host buffers are released.
+    # place. Each tensor is assembled as soon as its own bytes are in, so
+    # host-to-device transfer overlaps the file's remaining reads. Assembly
+    # stays on this thread: `device_put` only starts the transfer, and moving
+    # it to the read threads' pool made loads slower.
     arrays: dict[str, Any] = {}
 
     async def load_file(file_path: Path) -> _ReadStats:
-      stats = await _read_file(
-          file_path,
-          reads_by_file[file_path],
-          byte_budget,
-          opts.max_over_read_ratio,
-          chunk_bytes,
-      )
-      # Drop the read plan so each shard's host memory can be released as
-      # `build()` moves it on-device.
-      del reads_by_file[file_path]
-      for name, build in builds_by_file[file_path]:
+      builds = builds_by_file.pop(file_path)
+
+      async def assemble(tag: int) -> None:
+        name, build = builds[tag]
         arrays[name] = build()
+
+      reads = reads_by_file.pop(file_path)
+      without_reads = set(range(len(builds))) - {r.tag for r in reads}
+      stats, *_ = await asyncio.gather(
+          _read_file(
+              file_path,
+              reads,
+              byte_budget,
+              opts.max_over_read_ratio,
+              chunk_bytes,
+              on_ready=assemble,
+          ),
+          *map(assemble, without_reads),
+      )
       return stats
 
     stats = await asyncio.gather(*map(load_file, list(reads_by_file)))
