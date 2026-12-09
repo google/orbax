@@ -493,6 +493,7 @@ class _Read(NamedTuple):
   offset: int  # Absolute byte offset of the run in the file.
   length: int  # Length of the run in bytes.
   dst: np.ndarray  # Flat `uint8` destination view, `length` bytes long.
+  tag: int = 0  # Which tensor of the file the run belongs to.
 
 
 class _ChunkWrite(NamedTuple):
@@ -501,6 +502,7 @@ class _ChunkWrite(NamedTuple):
   dst: np.ndarray  # Flat `uint8` destination view, sliced to the copy length.
   start: int  # Chunk-local start of the source bytes.
   stop: int  # Chunk-local end of the source bytes.
+  tag: int = 0  # The `_Read.tag` of the run the bytes belong to.
 
 
 class _ChunkRead(NamedTuple):
@@ -574,6 +576,7 @@ def _plan_chunk_reads(
                   dst=r.dst[lo - r.offset : hi - r.offset],
                   start=lo - chunk_start,
                   stop=hi - chunk_start,
+                  tag=r.tag,
               )
           )
       chunks.append(
@@ -674,6 +677,7 @@ async def _read_file(
     byte_budget: limits.LimitInFlightBytes,
     max_over_read_ratio: float | None,
     chunk_bytes: int,
+    on_ready: Callable[[int], Awaitable[None]] | None = None,
 ) -> _ReadStats:
   """Serves all of one file's byte runs with concurrent ranged reads.
 
@@ -684,6 +688,8 @@ async def _read_file(
     max_over_read_ratio: Upper bound on `block_size / needed_bytes` per block.
       `None` picks the ratio from this file's runs (`_auto_over_read_ratio`).
     chunk_bytes: Maximum size of one ranged read.
+    on_ready: Awaited once per distinct `_Read.tag`, as soon as every run with
+      that tag has its bytes, while the file's other chunks keep reading.
 
   Returns:
     The file's read accounting.
@@ -691,7 +697,24 @@ async def _read_file(
   if not reads:
     return _ReadStats(needed_bytes=0, read_bytes=0, num_reads=0, num_gets=0)
   chunks, stats = _plan_chunk_reads(reads, max_over_read_ratio, chunk_bytes)
-  await asyncio.gather(*[_read_chunk(path, c, byte_budget) for c in chunks])
+  pending = collections.Counter(
+      tag for c in chunks for tag in {w.tag for w in c.writes}
+  )
+
+  async def read(chunk: _ChunkRead) -> None:
+    await _read_chunk(path, chunk, byte_budget)
+    if on_ready is None:
+      return
+    for tag in {w.tag for w in chunk.writes}:
+      pending[tag] -= 1
+      if not pending[tag]:
+        await on_ready(tag)
+
+  # Tags whose runs are all empty have no chunk to wait for.
+  ready_now = []
+  if on_ready is not None:
+    ready_now = [on_ready(t) for t in {r.tag for r in reads} - pending.keys()]
+  await asyncio.gather(*map(read, chunks), *ready_now)
   return stats
 
 
@@ -719,7 +742,7 @@ def _allocate_buffer(
 
 
 def _plan_whole_tensor(
-    entry: _FileEntry,
+    entry: _FileEntry, tag: int = 0
 ) -> tuple[list[_Read], Callable[[], np.ndarray]]:
   """Plans one full-tensor read into a host array.
 
@@ -730,6 +753,7 @@ def _plan_whole_tensor(
 
   Args:
     entry: The file entry describing the tensor's location and header info.
+    tag: The `_Read.tag` of the tensor's runs.
 
   Returns:
     The tensor's byte runs, and a builder that returns the materialised
@@ -739,12 +763,14 @@ def _plan_whole_tensor(
   dtype = np.dtype(dtype)
   begin, end = entry.info["data_offsets"]
   buf, flat_u8 = _allocate_buffer(shape, dtype)
-  return [_Read(entry.data_start + begin, end - begin, flat_u8)], lambda: buf
+  read = _Read(entry.data_start + begin, end - begin, flat_u8, tag)
+  return [read], lambda: buf
 
 
 def _plan_sharded_tensor(
     entry: _FileEntry,
     abstract_leaf: Any,
+    tag: int = 0,
 ) -> tuple[list[_Read], Callable[[], jax.Array]]:
   """Plans the shard reads this process's devices need for one tensor.
 
@@ -756,6 +782,7 @@ def _plan_sharded_tensor(
   Args:
     entry: The file entry describing the tensor's location and header info.
     abstract_leaf: The abstract array (shape, dtype, sharding) to build.
+    tag: The `_Read.tag` of the tensor's runs.
 
   Returns:
     The tensor's byte runs, and a builder that assembles the populated shard
@@ -798,7 +825,9 @@ def _plan_sharded_tensor(
     write_offset = 0
     for off, length in runs:
       end_byte = write_offset + length
-      reads.append(_Read(off, length, shard_flat_u8[write_offset:end_byte]))
+      reads.append(
+          _Read(off, length, shard_flat_u8[write_offset:end_byte], tag)
+      )
       write_offset = end_byte
     shard_specs.append((shard_buf, devices))
 
@@ -1110,33 +1139,42 @@ class SafetensorsLayout(CheckpointLayout):
     )
     for name in names:
       entry = file_index[name]
+      tag = len(builds_by_file[entry.path])
       if abstract_state is None:
-        reads, build = _plan_whole_tensor(entry)
+        reads, build = _plan_whole_tensor(entry, tag)
       else:
-        reads, build = _plan_sharded_tensor(entry, abstract_state[name])
+        reads, build = _plan_sharded_tensor(entry, abstract_state[name], tag)
       reads_by_file[entry.path].extend(reads)
       builds_by_file[entry.path].append((name, build))
 
     # Phase 2 (async): every file's chunks in parallel, bounded together by
     # the shared limiter. The chunk reads fill the pre-allocated buffers in
-    # place. As soon as one file completes, its tensors are assembled --
-    # overlapping host-to-device transfer with the remaining reads -- and
-    # their host buffers are released.
+    # place. Each tensor is assembled as soon as its own bytes are in, so
+    # host-to-device transfer overlaps the file's remaining reads. Assembly
+    # stays on this thread: `device_put` only starts the transfer, and moving
+    # it to the read threads' pool made loads slower.
     arrays: dict[str, Any] = {}
 
     async def load_file(file_path: Path) -> _ReadStats:
-      stats = await _read_file(
-          file_path,
-          reads_by_file[file_path],
-          byte_budget,
-          opts.max_over_read_ratio,
-          chunk_bytes,
-      )
-      # Drop the read plan so each shard's host memory can be released as
-      # `build()` moves it on-device.
-      del reads_by_file[file_path]
-      for name, build in builds_by_file[file_path]:
+      builds = builds_by_file.pop(file_path)
+
+      async def assemble(tag: int) -> None:
+        name, build = builds[tag]
         arrays[name] = build()
+
+      reads = reads_by_file.pop(file_path)
+      without_reads = set(range(len(builds))) - {r.tag for r in reads}
+      stats, *_ = await asyncio.gather(
+          _read_file(
+              file_path,
+              reads,
+              byte_budget,
+              opts.max_over_read_ratio,
+              chunk_bytes,
+              on_ready=assemble,
+          ),
+          *map(assemble, without_reads),
+      )
       return stats
 
     stats = await asyncio.gather(*map(load_file, list(reads_by_file)))

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import unittest
 from unittest import mock
 
@@ -627,14 +628,14 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
     self.payload = bytes(range(256)) * 16  # 4 KB of varied bytes
     self.file_path.write_bytes(self.payload)
 
-  async def _run(self, ratio, chunk_bytes, offsets, lengths):
+  async def _run(self, ratio, chunk_bytes, offsets, lengths, on_ready=None):
     """Reads `(offset, length)` runs; returns the bytes each received."""
     # +1 mirrors `_load`: LimitInFlightBytes reserves strictly fewer than its
     # max, so the largest reservable chunk is `chunk_bytes`.
     budget = limits.LimitInFlightBytes(chunk_bytes + 1)
     reads = [
-        safetensors_layout._Read(o, l, np.zeros(l, dtype=np.uint8))
-        for o, l in zip(offsets, lengths)
+        safetensors_layout._Read(o, l, np.zeros(l, dtype=np.uint8), tag)
+        for tag, (o, l) in enumerate(zip(offsets, lengths))
     ]
     await safetensors_layout._read_file(
         self.file_path,
@@ -642,6 +643,7 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
         budget,
         max_over_read_ratio=ratio,
         chunk_bytes=chunk_bytes,
+        on_ready=on_ready,
     )
     return [r.dst.tobytes() for r in reads]
 
@@ -677,6 +679,30 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
     # quarter of the run.
     received = await self._run(1.0, 16, [0], [64])
     self.assertEqual(received[0], self.payload[:64])
+
+  async def test_each_tensor_is_ready_while_its_file_still_reads(self):
+    first_ready = asyncio.Event()
+    read_chunk = safetensors_layout._read_chunk
+
+    async def second_chunk_waits(path, chunk, byte_budget):
+      if chunk.offset:
+        await asyncio.wait_for(first_ready.wait(), timeout=10)
+      await read_chunk(path, chunk, byte_budget)
+
+    ready = []
+
+    async def on_ready(tag):
+      ready.append(tag)
+      if tag == 0:
+        first_ready.set()
+
+    with mock.patch.object(
+        safetensors_layout, '_read_chunk', side_effect=second_chunk_waits
+    ):
+      received = await self._run(1.0, 64, [0, 64, 128], [64, 64, 0], on_ready)
+    self.assertCountEqual(ready, [0, 1, 2])
+    self.assertLess(ready.index(0), ready.index(1))
+    self.assertEqual(received[1], self.payload[64:128])
 
   async def test_read_file_returns_read_stats(self):
     # 4 dense 16-byte runs coalesce into one 64-byte block (ratio 1.0); the
