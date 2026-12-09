@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import copy
 import dataclasses
 import enum
+import functools
 import json
 import math
 import os
@@ -53,6 +54,41 @@ OcdbtProcessSpec: TypeAlias = ocdbt_process_spec_lib.OcdbtProcessSpec
 
 FILE_DRIVER = 'file'
 DEFAULT_DRIVER = FILE_DRIVER
+
+
+@functools.cache
+def _is_kvstore_driver_registered(driver: str) -> bool:
+  """Returns whether TensorStore has the KvStore driver `driver`."""
+  try:
+    ts.KvStore.Spec({'driver': driver, 'path': '/'})
+  except ValueError:
+    return False
+  return True
+
+
+def _local_driver() -> str:
+  """Returns the KvStore driver for local (non-GCS) paths.
+
+  `DEFAULT_DRIVER`, or `FILE_DRIVER` if TensorStore doesn't have a driver
+  registered under that name. Checked on first use rather than at import time.
+  """
+  if DEFAULT_DRIVER != FILE_DRIVER and not _is_kvstore_driver_registered(
+      DEFAULT_DRIVER
+  ):
+    _warn_local_driver_fallback(DEFAULT_DRIVER)
+    return FILE_DRIVER
+  return DEFAULT_DRIVER
+
+
+@functools.cache
+def _warn_local_driver_fallback(driver: str) -> None:
+  logging.warning(
+      'TensorStore has no %r KvStore driver; using the %r driver for local'
+      ' paths.',
+      driver,
+      FILE_DRIVER,
+  )
+
 
 PROCESS_SUBDIR_PREFIX = ocdbt_process_spec_lib.PROCESS_PREFIX
 REPLICA_SUBDIR_SUFFIX = ocdbt_process_spec_lib.REPLICA_SUFFIX
@@ -331,7 +367,7 @@ def _override_ocdbt_kvspec_parameters_for_temporary_metadata(
   value_prefix = current_parameters.value_prefix_override
   base_layer_prefix = current_parameters.base_layer_prefix
 
-  base_tmp_dir_spec = f'{DEFAULT_DRIVER}://{temporary_metadata_context.path}/'
+  base_tmp_dir_spec = f'{_local_driver()}://{temporary_metadata_context.path}/'
   temporary_metadata_layers = [{
       'prefix': _OCDBT_TMP_METADATA_PREFIX,
       'base': base_tmp_dir_spec,
@@ -457,7 +493,7 @@ def _build_ocdbt_kvstore_tspec(
     )
   else:
     base_driver_spec = {
-        'driver': DEFAULT_DRIVER,
+        'driver': _local_driver(),
         # Explicit slash required for kvstack but is no-op otherwise.
         'path': f'{directory}/',
     }
@@ -591,7 +627,7 @@ def _build_non_ocdbt_kvstore_tspec(
   if is_gcs_path:
     kv_spec = gcs_utils.get_kvstore_for_gcs(path)
   else:
-    kv_spec = {'driver': DEFAULT_DRIVER, 'path': path}
+    kv_spec = {'driver': _local_driver(), 'path': path}
 
   return kv_spec
 

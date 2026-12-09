@@ -143,6 +143,13 @@ class _LocalColocatedDispatcher(
   """ColocatedPythonDispatcher that runs dispatched functions in-process."""
 
 
+class _StagingColocatedDispatcher(_LocalColocatedDispatcher):
+  """In-process dispatcher that stages arrays as colocated Python does."""
+
+  def device_to_host(self, arrays: Any) -> Any:
+    return dispatchers.ColocatedPythonDispatcher.device_to_host(self, arrays)
+
+
 def _param_info(
     name: str, directory: epath.Path, **kwargs: Any
 ) -> types.ParamInfo:
@@ -581,6 +588,45 @@ class DispatcherRestoreBatchingTest(
       self.assertTrue(jax.dtypes.issubdtype(r.dtype, jax.dtypes.prng_key))
     test_utils.assert_tree_equal(self, keys, list(restored))
 
+  @parameterized.parameters('threefry2x32', 'rbg')
+  async def test_dispatcher_restore_prng_key_without_global_shape(
+      self, key_impl
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    keys = [
+        jax.device_put(
+            jax.random.key(0, impl=key_impl),
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+        ),
+        jax.device_put(
+            jax.random.split(jax.random.key(1, impl=key_impl), _ARRAY_SIZE),
+            jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x')),
+        ),
+    ]
+    infos = self._infos(['scalar', 'sharded'])
+    metadata_store = array_metadata_store_lib.Store()
+    save_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=metadata_store
+    )
+    for f in await save_handler.serialize(keys, infos):
+      f.result()
+
+    dispatcher = _LocalDispatcher()
+    handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=metadata_store, dispatcher=dispatcher
+    )
+    restore_args = [
+        ArrayRestoreArgs(sharding=k.sharding, dtype=k.dtype) for k in keys
+    ]
+    restored = await handler.deserialize(infos, restore_args)
+
+    [call] = dispatcher.calls_to('_sync_deserialize_arrays')
+    self.assertEqual(
+        [(s.shape, s.dtype, s.sharding) for s in call.result_specs],
+        [(k.shape, k.dtype, k.sharding) for k in keys],
+    )
+    test_utils.assert_tree_equal(self, keys, list(restored))
+
   @parameterized.named_parameters(
       dict(
           testcase_name='colocated_pinned_host_without_limit',
@@ -883,6 +929,40 @@ class _Worker1ColocatedDispatcher(_LocalColocatedDispatcher):
       _WORKER_IDENTITY.process_index = previous
 
 
+def _worker_of(device: jax.Device) -> int:
+  """Returns the worker of `device` under `_PerWorkerColocatedDispatcher`."""
+  return device.id // 2
+
+
+class _PerWorkerColocatedDispatcher(_LocalColocatedDispatcher):
+  """Runs dispatched functions as each worker that holds the input arrays.
+
+  Devices `2 * i` and `2 * i + 1` belong to worker process `i`. As with
+  `_Worker1ColocatedDispatcher`, only threads running dispatched work see the
+  process index of a worker.
+  """
+
+  def dispatch(self, func, *, input_arrays=None, result_specs=None, **kwargs):
+    worker_ids = set()
+    for array in jax.tree.leaves(input_arrays):
+      worker_ids.update(_worker_of(d) for d in array.sharding.device_set)
+    previous = _WORKER_IDENTITY.process_index
+    result = None
+    try:
+      # Without input arrays, runs once as the caller.
+      for worker_id in sorted(worker_ids) or [previous]:
+        _WORKER_IDENTITY.process_index = worker_id
+        result = super().dispatch(
+            func,
+            input_arrays=input_arrays,
+            result_specs=result_specs,
+            **kwargs,
+        )
+    finally:
+      _WORKER_IDENTITY.process_index = previous
+    return result
+
+
 class WorkerPrimaryHostTest(
     parameterized.TestCase, unittest.IsolatedAsyncioTestCase
 ):
@@ -1146,6 +1226,323 @@ class WorkerPrimaryHostTest(
         [store, store],
     )
     self.assertTrue((self.directory / 'array_metadatas' / 'process_0').exists())
+
+  @parameterized.named_parameters(
+      # Worker 0 is among the workers of the first replica (0 and 1), but not
+      # among those of the second (2 and 3).
+      dict(
+          testcase_name='worker_0_present',
+          mesh_device_ids=[[0, 1, 2, 3], [4, 5, 6, 7]],
+          num_arrays=2,
+          expected_primary_hosts=[0, 2],
+          expected_array_metadata_file='process_0',
+      ),
+      # Worker 0 holds none of the devices: worker 2 holds the first replica
+      # and worker 3 the second.
+      dict(
+          testcase_name='worker_0_absent',
+          mesh_device_ids=[[4, 5], [6, 7]],
+          num_arrays=2,
+          expected_primary_hosts=[2, 3],
+          expected_array_metadata_file='process_2',
+      ),
+      # The only array is saved by the first replica, which worker 3 holds.
+      # Worker 2 saves nothing, but is the worker primary host of the save:
+      # it is the lowest worker that holds devices of the array being saved.
+      dict(
+          testcase_name='worker_primary_host_of_save_saves_nothing',
+          mesh_device_ids=[[6, 7], [4, 5]],
+          num_arrays=1,
+          expected_primary_hosts=[3],
+          expected_array_metadata_file='process_2',
+      ),
+  )
+  def test_balanced_pytree_save_elects_worker_primary_host_per_replica(
+      self,
+      mesh_device_ids,
+      num_arrays,
+      expected_primary_hosts,
+      expected_array_metadata_file,
+  ):
+    self.enter_context(
+        mock.patch.object(
+            worker_memory_utils,
+            '_device_to_worker_ids',
+            lambda _, devices: {d.id: _worker_of(d) for d in devices},
+        )
+    )
+    sharding = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(
+            np.asarray(jax.devices())[np.asarray(mesh_device_ids)],
+            ('replica', 'data'),
+        ),
+        jax.sharding.PartitionSpec(None, 'data'),
+    )
+    tree = {
+        f'a{i}': jax.device_put(
+            np.arange(32, dtype=np.float32).reshape((4, 8)) + i, sharding
+        )
+        for i in range(num_arrays)
+    }
+    dispatcher = _PerWorkerColocatedDispatcher()
+    registry = type_handler_registry.create_type_handler_registry((
+        jax.Array,
+        jax_array_handlers.ArrayHandler(
+            dispatcher=dispatcher,
+            use_replica_parallel=False,
+            balance_arrays_across_replicas=True,
+            array_metadata_store=array_metadata_store_lib.Store(),
+        ),
+    ))
+    handler = pytree_checkpoint_handler.PyTreeCheckpointHandler(
+        use_ocdbt=False, type_handler_registry=registry
+    )
+    self.addCleanup(handler.close)
+
+    handler.save(
+        self.directory, args=pytree_checkpoint_handler.PyTreeSaveArgs(tree)
+    )
+    handler.finalize(self.directory)
+
+    # Each array is saved whole by the workers of one replica, one of which
+    # creates it as the worker primary host of that dispatch.
+    primary_hosts = {
+        call.func_kwargs['infos'][0].name: call.func_kwargs['primary_host']
+        for call in dispatcher.calls_to('_worker_serialize_arrays')
+    }
+    self.assertEqual(sorted(primary_hosts.values()), expected_primary_hosts)
+    # The controller writes the ArrayMetadata of all arrays where the
+    # MetadataManager reads it: under the worker primary host of the save.
+    self.assertEqual(
+        sorted(p.name for p in (self.directory / 'array_metadatas').iterdir()),
+        [expected_array_metadata_file],
+    )
+    self.assertTrue((self.directory / '_METADATA').exists())
+    restore_args = jax.tree.map(
+        lambda a: ArrayRestoreArgs(
+            sharding=a.sharding, global_shape=a.shape, dtype=a.dtype
+        ),
+        tree,
+    )
+    restored = handler.restore(
+        self.directory,
+        args=pytree_checkpoint_handler.PyTreeRestoreArgs(
+            item=tree, restore_args=restore_args
+        ),
+    )
+    test_utils.assert_tree_equal(self, tree, restored)
+
+
+class ControllerArrayMetadataTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  @parameterized.named_parameters(
+      # Colocated Python hands arrays to workers in default memory, where the
+      # shards of `pinned` are safe to slice across the 2 replicas.
+      dict(
+          testcase_name='colocated',
+          dispatcher_cls=_StagingColocatedDispatcher,
+          expected_pinned_write_shape=(8, 4),
+      ),
+      # Workers that receive `pinned` in `pinned_host` memory save whole shards.
+      dict(
+          testcase_name='memory_kind_preserving',
+          dispatcher_cls=_LocalDispatcher,
+          expected_pinned_write_shape=(16, 4),
+      ),
+  )
+  async def test_write_shape_matches_chunks_of_small_pinned_host_array(
+      self, dispatcher_cls, expected_pinned_write_shape
+  ):
+    if jax.device_count() < 8:
+      self.skipTest('Requires at least 8 devices.')
+    sharding = jax.sharding.NamedSharding(
+        jax.sharding.Mesh(
+            np.asarray(jax.devices()[:8]).reshape((2, 4)), ('replica', 'data')
+        ),
+        jax.sharding.PartitionSpec(None, 'data'),
+    )
+    # Shards of shape (3, 3) cannot be split across the 2 replicas, so `whole`
+    # is restricted to one replica on device, which makes the controller write
+    # the `ArrayMetadata` of both arrays.
+    whole = jax.device_put(
+        np.arange(36, dtype=np.float32).reshape((3, 12)), sharding
+    )
+    # Shards of shape (16, 4) are too small to slice in `pinned_host` memory.
+    pinned = jax.device_put(
+        np.arange(256, dtype=np.float32).reshape((16, 16)),
+        sharding.with_memory_kind('pinned_host'),
+    )
+    infos = [
+        _param_info('whole', self.directory),
+        _param_info('pinned', self.directory),
+    ]
+    store = array_metadata_store_lib.Store()
+    dispatcher = dispatcher_cls()
+    handler = jax_array_handlers.ArrayHandler(
+        dispatcher=dispatcher,
+        use_replica_parallel=True,
+        balance_arrays_across_replicas=True,
+        array_metadata_store=store,
+    )
+
+    futures = await handler.serialize([whole, pinned], infos)
+    for f in futures:
+      f.result()
+
+    for call in dispatcher.calls_to('_worker_serialize_arrays'):
+      self.assertIsNone(call.func_kwargs['array_metadata_store'])
+    array_metadatas = await store.read(self.directory, process_index=0)
+    assert isinstance(array_metadatas, list)
+    self.assertEqual(
+        [(m.param_name, m.write_shape) for m in array_metadatas],
+        [('whole', (3, 3)), ('pinned', expected_pinned_write_shape)],
+    )
+    # The chunks that the workers wrote have the shapes that the controller
+    # recorded.
+    written_chunk_shapes = []
+    for metadata in await handler.metadata(infos):
+      assert metadata.storage is not None
+      written_chunk_shapes.append(metadata.storage.chunk_shape)
+    self.assertEqual(
+        written_chunk_shapes, [m.chunk_shape for m in array_metadatas]
+    )
+    restored = await handler.deserialize(infos, _restore_args([whole, pinned]))
+    test_utils.assert_tree_equal(self, [whole, pinned], list(restored))
+
+
+class _RecordingPriorityCallback(types.DefaultSerializationStatusCallback):
+  """Returns configured priorities per array name and records events."""
+
+  def __init__(self, priorities: dict[str, types.TransferPriority | None]):
+    self._priorities = priorities
+    self._lock = threading.Lock()
+    self.events: list[tuple[str, str]] = []
+
+  def key_priority(self, keypath: Any) -> types.TransferPriority | None:
+    return self._priorities[keypath[-1].key]
+
+  def on_transfer_end(self, keypath: Any) -> None:
+    with self._lock:
+      self.events.append(('transfer_end', keypath[-1].key))
+
+  def on_write_end(self, keypath: Any) -> None:
+    with self._lock:
+      self.events.append(('write_end', keypath[-1].key))
+
+
+_SYNC = types.TransferPriority.SYNCHRONOUS
+_ASYNC_PRIORITIZED = types.TransferPriority.ASYNCHRONOUS_PRIORITIZED
+_DEPRIORITIZED = types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED
+
+
+class KeyPriorityTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _infos(
+      self, names: Sequence[str], *, arrays_per_batch: int | None
+  ) -> list[types.ParamInfo]:
+    limiter = (
+        None
+        if arrays_per_batch is None
+        else limits.get_byte_limiter(arrays_per_batch * _ARRAY_BYTES)
+    )
+    return [
+        _param_info(name, self.directory, device_host_byte_limiter=limiter)
+        for name in names
+    ]
+
+  @parameterized.named_parameters(
+      dict(testcase_name='abstain', priority=None),
+      dict(testcase_name='synchronous', priority=_SYNC),
+      dict(testcase_name='prioritized', priority=_ASYNC_PRIORITIZED),
+      dict(testcase_name='deprioritized', priority=_DEPRIORITIZED),
+  )
+  def test_validate_returns_valid_priority(self, priority):
+    self.assertIs(types.validate_transfer_priority(priority), priority)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unknown', priority=types.TransferPriority.UNKNOWN),
+      dict(testcase_name='tuple', priority=(_ASYNC_PRIORITIZED, 0)),
+      dict(testcase_name='int', priority=1),
+      dict(testcase_name='str', priority='SYNCHRONOUS'),
+  )
+  def test_validate_rejects_invalid_priority(self, priority):
+    with self.assertRaises(ValueError):
+      types.validate_transfer_priority(priority)
+
+  async def test_abstained_key_is_transferred_synchronously(self):
+    callback = _RecordingPriorityCallback({
+        'opt': _DEPRIORITIZED,
+        'params': _ASYNC_PRIORITIZED,
+        'step': _SYNC,
+        'rng': None,
+    })
+    handler = jax_array_handlers.ArrayHandler(callback=callback)
+    names = ['opt', 'params', 'step', 'rng']
+
+    futures = await handler.serialize(
+        _sharded_arrays(len(names)), self._infos(names, arrays_per_batch=1)
+    )
+    for f in futures:
+      f.result()
+
+    # `rng` joins the SYNCHRONOUS arrays, which keep their input order.
+    self.assertEqual(
+        [name for event, name in callback.events if event == 'transfer_end'],
+        ['step', 'rng', 'params', 'opt'],
+    )
+
+  async def test_abstained_key_is_dispatched_with_synchronous_arrays(self):
+    dispatcher = _LocalDispatcher()
+    callback = _RecordingPriorityCallback({
+        'opt': _DEPRIORITIZED,
+        'params': _ASYNC_PRIORITIZED,
+        'step': _SYNC,
+        'rng': None,
+    })
+    handler = jax_array_handlers.ArrayHandler(
+        dispatcher=dispatcher, callback=callback
+    )
+
+    futures = await handler.serialize(
+        _sharded_arrays(4),
+        self._infos(['opt', 'params', 'step', 'rng'], arrays_per_batch=1),
+    )
+    for f in futures:
+      f.result()
+
+    self.assertEqual(
+        dispatcher.batches('_worker_serialize_arrays'),
+        [['step', 'rng'], ['params'], ['opt']],
+    )
+
+  async def test_without_limit_key_priority_is_not_consulted(self):
+    callback = _RecordingPriorityCallback({'a': _DEPRIORITIZED, 'b': _SYNC})
+    handler = jax_array_handlers.ArrayHandler(callback=callback)
+
+    futures = await handler.serialize(
+        _sharded_arrays(2), self._infos(['a', 'b'], arrays_per_batch=None)
+    )
+    for f in futures:
+      f.result()
+
+    self.assertEqual(
+        [name for event, name in callback.events if event == 'transfer_end'],
+        ['a', 'b'],
+    )
 
 
 if __name__ == '__main__':

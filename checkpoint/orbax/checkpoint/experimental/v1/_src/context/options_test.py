@@ -95,7 +95,7 @@ class FileOptionsTest(parameterized.TestCase):
     """Removal runs off MainThread only when deferral is enabled."""
     directory = epath.Path(self.create_tempdir().full_path) / 'ckpt'
     pytree = {'a': jnp.ones((2,))}
-    saving.save(str(directory), pytree)  # pyrefly: ignore[bad-argument-type]
+    saving.save(str(directory), pytree)
     self.assertTrue(directory.exists())
 
     events: list[tuple[str, str, str]] = []
@@ -109,7 +109,7 @@ class FileOptionsTest(parameterized.TestCase):
     ):
       response = saving.save_async(
           str(directory),
-          {'a': jnp.ones((2,)) * 2},  # pyrefly: ignore[bad-argument-type]
+          {'a': jnp.ones((2,)) * 2},
           overwrite=True,
       )
       response.result()
@@ -167,7 +167,7 @@ class MemoryOptionsTest(parameterized.TestCase):
 
         # save will eventually call BasePyTreeCheckpointHandler
         try:
-          saving.save('/tmp/test', pytree)  # pyrefly: ignore[bad-argument-type]
+          saving.save('/tmp/test', pytree)
         except Exception:  # pylint: disable=broad-except
           # We might get some errors because we mocked too much,
           # but we check if mock_handler_class was called.
@@ -409,10 +409,10 @@ class MemoryOptionsTest(parameterized.TestCase):
         limits, 'get_byte_limiter', wraps=limits.get_byte_limiter
     ) as spy_limiter:
       with ctx:
-        partial_saving.save(path, {'a': jnp.ones((2,))})  # pyrefly: ignore[bad-argument-type]
+        partial_saving.save(path, {'a': jnp.ones((2,))})
         # error = 200 - 100 = 100 -> 10 + 0.4 * 100 = 50 GiB
         spy_limiter.assert_any_call(50 * 1024**3)
-        partial_saving.save(path, {'b': jnp.ones((2,))})  # pyrefly: ignore[bad-argument-type]
+        partial_saving.save(path, {'b': jnp.ones((2,))})
         # 50 + 40 = 90 GiB, clamped to the 80 GiB maximum.
         spy_limiter.assert_any_call(80 * 1024**3)
 

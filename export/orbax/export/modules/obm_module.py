@@ -204,9 +204,9 @@ class ObmModule(orbax_module_base.OrbaxModuleBase):
         mapping, this can also be a mapping from method keys to
         `Jax2ObmOptions`. When it is a mapping, all options must be shared
         across different apply functions, except for `enable_auto_layout`,
-        `native_serialization_disabled_checks` and
-        `native_serialization_platforms`. Each method is lowered for its own
-        platforms, and gets the XLA compile options of those platforms.
+        `native_serialization_disabled_checks`, `native_serialization_platforms`
+        and `upper_bound_inputs`. Each method is lowered for its own platforms,
+        and gets the XLA compile options of those platforms.
       jax2obm_kwargs: DEPRECATED. Use `jax2obm_options` instead. A dictionary of
         kwargs to pass to the jax2obm conversion library. Accepted arguments to
         jax2obm_kwargs are 'native_serialization_platforms', 'weights_name',

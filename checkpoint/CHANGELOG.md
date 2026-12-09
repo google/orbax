@@ -9,12 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SerializationStatusCallback.key_priority` may now return `None` to abstain
+  from assigning a priority; the parameter is then transferred with
+  `TransferPriority.SYNCHRONOUS`.
 - `ContinuousCheckpointingPolicy(deferral_save_time_percentile=...)` opts in to
   deferring opportunistic saves before each `target_interval_steps` step when
   the time left is within that percentile of recent save durations (e.g. `0.9`).
   Deferral starts once 3 saves have completed. Off by default.
 - #v1 Add `find_latest` in `orbax.checkpoint.v1.path.step` to find the latest
   committed checkpoint step metadata without initializing a `Checkpointer`.
+- Added `CompressionPreset` (`NONE`, `ZSTD`) to `orbax.checkpoint.options`,
+  and added `compression` options to `PyTreeCheckpointHandler` and
+  `PyTreeCheckpointer` (deprecating `use_compression: bool`).
+- `ReplicatorCheckpointManager.all_steps()` works with colocated Python
+  (`use_colocated_python=True`) instead of raising `NotImplementedError`. It
+  returns the steps present on every worker, from at most each worker's latest
+  128 (`MAX_TRACKED_STEPS`). `read=True` still raises in that mode, as
+  `reload()` does.
 
 ### Changed
 
@@ -28,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checkpoints written with compression still restore.
 - Fix for typed PRNG key handling in replica broadcasts during emergency
   checkpoint recovery.
+- `ArrayHandler(..., balance_arrays_across_replicas=True)` now caps whole-array
+  balancing to `max_replicas_for_replica_parallel` when specified, and when a
+  `Dispatcher` (such as `ColocatedPythonDispatcher`) is configured, selects each
+  array's assigned replica shards on device before host transfer (avoiding
+  redundant D2H copies on unselected replicas). On Pathways, upgrade Orbax in
+  the workload and `colocated-python-sidecar` images together before enabling
+  `balance_arrays_across_replicas=True`.
 
 ## [0.12.13] - 2026-11-30
 

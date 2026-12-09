@@ -14,6 +14,7 @@
 
 import asyncio
 import time
+import typing
 from unittest import mock
 
 from absl.testing import absltest
@@ -24,6 +25,7 @@ from jax import sharding
 import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import test_utils
+from orbax.checkpoint._src.logging import monitoring
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
@@ -64,7 +66,7 @@ class LayoutLoadingTest(parameterized.TestCase):
         'b': np.array([0, 1, 0.2], dtype=np.float32),
     }
     np_save_file(self.object_to_save, self.safetensors_path)
-    saving.save(self.orbax_pytree_path, self.object_to_save)  # pyrefly: ignore[bad-argument-type]
+    saving.save(self.orbax_pytree_path, self.object_to_save)
 
     # Create a mock Orbax checkpoint checkpointables
     self.checkpointables_to_save = {
@@ -144,7 +146,7 @@ class LayoutLoadingTest(parameterized.TestCase):
         path=self.orbax_pytree_path, metadata=abstract_pytree
     )
 
-    loaded = loading.load(self.orbax_pytree_path, abstract_state=metadata)  # pyrefly: ignore[bad-argument-type]
+    loaded = loading.load(self.orbax_pytree_path, abstract_state=metadata)
     test_utils.assert_tree_equal(self, self.object_to_save, loaded)
 
   def test_load_checkpointables_with_checkpoint_metadata(self):
@@ -159,13 +161,20 @@ class LayoutLoadingTest(parameterized.TestCase):
     test_utils.assert_tree_equal(self, self.checkpointables_to_save, loaded)
 
   @parameterized.parameters(
-      (options_lib.CheckpointLayout.SAFETENSORS,),
-      (options_lib.CheckpointLayout.ORBAX,),
+      (options_lib.CheckpointLayout.SAFETENSORS, False),
+      (options_lib.CheckpointLayout.SAFETENSORS, True),
+      (options_lib.CheckpointLayout.ORBAX, False),
   )
-  def test_load_async(self, layout: options_lib.CheckpointLayout):
+  def test_load_async(
+      self,
+      layout: options_lib.CheckpointLayout,
+      fail_in_finalize: bool,
+  ):
     original_finalize_load = loading._LoadPyTreeResponse._finalize_load
 
     async def sleep_and_load(*args, **kwargs):
+      if fail_in_finalize:
+        raise RuntimeError('boom')
       await asyncio.sleep(2)
       return await original_finalize_load(*args, **kwargs)
 
@@ -183,21 +192,56 @@ class LayoutLoadingTest(parameterized.TestCase):
     else:
       directory = self.orbax_pytree_path
 
+    mock_record = self.enter_context(
+        mock.patch.object(monitoring, 'record_operation', autospec=True)
+    )
     ctx = context_lib.Context()
     ctx.checkpoint_layout = layout
     with ctx:
       if layout != options_lib.CheckpointLayout.SAFETENSORS:
         with self.assertRaises(NotImplementedError):
           loading.load_async(directory)
+        self._assert_load_telemetry(
+            mock_record, monitoring.OperationStatus.STATUS_FAILURE
+        )
         return
 
       start = time.time()
       response = loading.load_async(directory)
 
+    if fail_in_finalize:
+      with self.assertRaisesRegex(RuntimeError, 'boom'):
+        response.result()
+      self._assert_load_telemetry(
+          mock_record, monitoring.OperationStatus.STATUS_FAILURE
+      )
+      return
+
     self.assertLess(time.time() - start, 1)
     loaded = response.result()
     self.assertGreater(time.time() - start, 2)
     test_utils.assert_tree_equal(self, pytree, loaded)
+    self._assert_load_telemetry(
+        mock_record, monitoring.OperationStatus.STATUS_SUCCESS
+    )
+
+  def _assert_load_telemetry(self, mock_record, expected_status):
+    begin, end = (
+        monitoring.OperationEvent.BEGIN,
+        monitoring.OperationEvent.END,
+    )
+    load_op = monitoring.OperationType.OPERATION_TYPE_LOAD
+    self.assertEqual(
+        [
+            (call.args[0], call.args[2], call.kwargs.get('status'))
+            for call in mock_record.call_args_list
+        ],
+        [(begin, load_op, None), (end, load_op, expected_status)],
+    )
+    self.assertEqual(
+        mock_record.call_args_list[0].args[1],
+        mock_record.call_args_list[1].args[1],
+    )
 
   # TODO(b/431045454): Add tests for abstract_checkpointables.
 
@@ -262,6 +306,34 @@ class LayoutLoadingTest(parameterized.TestCase):
         self, custom_checkpointables['custom_state'], loaded
     )
 
+  def test_load_indexing_and_structured_pytree_typing(self):
+    loaded = loading.load(self.orbax_pytree_path)
+    np.testing.assert_array_equal(loaded['a'], self.object_to_save['a'])
+
+    ctx = context_lib.Context()
+    ctx.checkpoint_layout = options_lib.CheckpointLayout.SAFETENSORS
+    with ctx:
+      async_loaded = loading.load_async(self.safetensors_path).result()
+    np.testing.assert_allclose(async_loaded['b'], self.object_to_save['b'])
+
+    class _StructuredState(typing.NamedTuple):
+      weights: np.ndarray
+      step: int
+
+    state = _StructuredState(
+        weights=np.array([1, 2], dtype=np.int32),
+        step=3,
+    )
+    structured_path = epath.Path(self.test_dir.full_path) / 'structured_state'
+    saving.save(structured_path, state)
+    abstract_state = _StructuredState(
+        weights=np.zeros((2,), dtype=np.int32),
+        step=0,
+    )
+    restored = loading.load(structured_path, abstract_state=abstract_state)
+    np.testing.assert_array_equal(restored.weights, state.weights)
+    self.assertEqual(restored.step, 3)
+
   def test_load_with_abstract_mesh(self):
     # Tests that load works with abstract_state containing an
     # AbstractMesh, similar to the pattern used whent loading NNX models.
@@ -276,7 +348,7 @@ class LayoutLoadingTest(parameterized.TestCase):
 
     data = {'w': np.ones((8, 8), dtype=np.float32)}
     save_path = epath.Path(self.test_dir.full_path) / 'abstract_mesh_checkpoint'
-    saving.save(save_path, data)  # pyrefly: ignore[bad-argument-type]
+    saving.save(save_path, data)
 
     # Construct an AbstractMesh and NamedSharding and an abstract_pytree that
     # uses it, simulating the output of nnx.eval_shape().
@@ -293,13 +365,13 @@ class LayoutLoadingTest(parameterized.TestCase):
     # Load with a concrete mesh context and validate.
     concrete_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('x', 'y'))
     with jax.set_mesh(concrete_mesh):
-      loaded = loading.load(save_path, abstract_state=abstract_pytree)  # pyrefly: ignore[bad-argument-type]
+      loaded = loading.load(save_path, abstract_state=abstract_pytree)
 
     # Convert to numpy for comparison with the original numpy 'data'
     loaded_np = jax.tree.map(np.array, loaded)
     test_utils.assert_tree_equal(self, data, loaded_np)
     # Verify the loaded array has the concrete sharding/devices
-    self.assertEqual(loaded['w'].sharding.mesh, concrete_mesh)  # pyrefly: ignore[bad-index]
+    self.assertEqual(loaded['w'].sharding.mesh, concrete_mesh)
 
 
 if __name__ == '__main__':

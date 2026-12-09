@@ -24,6 +24,7 @@ from typing import Optional, Sequence
 from absl import logging
 import jax
 import numpy as np
+from orbax.checkpoint._src import sharding_utils
 from orbax.checkpoint._src.arrays import fragments
 from orbax.checkpoint._src.arrays import numpy_utils
 from orbax.checkpoint._src.arrays import types
@@ -210,11 +211,26 @@ def _sharding_num_replicas(
 
 
 def calculate_replica_parallel_axis_and_local_shape(
-    arr: jax.Array, max_replicas_for_replica_parallel: Optional[int]
+    arr: jax.Array,
+    max_replicas_for_replica_parallel: Optional[int],
+    sharding: Optional[jax.sharding.Sharding] = None,
 ) -> OptionalAxisAndShapeAndReplicaCount:
-  """Calculates a local shape for replica-parallel serialization."""
-  shard_shape = arr.sharding.shard_shape(arr.shape)
-  replica_count = _sharding_num_replicas(arr.sharding, arr.shape)
+  """Calculates a local shape for replica-parallel serialization.
+
+  Args:
+    arr: The array to save.
+    max_replicas_for_replica_parallel: See `get_replica_slices`.
+    sharding: The sharding that `arr` is saved with. Defaults to `arr.sharding`.
+
+  Returns:
+    The axis along which each shard is split, the shape of each replica's slice
+    of a shard, and the number of replicas that save a slice; or `None`s if the
+    shards are empty or cannot be split evenly across multiple replicas.
+  """
+  if sharding is None:
+    sharding = arr.sharding
+  shard_shape = sharding.shard_shape(arr.shape)
+  replica_count = _sharding_num_replicas(sharding, arr.shape)
   if max_replicas_for_replica_parallel is not None:
     replica_count = min(replica_count, max_replicas_for_replica_parallel)
   if math.prod(shard_shape) == 0 or replica_count <= 1:
@@ -234,13 +250,13 @@ def calculate_replica_parallel_axis_and_local_shape(
   return axis, local_shape, replica_count
 
 
-def _is_safe_to_slice(arr: jax.Array) -> bool:
-  """Returns whether the shards of `arr` can be sliced."""
+def _is_safe_to_slice(arr: jax.Array, sharding: jax.sharding.Sharding) -> bool:
+  """Returns whether the shards of `arr` can be sliced when on `sharding`."""
   # Small pinned host arrays have layout requirements so slicing them might hang
   # this is a temporary workaround to avoid this. TODO: b/417243451
-  if arr.sharding.memory_kind != 'pinned_host':
+  if sharding.memory_kind != 'pinned_host':
     return True
-  shard_shape = arr.sharding.shard_shape(arr.shape)
+  shard_shape = sharding.shard_shape(arr.shape)
   return (
       arr.ndim >= 2
       and math.prod(shard_shape) % 1024 == 0
@@ -252,6 +268,7 @@ def _get_replica_parallel_axis_and_local_shape(
     arr: jax.Array,
     min_slice_bytes_for_replica_parallel: Optional[int],
     max_replicas_for_replica_parallel: Optional[int],
+    sharding: Optional[jax.sharding.Sharding] = None,
 ) -> OptionalAxisAndShapeAndReplicaCount:
   """Returns how `arr` is split across replicas if it is saved replica-parallel.
 
@@ -259,20 +276,23 @@ def _get_replica_parallel_axis_and_local_shape(
     arr: The array to save.
     min_slice_bytes_for_replica_parallel: See `get_replica_slices`.
     max_replicas_for_replica_parallel: See `get_replica_slices`.
+    sharding: The sharding that `arr` is saved with. Defaults to `arr.sharding`.
 
   Returns:
     The axis along which each shard is split, the shape of each replica's slice
     of a shard, and the number of replicas that save a slice; or `None`s if
     `arr` is not saved replica-parallel.
   """
+  if sharding is None:
+    sharding = arr.sharding
   # Check whether replica-parallel applies: we are dealing with non-empty
   # shards that are safe to slice, we have more than one replica, and some
   # dimension of the shards is evenly divisible across replicas.
-  if not _is_safe_to_slice(arr):
+  if not _is_safe_to_slice(arr, sharding):
     return None, None, None
   axis, local_shape, replica_count = (
       calculate_replica_parallel_axis_and_local_shape(
-          arr, max_replicas_for_replica_parallel
+          arr, max_replicas_for_replica_parallel, sharding
       )
   )
   if axis is None or local_shape is None or replica_count is None:
@@ -281,6 +301,188 @@ def _get_replica_parallel_axis_and_local_shape(
   if math.prod(local_shape) * arr.itemsize < min_slice_bytes:
     return None, None, None
   return axis, local_shape, replica_count
+
+
+def get_local_shape(
+    arr: jax.Array,
+    *,
+    use_replica_parallel: bool,
+    min_slice_bytes_for_replica_parallel: Optional[int] = None,
+    max_replicas_for_replica_parallel: Optional[int] = None,
+    sharding: Optional[jax.sharding.Sharding] = None,
+) -> Shape:
+  """Returns the per-replica write shape of `arr` without accessing shards.
+
+  Args:
+    arr: The array to save.
+    use_replica_parallel: See `get_replica_slices`.
+    min_slice_bytes_for_replica_parallel: See `get_replica_slices`.
+    max_replicas_for_replica_parallel: See `get_replica_slices`.
+    sharding: The sharding that `arr` has where it is saved, if other than
+      `arr.sharding`. A dispatcher may hand `arr` to its workers on other
+      devices or in another memory kind, which can change whether its shards are
+      sliced across replicas.
+  """
+  if sharding is None:
+    sharding = arr.sharding
+  if use_replica_parallel:
+    _, local_shape, _ = _get_replica_parallel_axis_and_local_shape(
+        arr,
+        min_slice_bytes_for_replica_parallel,
+        max_replicas_for_replica_parallel,
+        sharding,
+    )
+    if local_shape is not None:
+      return local_shape
+  return sharding.shard_shape(arr.shape)
+
+
+@functools.lru_cache(maxsize=4096)
+def _get_single_replica_sharding(
+    sharding: jax.sharding.NamedSharding,
+    global_shape: Shape,
+    replica_id: int,
+) -> Optional[jax.sharding.NamedSharding]:
+  """Returns a sharding on the devices of `replica_id`, or `None`."""
+  mesh = sharding.mesh
+  if not isinstance(mesh, jax.sharding.Mesh):
+    return None
+  num_replicas = _sharding_num_replicas(sharding, global_shape)
+  if num_replicas <= 1 or not (0 <= replica_id < num_replicas):
+    return None
+
+  devices_indices = sharding.devices_indices_map(global_shape)
+  counts = collections.defaultdict(int)
+  replica_devices = []
+  for device, index in devices_indices.items():
+    hashable_index = numpy_utils.to_hashable_index(index, shape=global_shape)
+    if counts[hashable_index] == replica_id:
+      replica_devices.append(device)
+    counts[hashable_index] += 1
+
+  used_mesh_axes = set()
+  for spec_axis in sharding.spec:
+    if (
+        spec_axis is None
+        or spec_axis is jax.sharding.PartitionSpec.UNCONSTRAINED
+    ):
+      continue
+    if isinstance(spec_axis, tuple):
+      used_mesh_axes.update(spec_axis)
+    else:
+      used_mesh_axes.add(spec_axis)
+
+  if getattr(sharding, '_logical_device_ids', None) is not None:
+    return None
+
+  first_device = replica_devices[0]
+  coords = np.where(mesh.devices == first_device)
+  if any(len(c) != 1 for c in coords):
+    return None
+  first_coords = [int(c[0]) for c in coords]
+  mesh_slice = tuple(
+      slice(None)
+      if axis_name in used_mesh_axes or axis_size == 1
+      else slice(coord, coord + 1)
+      for axis_name, axis_size, coord in zip(
+          mesh.axis_names, mesh.devices.shape, first_coords
+      )
+  )
+  sub_devices = mesh.devices[mesh_slice]
+  if list(sub_devices.flatten()) != replica_devices:
+    return None
+
+  sub_mesh = jax.sharding.Mesh(
+      sub_devices, mesh.axis_names, axis_types=mesh.axis_types
+  )
+  single_replica_sharding = sharding.update(mesh=sub_mesh)
+  if list(
+      single_replica_sharding.devices_indices_map(global_shape).items()
+  ) != [(d, devices_indices[d]) for d in replica_devices]:
+    return None
+  return single_replica_sharding
+
+
+def get_single_replica_sharding(
+    arr: jax.Array,
+    *,
+    replica_id: Optional[int],
+    use_replica_parallel: bool,
+    min_slice_bytes_for_replica_parallel: Optional[int] = None,
+    max_replicas_for_replica_parallel: Optional[int] = None,
+) -> Optional[jax.sharding.NamedSharding]:
+  """Returns a sharding restricting `arr` to `replica_id`, or `None`.
+
+  Returns `None` if `arr` is not a device-resident `NamedSharding` array with
+  multiple replicas, if `replica_id` is `None` or out of range, if `arr` is
+  saved replica-parallel across multiple replicas, or if the replica's devices
+  do not form a mesh slice.
+
+  Args:
+    arr: The array to save.
+    replica_id: The replica that saves `arr` whole.
+    use_replica_parallel: See `get_replica_slices`.
+    min_slice_bytes_for_replica_parallel: See `get_replica_slices`.
+    max_replicas_for_replica_parallel: See `get_replica_slices`.
+  """
+  if (
+      replica_id is None
+      or not isinstance(arr.sharding, jax.sharding.NamedSharding)
+      or not sharding_utils.is_in_device_memory(arr)
+  ):
+    return None
+  if use_replica_parallel:
+    axis, _, _ = _get_replica_parallel_axis_and_local_shape(
+        arr,
+        min_slice_bytes_for_replica_parallel,
+        max_replicas_for_replica_parallel,
+    )
+    if axis is not None:
+      return None
+  return _get_single_replica_sharding(arr.sharding, arr.shape, replica_id)
+
+
+def select_single_replicas_on_device(
+    arrays: Sequence[jax.Array],
+    shardings: Sequence[Optional[jax.sharding.Sharding]],
+) -> list[jax.Array]:
+  """Restricts each array to the devices of its target single-replica sharding.
+
+  Rewraps the existing per-device buffers for the selected replica into a
+  `jax.Array` on that replica's sub-mesh without copying or allocating device
+  memory. Arrays whose target sharding is `None` are returned unchanged.
+
+  Args:
+    arrays: The `jax.Array`s to restrict.
+    shardings: For each array, the single-replica sharding from
+      `get_single_replica_sharding`, or `None` to leave the array unchanged.
+
+  Returns:
+    The arrays, with each array that has a non-`None` sharding restricted to
+    that sharding's devices.
+  """
+  selected = []
+  for arr, sharding in zip(arrays, shardings, strict=True):
+    if sharding is None:
+      selected.append(arr)
+    else:
+      shards = [
+          shard.data
+          for shard in arr.addressable_shards
+          if shard.device in sharding.device_set
+      ]
+      selected.append(
+          jax.make_array_from_single_device_arrays(
+              arr.shape,
+              sharding,
+              shards,
+              # Pass the dtype only when no shard can provide it: JAX checks an
+              # explicit dtype against the current x64 configuration, which a
+              # 64-bit `arr` created under another configuration fails.
+              dtype=None if shards else arr.dtype,
+          )
+      )
+  return selected
 
 
 def get_replica_slices(
@@ -485,16 +687,18 @@ def get_balanced_replica_ids(
   Used instead of the configured `replica_id` when balancing arrays across
   replicas. Arrays saved replica-parallel are split across replicas as usual,
   and count towards the bytes of the replicas that save them. Every other
-  replicated array is saved whole by one replica, chosen so that replicas (and,
-  when arrays have different replica counts, groups of replicas such as slices)
-  save nearly equal numbers of bytes, with ties broken toward lower replica
-  indices.
+  replicated array is saved whole by one replica (capped to at most
+  `max_replicas_for_replica_parallel` replicas strided across the major replica
+  axis when specified), chosen so that replicas (and, when arrays have different
+  replica counts, groups of replicas such as slices) save nearly equal numbers
+  of bytes, with ties broken toward lower replica indices.
 
   Args:
     arrays: The jax.Arrays to save, in the same order on every process.
     use_replica_parallel: See `get_replica_slices`.
     min_slice_bytes_for_replica_parallel: See `get_replica_slices`.
-    max_replicas_for_replica_parallel: See `get_replica_slices`.
+    max_replicas_for_replica_parallel: Maximum number of replicas across which
+      replica-parallel or balanced whole-array saves are parallelized.
 
   Returns:
     For each array, the id of the replica that saves it whole. Unused for arrays
@@ -507,12 +711,15 @@ def get_balanced_replica_ids(
   initial_nbytes_by_k = {}
   unassigned_by_k = {}
   for i, (arr, num_replicas) in enumerate(zip(arrays, replica_counts)):
-    if num_replicas <= 1:
-      continue
-    initial_nbytes = initial_nbytes_by_k.setdefault(
-        num_replicas, [0] * num_replicas
+    k = (
+        min(num_replicas, max_replicas_for_replica_parallel)
+        if max_replicas_for_replica_parallel is not None
+        else num_replicas
     )
-    unassigned = unassigned_by_k.setdefault(num_replicas, [])
+    if k <= 1:
+      continue
+    initial_nbytes = initial_nbytes_by_k.setdefault(k, [0] * k)
+    unassigned = unassigned_by_k.setdefault(k, [])
     num_writers = None
     if use_replica_parallel:
       _, _, num_writers = _get_replica_parallel_axis_and_local_shape(
@@ -523,15 +730,19 @@ def get_balanced_replica_ids(
     if num_writers is None:
       unassigned.append(i)
       continue
+    # Bucket `b` maps to replica `b * num_replicas // k`, covering replicas
+    # `[b * num_replicas // k, (b + 1) * num_replicas // k)`.
     for r in range(num_writers):
-      initial_nbytes[r] += arr.nbytes // num_writers
+      initial_nbytes[((r + 1) * k - 1) // num_replicas] += (
+          arr.nbytes // num_writers
+      )
 
   replica_nbytes = []
   for k in sorted(initial_nbytes_by_k, reverse=True):
     initial_nbytes = initial_nbytes_by_k[k]
-    # Assumes replica axes are major in mesh device order, so replica `r` of a
-    # `len(replica_nbytes)`-replica array maps to replica
-    # `r * k // len(replica_nbytes)` of a `k`-replica array.
+    # Assumes replica axes are major in mesh device order, so bucket `r` of a
+    # `len(replica_nbytes)`-bucket group maps to bucket
+    # `r * k // len(replica_nbytes)` of a `k`-bucket group.
     for r, nbytes in enumerate(replica_nbytes):
       initial_nbytes[r * k // len(replica_nbytes)] += nbytes
     unassigned = unassigned_by_k[k]
@@ -540,9 +751,10 @@ def get_balanced_replica_ids(
         k,
         initial_sums=initial_nbytes,
     )
-    for r, subset in enumerate(subsets):
+    for b, subset in enumerate(subsets):
       for j in subset:
-        replica_ids[unassigned[j]] = r
+        idx = unassigned[j]
+        replica_ids[idx] = b * replica_counts[idx] // k
   return replica_ids
 
 

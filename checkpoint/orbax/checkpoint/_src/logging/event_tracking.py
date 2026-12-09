@@ -14,6 +14,9 @@
 
 """Logging utilities for tracking checkpoint events."""
 
+from collections.abc import Iterator
+import contextlib
+import contextvars
 import enum
 import time
 import types
@@ -63,6 +66,30 @@ _MONITORING_OPERATION_TYPES = types.MappingProxyType({
 })
 
 
+_CURRENT_STEP: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    'orbax_current_step', default=None
+)
+
+
+def current_step() -> int | None:
+  """Returns the active checkpoint step from `step_context()`, or None."""
+  return _CURRENT_STEP.get()
+
+
+@contextlib.contextmanager
+def step_context(step: int | None) -> Iterator[None]:
+  """Scopes the active checkpoint step for telemetry recorded within block.
+
+  Args:
+    step: Checkpoint step number to scope, or None to clear the active step.
+  """
+  token = _CURRENT_STEP.set(step)
+  try:
+    yield
+  finally:
+    _CURRENT_STEP.reset(token)
+
+
 class OperationRecorder:
   """Records durations and events for checkpointing (save/load) operations."""
 
@@ -75,6 +102,7 @@ class OperationRecorder:
       primary_host: int = 0,
       step: int | None = None,
       operation_id: str | None = None,
+      partial_save: bool = False,
   ):
     """Initializes the instance.
 
@@ -83,18 +111,24 @@ class OperationRecorder:
       operation_type: Checkpointing operation type (`SAVE` or `LOAD`).
       async_origin: Whether the operation runs asynchronously in the background.
       primary_host: Host index designated as primary for coordination metrics.
-      step: Checkpoint step number, or None.
+      step: Checkpoint step number, or None to read from `step_context()`.
       operation_id: Shared operation identifier, or None to record no
         `monitoring.record_operation` events.
+      partial_save: Whether a `SAVE` operation is a partial checkpoint save.
     """
     self._path = epath.Path(path)
     self._operation_type = operation_type
-    self._monitoring_operation_type = _MONITORING_OPERATION_TYPES[
-        operation_type
-    ]
+    if operation_type == OperationType.SAVE and partial_save:
+      self._monitoring_operation_type = (
+          monitoring.OperationType.OPERATION_TYPE_PARTIAL_SAVE
+      )
+    else:
+      self._monitoring_operation_type = _MONITORING_OPERATION_TYPES[
+          operation_type
+      ]
     self._async_origin = async_origin
     self._primary_host = primary_host
-    self._step = step
+    self._step = current_step() if step is None else step
     # TODO(b/582858125): Improve uniqueness of operation id.
     self._operation_id = operation_id
     self._storage_type = path_utils.get_storage_type(self._path)
