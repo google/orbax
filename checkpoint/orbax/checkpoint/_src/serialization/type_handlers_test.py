@@ -1346,7 +1346,9 @@ class ArrayHandlerCallbackTest(
 
     mock_dispatcher.dispatch.side_effect = mock_dispatch
     handler = type_handlers.ArrayHandler(
-        dispatcher=mock_dispatcher, callback=cb
+        dispatcher=mock_dispatcher,
+        callback=cb,
+        balance_arrays_across_replicas=False,
     )
     arr, info = self._setup_serialize_args()
 
