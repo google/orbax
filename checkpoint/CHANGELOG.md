@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales
+  stored with FP8 and FP4 weights.
 - `SerializationStatusCallback.key_priority` may now return `None` to abstain
   from assigning a priority; the parameter is then transferred with
   `TransferPriority.SYNCHRONOUS`.
@@ -29,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- #v1 SafeTensors loads are faster. File headers are reused across loads of
+  an unchanged file, read threads copy their own data, and each tensor goes to
+  its devices as soon as its bytes have arrived.
 - The preemption `duration_lost_secs` metric for
   `ContinuousCheckpointingPolicy` now reports why the save was skipped
   (`save_in_progress`, `deferred_for_target_step` or
