@@ -22,7 +22,7 @@ from orbax.checkpoint._src.logging.standard_logger import StandardLogger
 from orbax.checkpoint.logging import step_statistics
 
 try:
-  from orbax.checkpoint._src.logging.cloud_logger import CloudLogger
-  from orbax.checkpoint._src.logging.cloud_logger import CloudLoggerOptions
+  from orbax.checkpoint._src.logging.cloud_logger import CloudLogger  # pyrefly: ignore[missing-import]
+  from orbax.checkpoint._src.logging.cloud_logger import CloudLoggerOptions  # pyrefly: ignore[missing-import]
 except ImportError:
   pass
