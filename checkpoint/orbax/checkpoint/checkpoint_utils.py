@@ -217,7 +217,7 @@ def _wait_for_new_checkpoint(
       elif _sleep_and_maybe_exit():
         break
 
-  result = multihost.broadcast_one_to_all(np.int32(result)).item()  # pyrefly: ignore[bad-argument-type]
+  result = multihost.broadcast_one_to_all(np.int32(result)).item()  # pyrefly: ignore[bad-argument-type, no-matching-overload]
   wait_duration = time.time() - start
   jax.monitoring.record_event_duration_secs(
       '/jax/orbax/checkpoint_utils/wait_duration', wait_duration

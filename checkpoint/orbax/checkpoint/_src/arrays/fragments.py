@@ -163,7 +163,7 @@ class _GenericFragment(Generic[A]):
 
   def is_degenerate(self) -> bool:
     """Whether the index has any slices of length zero."""
-    return (self.stop == self.start).any()
+    return (self.stop == self.start).any()  # pyrefly: ignore[bad-return]
 
   def nbytes_astype(self, dtype: np.dtype) -> int:
     return np.prod([dtype.itemsize, *self.shape])  # pyrefly: ignore[bad-return]
