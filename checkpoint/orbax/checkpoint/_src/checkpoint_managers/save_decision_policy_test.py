@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import datetime
 from typing import Sequence
 
@@ -595,6 +596,19 @@ class SaveDecisionPolicyTest(parameterized.TestCase):
         )
     )
     self.assertEqual(cancel_calls, 1)
+
+  def test_dataclass_subclass_of_policy_checkpoint_info(self):
+    @dataclasses.dataclass
+    class _StepCheckpointInfo(save_decision_policy_lib.PolicyCheckpointInfo):
+      step: int
+      metrics: dict[str, float] | None = None
+      time: datetime.datetime = dataclasses.field(
+          default_factory=lambda: self.base_time
+      )
+
+    info = _StepCheckpointInfo(step=5)
+    self.assertEqual(info.step, 5)
+    self.assertEqual(info.time, self.base_time)
 
 
 class _FakePolicy(save_decision_policy_lib.SaveDecisionPolicy):

@@ -319,7 +319,7 @@ class CheckpointerTestBase:
           deferral_save_time_percentile=0.9,
       )
       checkpointer = Checkpointer(
-          self.directory, save_decision_policy=policy  # pyrefly: ignore[bad-argument-type]
+          self.directory, save_decision_policy=policy
       )
       self.enter_context(checkpointer)
 

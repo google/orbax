@@ -710,7 +710,7 @@ def should_save(
       step=step, time=current_time, metrics=None
   )
   result = policy.should_save(
-      current_step, previous_steps=previous_steps, context=context  # pyrefly: ignore[bad-argument-type]
+      current_step, previous_steps=previous_steps, context=context
   )
   if not result and context.reached_preemption:
     if context.is_saving_in_progress:
