@@ -132,7 +132,8 @@ API that is **easy to use**, **highly performant**, and **maximimally compatible
    :caption: Migrating to Orbax V1
 
    guides/checkpoint/v1/what_is_orbax_v1
-   guides/checkpoint/v1/orbax_v0_to_v1_migration
+   Free-Function Migration <guides/checkpoint/v1/orbax_v0_to_v1_migration>
+   Checkpointer (Managed) Migration <checkpointer_migration>
    index.v0
 
 .. toctree::
