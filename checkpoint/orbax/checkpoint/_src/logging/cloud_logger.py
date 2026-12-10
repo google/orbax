@@ -58,7 +58,11 @@ def _get_severity(severity: str) -> str:
 
 
 class CloudLogger(abstract_logger.AbstractLogger):
-  """Logging implementation utilizing a cloud logging API."""
+  """Logging implementation utilizing a cloud logging API.
+
+  Requires the `google-cloud-logging` package to be installed separately, as
+  Orbax does not install it automatically.
+  """
 
   def __init__(
       self,
