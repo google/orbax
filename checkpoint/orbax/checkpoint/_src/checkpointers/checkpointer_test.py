@@ -17,6 +17,8 @@ from unittest import mock
 
 from absl import flags
 import jax
+from jax.experimental import multihost_utils
+import numpy as np
 from orbax.checkpoint._src.checkpointers import checkpointer as checkpointer_lib
 from orbax.checkpoint._src.checkpointers import checkpointer_test_utils
 from orbax.checkpoint._src.logging import checkpoint_operation_logging
@@ -120,6 +122,13 @@ class CheckpointerTest(
     op_ids = [record.operation_id for record in records]
     self.assertTrue(all(op_ids))
     self.assertLen(set(op_ids), 3)
+    # Each id is the primary host's epoch ns, not a per-process counter, so
+    # every host must report the same three ids.
+    self.assertTrue(all(int(op_id) > 10**18 for op_id in op_ids))
+    multihost_utils.assert_equal(
+        np.frombuffer(''.join(op_ids).encode(), np.uint8),
+        'Operation ids differ across hosts.',
+    )
     status = monitoring.OperationStatus
     self.assertEqual(
         [

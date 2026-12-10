@@ -135,6 +135,7 @@ def _run_recorded_load(
       synchronization.synchronize_next_operation_id(
           prefix=ctx.multiprocessing_options.barrier_sync_key_prefix,
           processes=ctx.multiprocessing_options.active_processes,
+          primary_host=ctx.multiprocessing_options.primary_host,
       )
   )
   recorder = event_tracking.OperationRecorder(
