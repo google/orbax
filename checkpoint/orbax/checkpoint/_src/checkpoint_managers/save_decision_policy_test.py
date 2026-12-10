@@ -596,6 +596,29 @@ class SaveDecisionPolicyTest(parameterized.TestCase):
     )
     self.assertEqual(cancel_calls, 1)
 
+  def test_minimum_interval_raises_when_timestamp_is_missing(self):
+    class _MissingTimeInfo:
+      step = 0
+      metrics = None
+      time = None
+
+    policy = save_decision_policy_lib.ContinuousCheckpointingPolicy(
+        minimum_interval_secs=60
+    )
+    ctx = DecisionContext(
+        is_saving_in_progress=False,
+        in_progress_step=None,
+        reached_preemption=False,
+        multiprocessing_options=options_lib.MultiprocessingOptions(),
+        cancel_in_progress_save=lambda: None,
+    )
+    with self.assertRaisesRegex(ValueError, "Checkpoint timestamps"):
+      policy.should_save(
+          _make_step_info(1, self.base_time, 10),
+          [_MissingTimeInfo()],
+          context=ctx,
+      )
+
 
 class _FakePolicy(save_decision_policy_lib.SaveDecisionPolicy):
   """Returns `result`, optionally setting `context.skip_reason`."""

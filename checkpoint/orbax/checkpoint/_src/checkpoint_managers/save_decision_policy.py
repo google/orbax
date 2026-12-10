@@ -374,6 +374,8 @@ class ContinuousCheckpointingPolicy(SaveDecisionPolicy):
       self, step: PolicyCheckpointInfo, context: DecisionContext
   ) -> None:
     """Updates the step and save duration estimates with the current step."""
+    if step.time is None:
+      return
     last_observed = self._last_observed_step_time
     in_progress_step = (
         context.in_progress_step if context.is_saving_in_progress else None
@@ -471,7 +473,14 @@ class ContinuousCheckpointingPolicy(SaveDecisionPolicy):
         )
       if self.minimum_interval_secs is None:
         return _ContinuousSaveDecision.SAVE, None
-      if step.time - previous_steps[-1].time >= datetime.timedelta(
+      prev_time = previous_steps[-1].time
+      if step.time is None or prev_time is None:
+        raise ValueError(
+            "Checkpoint timestamps are required for"
+            " ContinuousCheckpointingPolicy with minimum_interval_secs; disable"
+            " lightweight_initialize or call reload()."
+        )
+      if step.time - prev_time >= datetime.timedelta(
           seconds=self.minimum_interval_secs
       ):
         return _ContinuousSaveDecision.SAVE, None
@@ -710,7 +719,7 @@ def should_save(
       step=step, time=current_time, metrics=None
   )
   result = policy.should_save(
-      current_step, previous_steps=previous_steps, context=context  # pyrefly: ignore[bad-argument-type]
+      current_step, previous_steps=previous_steps, context=context
   )
   if not result and context.reached_preemption:
     if context.is_saving_in_progress:

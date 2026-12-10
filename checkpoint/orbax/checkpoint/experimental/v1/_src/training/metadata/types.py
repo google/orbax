@@ -31,7 +31,7 @@ CheckpointableMetadataT = TypeVar('CheckpointableMetadataT')
 
 @typing.final
 class CheckpointMetadata(
-    metadata_types.CheckpointMetadata[CheckpointableMetadataT],  # pyrefly: ignore[invalid-inheritance]
+    metadata_types.CheckpointMetadata[CheckpointableMetadataT],
 ):
   """Represents metadata for a single checkpoint (corresponding to a step).
 
@@ -119,10 +119,13 @@ class CheckpointMetadata(
     return self._metrics
 
   @property
-  def time(self) -> datetime.datetime:
-    return datetime.datetime.fromtimestamp(
-        self.commit_timestamp_nsecs / 1e9, tz=datetime.timezone.utc  # pyrefly: ignore[unsupported-operation]
-    )
+  def time(self) -> datetime.datetime | None:
+    """The commit time, or None if it is unknown.
+
+    The time is unknown for checkpoints listed by a `Checkpointer` created with
+    `lightweight_initialize=True`, until :py:meth:`.Checkpointer.reload`.
+    """
+    return self.commit_timestamp
 
   def _properties_strings(self) -> dict[str, str]:
     properties = super()._properties_strings()

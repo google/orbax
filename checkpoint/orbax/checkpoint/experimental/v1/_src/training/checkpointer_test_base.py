@@ -319,7 +319,7 @@ class CheckpointerTestBase:
           deferral_save_time_percentile=0.9,
       )
       checkpointer = Checkpointer(
-          self.directory, save_decision_policy=policy  # pyrefly: ignore[bad-argument-type]
+          self.directory, save_decision_policy=policy
       )
       self.enter_context(checkpointer)
 
@@ -886,7 +886,10 @@ class CheckpointerTestBase:
             if not previous_steps:
               save_result = True
             else:
-              time_delta = step.time - previous_steps[-1].time
+              step_time = step.time
+              prev_time = previous_steps[-1].time
+              assert step_time is not None and prev_time is not None
+              time_delta = step_time - prev_time
               save_result = step.step % 2 == 0 and time_delta >= save_delta
           save_result = bool(
               multihost.broadcast_one_to_all(
@@ -909,9 +912,10 @@ class CheckpointerTestBase:
           for metadata in checkpointer.checkpoints
       ]
       for i in range(1, len(checkpointer.checkpoints)):
-        time_delta = (
-            checkpointer_metadata[i].time - checkpointer_metadata[i - 1].time
-        )
+        curr_time = checkpointer_metadata[i].time
+        prev_time = checkpointer_metadata[i - 1].time
+        assert curr_time is not None and prev_time is not None
+        time_delta = curr_time - prev_time
         self.assertGreaterEqual(time_delta, save_delta)
 
     @parameterized.parameters(
@@ -1100,14 +1104,36 @@ class CheckpointerTestBase:
         ),
     )
     def test_lightweight_initialize(self, lightweight_initialize):
+      with Checkpointer(self.directory) as checkpointer:
+        self.save(checkpointer, 0, self.pytree, metrics={'loss': 0.5})
+
       checkpointer = Checkpointer(
           self.directory, lightweight_initialize=lightweight_initialize
       )
-      self.assertIs(
-          checkpointer._manager._options.lightweight_initialize,
-          lightweight_initialize,
+      self.enter_context(checkpointer)
+      latest = checkpointer.latest
+      assert latest is not None
+      self.assertEqual(latest.step, 0)
+      if lightweight_initialize:
+        # Step metadata is not read, so the time and metrics are unknown.
+        self.assertIsNone(latest.time)
+        self.assertIsNone(latest.metrics)
+      else:
+        self.assertIsNotNone(latest.time)
+        self.assertDictEqual(latest.metrics, {'loss': 0.5})
+      loaded = checkpointer.load(abstract_state=self.abstract_pytree)
+      test_utils.assert_tree_equal(self, self.pytree, loaded)
+
+      self.save(checkpointer, 1, self.pytree)
+      self.assertSequenceEqual(
+          [c.step for c in checkpointer.checkpoints], [0, 1]
       )
-      checkpointer.close()
+      self.assertIsNotNone(checkpointer.checkpoints[1].time)
+
+      # `reload` reads the step metadata.
+      checkpointer.reload()
+      self.assertIsNotNone(checkpointer.checkpoints[0].time)
+      self.assertDictEqual(checkpointer.checkpoints[0].metrics, {'loss': 0.5})
 
   class DeprecationsTest(parameterized.TestCase):
     """Tests for deprecated aliases on Checkpointer."""
