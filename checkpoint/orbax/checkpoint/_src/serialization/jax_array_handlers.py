@@ -1151,6 +1151,7 @@ def _serialize_arrays(
         use_array_mesh=any_single_replica_selected,
     )
 
+
   if dispatcher is None:
     return _serialize_arrays_batches_without_dispatcher(
         prioritized,
