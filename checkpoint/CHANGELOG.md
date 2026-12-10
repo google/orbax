@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zstd. Compression ran in the background during training and used host CPU
   that slowed the steps after each save. Local checkpoints are larger;
   checkpoints written with compression still restore.
+- Fix for typed PRNG key handling in replica broadcasts during emergency
+  checkpoint recovery.
 - `ArrayHandler(..., balance_arrays_across_replicas=True)` now caps whole-array
   balancing to `max_replicas_for_replica_parallel` when specified, and when a
   `Dispatcher` (such as `ColocatedPythonDispatcher`) is configured, selects each
