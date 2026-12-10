@@ -15,7 +15,7 @@
 """TensorStore serialization helper functions."""
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import copy
 import dataclasses
 import enum
@@ -26,6 +26,7 @@ import os
 import re
 from typing import Any, TypeAlias
 
+from absl import flags
 from absl import logging
 from etils import epath
 import jax
@@ -133,6 +134,58 @@ _DEFAULT_OCDBT_TS_CONTEXT = {
     **{'cache_pool#ocdbt': {'total_bytes_limit': 100000000}},
 }
 
+# Context resource of TensorStore's `file` KvStore driver that configures
+# retries of transient I/O errors.
+_FILE_IO_RETRIES_RESOURCE = 'file_io_retries'
+
+# Retries of local file operations that fail with a transient I/O error (EIO),
+# such as a write to a GCSFuse mount whose upload stalls. The flags below
+# configure them. When enabled, the retries apply to every context returned by
+# `get_ts_context`, which Orbax creates for each save and restore, so they
+# cover array data and OCDBT metadata. They do not cover files that Orbax
+# writes without TensorStore, such as `_METADATA`. String leaves written by
+# `type_handlers.StringHandler` only get the default values of the flags,
+# because that handler's context is usually created at import time, before
+# flags are parsed.
+#
+# TensorStore needs positive delays, which are passed to it in whole
+# milliseconds, hence the lower bound of the delay flags.
+#
+# The flags are referred to by name, rather than through the `FlagHolder`s that
+# `DEFINE_*` returns, to also work with absl versions whose validators do not
+# accept `FlagHolder`s.
+_FILE_IO_MAX_RETRIES_FLAG = 'orbax_file_io_max_retries'
+_FILE_IO_RETRY_INITIAL_DELAY_FLAG = 'orbax_file_io_retry_initial_delay_secs'
+_FILE_IO_RETRY_MAX_DELAY_FLAG = 'orbax_file_io_retry_max_delay_secs'
+
+flags.DEFINE_integer(
+    _FILE_IO_MAX_RETRIES_FLAG,
+    0,
+    'Maximum number of times TensorStore retries a local file read, write or'
+    ' delete that fails with a transient I/O error (EIO), e.g. a write to a'
+    ' GCSFuse mount whose upload stalls. 0 disables retries. Only applies to'
+    ' paths that Orbax accesses through the TensorStore "file" driver. Ignored,'
+    ' with a warning, by TensorStore versions that cannot retry file I/O.',
+    lower_bound=0,
+)
+flags.DEFINE_float(
+    _FILE_IO_RETRY_INITIAL_DELAY_FLAG,
+    1.0,
+    'Upper bound, in seconds, of the backoff delay before the first retry'
+    f' enabled by --{_FILE_IO_MAX_RETRIES_FLAG}. The bound doubles on each'
+    f' further retry, up to --{_FILE_IO_RETRY_MAX_DELAY_FLAG}. Each delay is'
+    ' random, between half of the bound and the bound.',
+    lower_bound=0.001,
+)
+flags.DEFINE_float(
+    _FILE_IO_RETRY_MAX_DELAY_FLAG,
+    32.0,
+    'Largest upper bound, in seconds, of the backoff delay between retries'
+    f' enabled by --{_FILE_IO_MAX_RETRIES_FLAG}. Must not be less than'
+    f' --{_FILE_IO_RETRY_INITIAL_DELAY_FLAG}.',
+    lower_bound=0.001,
+)
+
 _REMOTE_URL_PREFIXES = ['gs://', 's3://']
 _REMOTE_DRIVER_VALIDATIONS = [
     {'driver': 'gcs', 'path_regex': None},
@@ -140,6 +193,100 @@ _REMOTE_DRIVER_VALIDATIONS = [
     {'driver': 's3', 'path_regex': None},
 ]
 
+
+
+@functools.cache
+def _is_context_resource_registered(resource: str) -> bool:
+  """Returns whether TensorStore has the context resource `resource`."""
+  try:
+    ts.Context({resource: {}})
+  except ValueError:
+    return False
+  return True
+
+
+def _file_io_retry_delays_are_ordered(delays: Mapping[str, float]) -> bool:
+  """Returns whether the maximum retry delay is at least the initial one."""
+  return (
+      delays[_FILE_IO_RETRY_MAX_DELAY_FLAG]
+      >= delays[_FILE_IO_RETRY_INITIAL_DELAY_FLAG]
+  )
+
+
+# The validator rejects bad delays when flags are parsed or assigned, rather
+# than at the first save or restore.
+flags.register_multi_flags_validator(
+    [_FILE_IO_RETRY_INITIAL_DELAY_FLAG, _FILE_IO_RETRY_MAX_DELAY_FLAG],
+    _file_io_retry_delays_are_ordered,
+    message=(
+        f'--{_FILE_IO_RETRY_MAX_DELAY_FLAG} must not be less than'
+        f' --{_FILE_IO_RETRY_INITIAL_DELAY_FLAG}.'
+    ),
+)
+
+
+@functools.cache
+def _warn_file_io_retries_unsupported() -> None:
+  logging.warning(
+      'TensorStore has no "%s" context resource, so it cannot retry file I/O,'
+      ' and --%s is ignored. The resource is provided by the "file" KvStore'
+      ' driver of TensorStore versions that support retries, so this'
+      ' TensorStore is either too old or built without that driver.',
+      _FILE_IO_RETRIES_RESOURCE,
+      _FILE_IO_MAX_RETRIES_FLAG,
+  )
+
+
+@functools.cache
+def _log_file_io_retries(
+    max_retries: int, initial_delay: str, max_delay: str
+) -> None:
+  logging.info(
+      'TensorStore retries transient local file I/O errors: max_retries=%d,'
+      ' initial_delay=%s, max_delay=%s.',
+      max_retries,
+      initial_delay,
+      max_delay,
+  )
+
+
+def _flag_value(name: str) -> Any:
+  """Returns the current value of a flag, whether or not flags were parsed."""
+  # `flags.FLAGS.<name>` and `FlagHolder.value` raise while absl flags are not
+  # parsed, which is the case when Orbax creates a context at import time and
+  # in programs that do not use `absl.app`. Reading the `Flag` object works in
+  # both cases and keeps a value that was assigned programmatically.
+  return flags.FLAGS[name].value
+
+
+def _file_io_retries() -> JsonSpec | None:
+  """Returns the `file_io_retries` context resource configured through flags.
+
+  Returns:
+    The resource spec, or `None` if retries are disabled or TensorStore cannot
+    retry file I/O. In both cases the context must stay unchanged.
+  """
+  max_retries = _flag_value(_FILE_IO_MAX_RETRIES_FLAG)
+  if not max_retries:
+    return None
+  if not _is_context_resource_registered(_FILE_IO_RETRIES_RESOURCE):
+    # Not an error, so that a positive default of the flag cannot break
+    # programs that use a TensorStore version without retries.
+    _warn_file_io_retries_unsupported()
+    return None
+  # TensorStore parses durations such as "1500ms", but not floats.
+  initial_delay_ms = round(
+      _flag_value(_FILE_IO_RETRY_INITIAL_DELAY_FLAG) * 1000
+  )
+  max_delay_ms = round(_flag_value(_FILE_IO_RETRY_MAX_DELAY_FLAG) * 1000)
+  initial_delay = f'{initial_delay_ms}ms'
+  max_delay = f'{max_delay_ms}ms'
+  _log_file_io_retries(max_retries, initial_delay, max_delay)
+  return {
+      'max_retries': max_retries,
+      'initial_delay': initial_delay,
+      'max_delay': max_delay,
+  }
 
 
 def get_ts_context(
@@ -153,6 +300,10 @@ def get_ts_context(
   For use with Orbax serialization APIs, or when directly opening a
   `TensorStore` object.
 
+  If the `--orbax_file_io_max_retries` flag is positive and TensorStore can
+  retry file I/O, the context also retries local file operations that fail with
+  a transient I/O error.
+
   Args:
     use_ocdbt: Whether to use OCDBT driver. Adds options specific to OCDBT if
       True.
@@ -164,7 +315,7 @@ def get_ts_context(
   Returns:
     A TensorStore context object.
   """
-  context = copy.deepcopy(
+  context: JsonSpec = copy.deepcopy(
       _DEFAULT_OCDBT_TS_CONTEXT if use_ocdbt else _BASE_TS_CONTEXT
   )
   if file_io_concurrency_limit is not None:
@@ -175,6 +326,9 @@ def get_ts_context(
     context.setdefault('data_copy_concurrency', {})[
         'limit'
     ] = data_copy_concurrency_limit
+  file_io_retries = _file_io_retries()
+  if file_io_retries is not None:
+    context[_FILE_IO_RETRIES_RESOURCE] = file_io_retries
   return ts.Context(context)
 
 
