@@ -19,7 +19,9 @@ import tempfile
 from typing import Any
 import unittest
 
+from absl import flags
 from absl.testing import absltest
+from absl.testing import flagsaver
 from absl.testing import parameterized
 from etils import epath
 import numpy as np
@@ -1661,6 +1663,191 @@ class GetTsContextTest(parameterized.TestCase):
       }
 
     self.assertDictEqual(expected_spec, context.spec.to_json())
+
+  def test_max_delay_below_initial_delay_is_rejected(self):
+    with flagsaver.flagsaver():
+      with self.assertRaisesRegex(
+          flags.IllegalFlagValueError, 'must not be less than'
+      ):
+        flags.FLAGS.orbax_file_io_retry_max_delay_secs = 0.5
+
+  def test_unsupported_tensorstore_ignores_retries_with_a_warning(self):
+    self.enter_context(flagsaver.flagsaver(orbax_file_io_max_retries=3))
+    self.enter_context(
+        unittest.mock.patch.object(
+            ts_utils, '_FILE_IO_RETRIES_RESOURCE', 'not_a_context_resource'
+        )
+    )
+    # The warning is logged once per process.
+    ts_utils._warn_file_io_retries_unsupported.cache_clear()
+    self.addCleanup(ts_utils._warn_file_io_retries_unsupported.cache_clear)
+
+    with self.assertLogs(level='WARNING') as logs:
+      context = ts_utils.get_ts_context(use_ocdbt=False)
+
+    self.assertDictEqual(
+        {'file_io_concurrency': {'limit': 128}}, context.spec.to_json()
+    )
+    self.assertIn(
+        '--orbax_file_io_max_retries is ignored', '\n'.join(logs.output)
+    )
+
+  def test_unsupported_tensorstore_does_not_warn_if_retries_are_disabled(self):
+    self.enter_context(flagsaver.flagsaver(orbax_file_io_max_retries=0))
+    self.enter_context(
+        unittest.mock.patch.object(
+            ts_utils, '_FILE_IO_RETRIES_RESOURCE', 'not_a_context_resource'
+        )
+    )
+    # The warning is logged once per process.
+    ts_utils._warn_file_io_retries_unsupported.cache_clear()
+
+    with self.assertNoLogs(level='WARNING'):
+      context = ts_utils.get_ts_context(use_ocdbt=False)
+
+    self.assertDictEqual(
+        {'file_io_concurrency': {'limit': 128}}, context.spec.to_json()
+    )
+
+  def test_get_ts_context_does_not_require_parsed_flags(self):
+    # Flags are not parsed when Orbax creates a context at import time, or in
+    # programs that do not use `absl.app`.
+    with unittest.mock.patch.dict(
+        flags.FLAGS.__dict__, {'__flags_parsed': False}
+    ):
+      self.assertFalse(flags.FLAGS.is_parsed())
+      context = ts_utils.get_ts_context()
+
+    self.assertNotIn('file_io_retries', context.spec.to_json())
+
+  def test_is_context_resource_registered(self):
+    self.assertTrue(
+        ts_utils._is_context_resource_registered('file_io_concurrency')
+    )
+    self.assertFalse(
+        ts_utils._is_context_resource_registered('not_a_context_resource')
+    )
+
+
+class GetTsContextWithFileIoRetriesTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    if not ts_utils._is_context_resource_registered('file_io_retries'):
+      self.skipTest('TensorStore does not support `file_io_retries`.')
+
+  @flagsaver.flagsaver(
+      orbax_file_io_max_retries=3,
+      orbax_file_io_retry_initial_delay_secs=0.5,
+      orbax_file_io_retry_max_delay_secs=10.0,
+  )
+  def test_delay_flags_set_backoff(self):
+    context = ts_utils.get_ts_context()
+
+    self.assertEqual(
+        {'max_retries': 3, 'initial_delay': '500ms', 'max_delay': '10s'},
+        context.spec.to_json()['file_io_retries'],
+    )
+
+  @flagsaver.flagsaver(orbax_file_io_max_retries=4)
+  def test_max_retries_flag_set_without_parsing_flags_enables_retries(self):
+    with unittest.mock.patch.dict(
+        flags.FLAGS.__dict__, {'__flags_parsed': False}
+    ):
+      self.assertFalse(flags.FLAGS.is_parsed())
+      context = ts_utils.get_ts_context()
+
+    self.assertEqual(4, context['file_io_retries'].to_json()['max_retries'])
+
+  def _write_then_read(
+      self, array: np.ndarray, *, use_ocdbt: bool
+  ) -> tuple[np.ndarray, ts_utils.JsonSpec]:
+    """Writes and reads `array` through TensorStore's `file` driver.
+
+    Args:
+      array: The array to write.
+      use_ocdbt: Whether to use OCDBT.
+
+    Returns:
+      The array read back, and the `kvstore` spec of the TensorStore that was
+      written to, including the context resources that its drivers use.
+    """
+    directory = self.create_tempdir().full_path
+    with unittest.mock.patch.object(
+        ts_utils, 'DEFAULT_DRIVER', ts_utils.FILE_DRIVER
+    ):
+      write_spec = ts_utils.ArrayWriteSpec(
+          directory=directory,
+          relative_array_filename='a',
+          global_shape=array.shape,
+          write_shape=array.shape,
+          dtype=array.dtype,
+          use_ocdbt=use_ocdbt,
+      )
+      read_spec = ts_utils.ArrayReadSpec(
+          directory=directory,
+          relative_array_filename='a',
+          use_zarr3=False,
+          use_ocdbt=use_ocdbt,
+      )
+    ts_context = ts_utils.get_ts_context(use_ocdbt=use_ocdbt)
+    t_write = ts.open(
+        write_spec.json, context=ts_context, create=True, open=True
+    ).result()
+    t_write.write(array).result()
+    t_read = ts.open(read_spec.json, context=ts_context, open=True).result()
+    bound_spec = t_write.spec(unbind_context=True).to_json(
+        include_defaults=True
+    )
+    return t_read.read().result(), bound_spec['kvstore']
+
+  @flagsaver.flagsaver(orbax_file_io_max_retries=2)
+  def test_ocdbt_data_file_and_manifest_drivers_retry(self):
+    array = np.arange(16, dtype=np.int32).reshape((4, 4))
+
+    restored, kvstore_spec = self._write_then_read(array, use_ocdbt=True)
+
+    np.testing.assert_array_equal(restored, array)
+    expected_retries = {
+        'max_retries': 2,
+        'initial_delay': '1s',
+        'max_delay': '32s',
+    }
+    with self.subTest('data_files'):
+      self.assertEqual('file', kvstore_spec['base']['driver'])
+      self.assertEqual(
+          expected_retries, kvstore_spec['base']['file_io_retries']
+      )
+    with self.subTest('manifest'):
+      self.assertEqual('file', kvstore_spec['manifest']['driver'])
+      self.assertEqual(
+          expected_retries, kvstore_spec['manifest']['file_io_retries']
+      )
+
+  @flagsaver.flagsaver(orbax_file_io_max_retries=2)
+  def test_non_ocdbt_file_driver_retries(self):
+    array = np.arange(16, dtype=np.int32).reshape((4, 4))
+
+    restored, kvstore_spec = self._write_then_read(array, use_ocdbt=False)
+
+    np.testing.assert_array_equal(restored, array)
+    self.assertEqual('file', kvstore_spec['driver'])
+    self.assertEqual(
+        {'max_retries': 2, 'initial_delay': '1s', 'max_delay': '32s'},
+        kvstore_spec['file_io_retries'],
+    )
+
+  def test_file_driver_does_not_retry_by_default(self):
+    array = np.arange(16, dtype=np.int32).reshape((4, 4))
+
+    restored, kvstore_spec = self._write_then_read(array, use_ocdbt=False)
+
+    np.testing.assert_array_equal(restored, array)
+    self.assertEqual('file', kvstore_spec['driver'])
+    self.assertEqual(
+        {'max_retries': 0, 'initial_delay': '1s', 'max_delay': '32s'},
+        kvstore_spec['file_io_retries'],
+    )
 
 
 def _is_using_file_driver() -> bool:

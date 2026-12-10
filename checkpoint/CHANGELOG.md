@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns the steps present on every worker, from at most each worker's latest
   128 (`MAX_TRACKED_STEPS`). `read=True` still raises in that mode, as
   `reload()` does.
+- Flags `--orbax_file_io_max_retries`,
+  `--orbax_file_io_retry_initial_delay_secs` and
+  `--orbax_file_io_retry_max_delay_secs` make TensorStore retry local file
+  operations that fail with a transient I/O error (EIO), e.g. on a GCSFuse
+  mount. They cover array data and OCDBT metadata on paths that use the
+  TensorStore `file` driver. Off by default. Ignored, with a warning, by
+  TensorStore versions without the `file_io_retries` context resource.
 
 ### Changed
 

@@ -12,13 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
+from absl.testing import flagsaver
 from absl.testing import parameterized
 from etils import epath
 import numpy as np
 from orbax.checkpoint import options as options_lib
 from orbax.checkpoint import test_utils
 from orbax.checkpoint._src.checkpointers import pytree_checkpointer
+import tensorstore as ts
+
+
+def _tensorstore_has_file_io_retries() -> bool:
+  """Returns whether TensorStore has the `file_io_retries` context resource."""
+  try:
+    ts.Context({'file_io_retries': {}})
+  except ValueError:
+    return False
+  return True
 
 
 class PyTreeCheckpointerTest(parameterized.TestCase):
@@ -98,6 +111,30 @@ class PyTreeCheckpointerTest(parameterized.TestCase):
           use_compression=False,
           compression=options_lib.CompressionPreset.ZSTD,
       )
+
+  def test_save_and_restore_with_file_io_retries(self):
+    if not _tensorstore_has_file_io_retries():
+      self.skipTest('TensorStore does not support `file_io_retries`.')
+    self.enter_context(flagsaver.flagsaver(orbax_file_io_max_retries=2))
+    item = {'a': np.arange(16, dtype=np.float32)}
+    path = self.directory / 'ckpt'
+    contexts = []
+    real_open = ts.open
+
+    def recording_open(*args, context=None, **kwargs):
+      contexts.append(context)
+      return real_open(*args, context=context, **kwargs)
+
+    with mock.patch.object(ts, 'open', side_effect=recording_open):
+      with pytree_checkpointer.PyTreeCheckpointer() as ckptr:
+        ckptr.save(path, item)
+        restored = ckptr.restore(path)
+
+    np.testing.assert_array_equal(restored['a'], item['a'])
+    self.assertEqual(
+        {2},
+        {c['file_io_retries'].to_json()['max_retries'] for c in contexts},
+    )
 
 
 if __name__ == '__main__':
