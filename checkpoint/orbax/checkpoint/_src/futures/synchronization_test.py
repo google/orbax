@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import itertools
+import time
 from unittest import mock
 from absl.testing import absltest
 from orbax.checkpoint import options as options_lib
 from orbax.checkpoint._src.futures import synchronization
+from orbax.checkpoint._src.multihost import multihost
 
 
 OperationIdGenerator = synchronization.OperationIdGenerator
@@ -41,6 +43,29 @@ class OperationIdGeneratorTest(absltest.TestCase):
 
     self.assertEqual(operation_id_1, "1")
     self.assertEqual(operation_id_2, "2")
+
+    with self.subTest("sole_host_uses_own_clock"):
+      start_ns = time.time_ns()
+      with OperationIdGenerator.share_operation_id("key", is_source=True):
+        pass
+      self.assertBetween(
+          int(OperationIdGenerator.get_current_operation_id()),
+          start_ns,
+          time.time_ns(),
+      )
+
+    with (
+        self.subTest("no_distributed_client_keeps_counter"),
+        mock.patch.object(
+            multihost,
+            "should_skip_process_sync",
+            autospec=True,
+            return_value=False,
+        ),
+    ):
+      with OperationIdGenerator.share_operation_id("key", is_source=True):
+        pass
+      self.assertEqual(OperationIdGenerator.get_current_operation_id(), "4")
 
 
 class MultihostSynchronizedValueTest(absltest.TestCase):

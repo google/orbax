@@ -447,6 +447,7 @@ def save_checkpointables_impl(
       synchronization.synchronize_next_operation_id(
           prefix=context.multiprocessing_options.barrier_sync_key_prefix,
           processes=context.multiprocessing_options.active_processes,
+          primary_host=context.multiprocessing_options.primary_host,
       )
   )
   recorder = event_tracking.OperationRecorder(

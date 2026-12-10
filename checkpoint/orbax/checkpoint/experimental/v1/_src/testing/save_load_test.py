@@ -34,6 +34,7 @@ import flax
 import grain.python as pygrain
 import jax
 from jax import numpy as jnp
+from jax.experimental import multihost_utils
 import numpy as np
 import optax
 from orbax.checkpoint import test_utils
@@ -1328,7 +1329,7 @@ class SaveLoadTestSuite:
       save_dir = self.directory / 'sync_save'
       ocp.save(save_dir, self.pytree)
       post_save_op_id = int(synchronization.get_operation_id())
-      self.assertEqual(post_save_op_id, initial_op_id + 1)
+      self.assertGreater(post_save_op_id, initial_op_id)
 
     def test_async_save_increments_operation_id(self):
       initial_op_id = int(synchronization.get_operation_id())
@@ -1336,7 +1337,7 @@ class SaveLoadTestSuite:
       response = ocp.save_async(save_dir, self.pytree)
       response.result()
       post_save_op_id = int(synchronization.get_operation_id())
-      self.assertEqual(post_save_op_id, initial_op_id + 1)
+      self.assertGreater(post_save_op_id, initial_op_id)
 
     def test_sync_load_increments_operation_id(self):
       save_dir = self.directory / 'sync_load'
@@ -1346,7 +1347,7 @@ class SaveLoadTestSuite:
       restored = ocp.load(save_dir, self.abstract_pytree)
       self.assertIsNotNone(restored)
       post_load_op_id = int(synchronization.get_operation_id())
-      self.assertEqual(post_load_op_id, initial_op_id + 1)
+      self.assertGreater(post_load_op_id, initial_op_id)
 
     def test_save_then_load_increments_operation_id_sequentially(self):
       initial_op_id = int(synchronization.get_operation_id())
@@ -1355,16 +1356,16 @@ class SaveLoadTestSuite:
           mock.patch.object(monitoring, 'record_operation', autospec=True)
       )
 
-      # 1. Perform save (should increment by 1)
+      # 1. Perform save (should advance the operation id)
       ocp.save(save_dir, self.pytree)
       post_save_op_id = int(synchronization.get_operation_id())
-      self.assertEqual(post_save_op_id, initial_op_id + 1)
+      self.assertGreater(post_save_op_id, initial_op_id)
 
-      # 2. Perform load (should increment by 1 again)
+      # 2. Perform load (should advance the operation id again)
       restored = ocp.load(save_dir, self.abstract_pytree)
       self.assertIsNotNone(restored)
       post_load_op_id = int(synchronization.get_operation_id())
-      self.assertEqual(post_load_op_id, initial_op_id + 2)
+      self.assertGreater(post_load_op_id, post_save_op_id)
 
       # 3. Each logs one BEGIN and one END under its own operation ID.
       begin, end = (
@@ -1372,6 +1373,11 @@ class SaveLoadTestSuite:
           monitoring.OperationEvent.END,
       )
       save_id, load_id = str(post_save_op_id), str(post_load_op_id)
+      # Every host adopts the primary host's ids.
+      multihost_utils.assert_equal(
+          np.frombuffer((save_id + load_id).encode(), np.uint8),
+          'Operation ids differ across hosts.',
+      )
       self.assertEqual(
           [call.args[:2] for call in mock_record.call_args_list],
           [(begin, save_id), (end, save_id), (begin, load_id), (end, load_id)],

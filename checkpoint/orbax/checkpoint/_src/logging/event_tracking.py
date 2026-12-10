@@ -129,7 +129,6 @@ class OperationRecorder:
     self._async_origin = async_origin
     self._primary_host = primary_host
     self._step = current_step() if step is None else step
-    # TODO(b/582858125): Improve uniqueness of operation id.
     self._operation_id = operation_id
     self._storage_type = path_utils.get_storage_type(self._path)
 

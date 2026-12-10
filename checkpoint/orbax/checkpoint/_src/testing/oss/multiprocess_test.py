@@ -301,19 +301,15 @@ def _main(argv):
 
 
 def _sync_operation_id(client, sync_key: str):
-  """Synchronizes the OperationIdGenerator across processes."""
+  """Synchronizes the OperationIdGenerator counters across processes."""
+  generator = synchronization.OperationIdGenerator
+  generator._share_counters.clear()  # pylint: disable=protected-access
+  current = generator.next_operation_id()
   if jax.process_index() == 0:
-    client.key_value_set(
-        sync_key,
-        synchronization.OperationIdGenerator.get_current_operation_id(),
-        allow_overwrite=True,
-    )
+    client.key_value_set(sync_key, str(current), allow_overwrite=True)
   target = int(client.blocking_key_value_get(sync_key, 10000))
-  while (
-      int(synchronization.OperationIdGenerator.get_current_operation_id())
-      < target
-  ):
-    synchronization.OperationIdGenerator.next_operation_id()
+  while current < target:
+    current = generator.next_operation_id()
 
 
 class MultiProcessTest(absltest.TestCase):

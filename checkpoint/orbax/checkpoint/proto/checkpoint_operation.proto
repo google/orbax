@@ -136,7 +136,8 @@ export message CheckpointOperation {
   JobMetadata job_metadata = 1;
   RuntimeMetadata runtime_metadata = 2;
   StorageMetadata storage_metadata = 3;
-  // Operation ID shared across hosts.
+  // Operation ID shared across hosts: the primary host's (or the Pathways
+  // controller's) epoch time in nanoseconds at the start of the operation.
   string operation_id = 4;
   OperationType operation_type = 5;
   int64 step = 6;

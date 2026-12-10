@@ -201,16 +201,20 @@ class Checkpointer(
     )
 
   def synchronize_next_awaitable_signal_operation_id(self):
-    synchronization.OperationIdGenerator.next_operation_id()
-
-    multihost.sync_global_processes(
-        multihost.unique_barrier_key(
-            'next_awaitable_signal_operation_id:sync',
-            prefix=self._barrier_sync_key_prefix,
-        ),
-        timeout=multihost.coordination_timeout(),
-        processes=self._active_processes,
+    key = multihost.unique_barrier_key(
+        'next_awaitable_signal_operation_id:sync',
+        prefix=self._barrier_sync_key_prefix,
     )
+    with synchronization.OperationIdGenerator.share_operation_id(
+        key,
+        is_source=multihost.is_primary_host(self._primary_host),
+        processes=self._active_processes,
+    ):
+      multihost.sync_global_processes(
+          key,
+          timeout=multihost.coordination_timeout(),
+          processes=self._active_processes,
+      )
     logging.vlog(
         1,
         '[process=%s] Synchronized next awaitable signal operation id to %s',
