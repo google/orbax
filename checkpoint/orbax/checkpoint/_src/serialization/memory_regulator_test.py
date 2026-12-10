@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import copy
 import math
+import threading
 from unittest import mock
 
 from absl.testing import absltest
@@ -27,15 +29,22 @@ class MockMemoryProfiler(memory_regulator.MemoryProfiler):
     super().__init__()
     self.started = False
     self.ended = False
+    self.start_count = 0
+    self.end_count = 0
+    self.start_error: Exception | None = None
     self.blocking_time = 0.0
     self.expected_surge = 0.0
     self.total_memory = 0.0
 
   def profiler_start(self):
+    if self.start_error is not None:
+      raise self.start_error
     self.started = True
+    self.start_count += 1
 
   def profiler_end(self):
     self.ended = True
+    self.end_count += 1
 
   def get_prev_blocking_time_sec(self):
     return self.blocking_time
@@ -196,6 +205,75 @@ class MemoryRegulatorTest(parameterized.TestCase):
       with regulator.regulate():
         raise RuntimeError("save failed")
     self.assertTrue(profiler.ended)
+
+  def test_regulate_does_not_end_profiling_when_start_fails(self):
+    profiler = MockMemoryProfiler()
+    profiler.total_memory = 250.0
+    profiler.start_error = RuntimeError("start failed")
+    regulator = memory_regulator.MemoryRegulator(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+
+    with self.assertRaisesRegex(RuntimeError, "start failed"):
+      with regulator.regulate():
+        pass
+    self.assertFalse(profiler.ended)
+
+    # The next call is profiled as usual.
+    profiler.start_error = None
+    with regulator.regulate():
+      self.assertEqual(profiler.start_count, 1)
+    self.assertEqual(profiler.end_count, 1)
+
+  def test_regulate_skips_overlapping_call(self):
+    profiler = MockMemoryProfiler()
+    profiler._peak_usage_bytes = int(100 * 1024**3)
+    profiler.total_memory = 250.0
+    regulator = memory_regulator.MemoryRegulator(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+
+    with regulator.regulate() as limit_bytes:
+      with self.assertLogs(level="WARNING") as logs:
+        with regulator.regulate() as overlapping_limit_bytes:
+          pass
+      # The overlapping call left the profiler measuring the first block.
+      self.assertEqual(profiler.start_count, 1)
+      self.assertEqual(profiler.end_count, 0)
+
+    self.assertEqual(profiler.end_count, 1)
+    self.assertEqual(limit_bytes, 60 * 1024**3)
+    # The overlapping call did not step the controller.
+    self.assertEqual(overlapping_limit_bytes, 60 * 1024**3)
+    self.assertEqual(regulator.current_limit_bytes, 60 * 1024**3)
+    self.assertLen(logs.output, 1)
+    self.assertIn("still being profiled", logs.output[0])
+
+    # Calls are regulated again once the first block has exited.
+    with regulator.regulate() as next_limit_bytes:
+      pass
+    self.assertEqual(profiler.start_count, 2)
+    self.assertEqual(profiler.end_count, 2)
+    self.assertEqual(next_limit_bytes, 80 * 1024**3)
+
+  def test_regulate_can_exit_on_another_thread(self):
+    profiler = MockMemoryProfiler()
+    profiler.total_memory = 250.0
+    regulator = memory_regulator.MemoryRegulator(
+        max_memory_limit_gib=80.0, profiler=profiler
+    )
+    stack = contextlib.ExitStack()
+    stack.enter_context(regulator.regulate())
+
+    thread = threading.Thread(target=stack.close)
+    thread.start()
+    thread.join()
+
+    self.assertEqual(profiler.end_count, 1)
+    # The next call is not mistaken for an overlapping one.
+    with regulator.regulate():
+      self.assertEqual(profiler.start_count, 2)
+    self.assertEqual(profiler.end_count, 2)
 
   def test_regulate_requires_profiler(self):
     regulator = memory_regulator.MemoryRegulator(max_memory_limit_gib=80.0)
