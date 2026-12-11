@@ -67,7 +67,7 @@ def _should_create_directories_synchronously(
 def _should_defer_destination_preparation(
     context: context_lib.Context, partial_save: bool
 ) -> bool:
-  """Opt-in: check for / remove an existing destination in the background."""
+  """Whether to check for / remove an existing destination in the background."""
   return (
       context.file_options.skip_sync_file_validations
       and not _should_create_directories_synchronously(context, partial_save)

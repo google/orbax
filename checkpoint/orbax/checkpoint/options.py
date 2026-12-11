@@ -117,12 +117,12 @@ class FileOptions:
       checks for and removes an existing destination in the background
       directory-creation thread instead of before `save()` returns. With
       `force=False`, an existing destination then raises when the save is
-      awaited (e.g. `wait_until_finished()`). Default is False.
+      awaited (e.g. `wait_until_finished()`). Default is True.
   """
 # pyformat: enable
 
   path_permission_mode: int | None = None
-  skip_sync_file_validations: bool = False
+  skip_sync_file_validations: bool = True
 
 
 @dataclasses.dataclass

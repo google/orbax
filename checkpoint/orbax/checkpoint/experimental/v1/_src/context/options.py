@@ -230,13 +230,13 @@ class FileOptions(_ActiveContextGuard):
       saves check for and remove an existing destination in the background
       directory-creation thread instead of in the blocking phase. With
       `overwrite=False`, an existing destination then raises when the save is
-      awaited. Default is False. Deletion recovery records are still checked
+      awaited. Default is True. Deletion recovery records are still checked
       to prevent overwriting an unfinished partial deletion.
   """
 
   path_permission_mode: int | None = None
   path_class: type[path_types.Path] = epath.Path
-  skip_sync_file_validations: bool = False
+  skip_sync_file_validations: bool = True
 
   def v0(self) -> v0_options_lib.FileOptions:
     """Converts this :py:class:`~.v1.options.FileOptions` to a v0 :py:class:`~orbax.checkpoint.options.FileOptions`."""

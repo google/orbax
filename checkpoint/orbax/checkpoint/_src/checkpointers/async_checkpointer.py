@@ -666,7 +666,7 @@ class AsyncCheckpointer(checkpointer.Checkpointer):
       **kwargs,
   ):
     directory = tmpdir.get_final()
-    # Opt-in: defer destination preparation to the background thread.
+    # Defer destination preparation to the background thread unless opted out.
     defer_preparation = (
         self._create_directories_asynchronously
         and self._file_options.skip_sync_file_validations

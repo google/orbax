@@ -572,23 +572,30 @@ class AsyncCheckpointerTest(
   def _checkpointer_with_file_options(
       self, skip_sync_file_validations, **kwargs
   ):
+    file_options = None  # `None` keeps the default `FileOptions`.
+    if skip_sync_file_validations is not None:
+      file_options = options_lib.FileOptions(
+          skip_sync_file_validations=skip_sync_file_validations
+      )
     return self.checkpointer(
-        PyTreeCheckpointHandler(),
-        file_options=options_lib.FileOptions(
-            skip_sync_file_validations=skip_sync_file_validations
-        ),
-        **kwargs,
+        PyTreeCheckpointHandler(), file_options=file_options, **kwargs
     )
 
-  @parameterized.parameters((False,), (True,))
-  def test_existing_destination_error(self, skip_sync_file_validations):
+  @parameterized.named_parameters(
+      ('blocking', False, False),
+      ('deferred', True, True),
+      ('default_deferred', None, True),
+  )
+  def test_existing_destination_error(
+      self, skip_sync_file_validations, deferred
+  ):
     """Collision raises in `save()`, or on wait when preparation is deferred."""
     checkpointer = self._checkpointer_with_file_options(
         skip_sync_file_validations
     )
     checkpointer.save(self.directory, self.pytree)
     self.wait_if_async(checkpointer)
-    if skip_sync_file_validations:
+    if deferred:
       checkpointer.save(self.directory, self.doubled_pytree)
       with self.assertRaisesRegex(ValueError, 'already exists'):
         checkpointer.wait_until_finished()

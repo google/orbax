@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `array_metadatas/` is absent from the checkpoint (matching
   `SingleReplicaArrayHandler.deserialize()`). Stored `array_metadata_store`
   metadata still takes precedence when present.
+- `FileOptions.skip_sync_file_validations` (V0 and #v1) now defaults to `True`:
+  async saves check for and remove an existing destination in the background
+  directory-creation thread. With `force=False` / `overwrite=False`, an
+  existing destination raises when the save is awaited (e.g.
+  `wait_until_finished()`) instead of from `save()`. Set it to `False` to
+  restore the previous behavior. `emergency.CheckpointManager` keeps it
+  disabled.
 
 ## [0.12.13] - 2026-11-30
 

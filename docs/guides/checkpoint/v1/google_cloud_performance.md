@@ -92,8 +92,7 @@ disaster recovery is required.
     saves from aborting prematurely.
     ```
 
-*   **`ctx.file.skip_sync_file_validations = True`** *(Default: `False`; use
-    with caution)*
+*   **`ctx.file.skip_sync_file_validations = True`** *(Default: `True`)*
 
     ```{dropdown} Why?
     Moves destination existence checks and overwrite directory cleanup
@@ -105,7 +104,7 @@ disaster recovery is required.
     when saving duplicate checkpoints (e.g., with `overwrite=False`) or hitting
     path validation errors. Those errors will still surface, just later (when
     starting a subsequent save or explicitly awaiting completion), potentially
-    leading to wasted training time.
+    leading to wasted training time. Set it to `False` to fail fast instead.
     ```
 
 **Save Atomicity**
