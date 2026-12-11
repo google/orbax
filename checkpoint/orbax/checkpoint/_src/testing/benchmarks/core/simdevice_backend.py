@@ -19,7 +19,7 @@ allocating device memory or doing math. A benchmark YAML opts in with a
 `simdevice:` block (see `configs.SimDeviceConfig`); `activate` must then run
 before any JAX backend starts, i.e. before the first `jax.devices()`.
 
-With `num_processes > 1`, each simulated host is its own process.
+Each simulated host is its own process. When the config has several,
 `run_local_cluster` starts them as child processes: all of them on a single
 machine, or an even share of them on each task of a multi-task launch (Borg,
 GKE, GCE VMs; see `launch_env`). A launcher can also start every simulated
@@ -57,9 +57,9 @@ _active_config: configs.SimDeviceConfig | None = None
 def render_topology_yaml(config: configs.SimDeviceConfig) -> str:
   """Returns the SimDevice topology YAML for `config`.
 
-  The file is shared by every simulated host. Per-host identity (process id,
-  barrier address) is set through SimDevice's environment variables instead,
-  because a barrier address in the YAML would override them.
+  The file is shared by every simulated host. What differs between the hosts
+  (process id, barrier address) is set through SimDevice's environment
+  variables.
 
   Args:
     config: The simulated cluster.
@@ -67,12 +67,13 @@ def render_topology_yaml(config: configs.SimDeviceConfig) -> str:
   topology: dict[str, list[int] | int] = {
       'mesh_dimensions': list(config.topology)
   }
+  if config.chips_per_host_bounds is not None:
+    topology['chips_per_host_bounds'] = list(config.chips_per_host_bounds)
   if config.num_slices is not None:
     topology['num_slices'] = config.num_slices
   return yaml.safe_dump({
       'device': {'type': config.device_type},
       'topology': topology,
-      'orchestration': {'num_processes': config.num_processes},
   })
 
 
@@ -187,8 +188,8 @@ def _local_process_ids(
     return range(config.num_processes)
   if config.num_processes % launch.num_tasks:
     raise ValueError(
-        f'simdevice.num_processes ({config.num_processes}) must be a multiple'
-        f' of the number of launcher tasks ({launch.num_tasks}).'
+        f'The number of simulated hosts ({config.num_processes}) must be a'
+        f' multiple of the number of launcher tasks ({launch.num_tasks}).'
     )
   per_task = config.num_processes // launch.num_tasks
   return range(launch.task_id * per_task, (launch.task_id + 1) * per_task)
