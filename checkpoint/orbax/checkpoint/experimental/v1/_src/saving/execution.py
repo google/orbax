@@ -25,13 +25,13 @@ import uuid
 from absl import logging
 import jax
 import numpy as np
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.logging import event_tracking
-from orbax.checkpoint._src.metadata import step_metadata_serialization
-from orbax.checkpoint._src.path import atomicity
-from orbax.checkpoint._src.path import atomicity_types
-from orbax.checkpoint._src.path.snapshot import snapshot as snapshot_lib
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.logging import event_tracking
+from orbax.checkpoint.v0._src.metadata import step_metadata_serialization
+from orbax.checkpoint.v0._src.path import atomicity
+from orbax.checkpoint.v0._src.path import atomicity_types
+from orbax.checkpoint.v0._src.path.snapshot import snapshot as snapshot_lib
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import resolution as handler_resolution
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types

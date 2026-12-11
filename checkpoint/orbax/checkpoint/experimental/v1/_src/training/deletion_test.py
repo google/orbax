@@ -27,7 +27,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
 import numpy as np
-from orbax.checkpoint._src.path import deleter
+from orbax.checkpoint.v0._src.path import deleter
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.deletion import execution
 from orbax.checkpoint.experimental.v1._src.deletion import metadata

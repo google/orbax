@@ -21,9 +21,9 @@ import asyncio
 import os
 from urllib import parse
 
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import deleter
-from orbax.checkpoint._src.path import gcs_utils
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import deleter
+from orbax.checkpoint.v0._src.path import gcs_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.metadata import serialization as metadata_serialization

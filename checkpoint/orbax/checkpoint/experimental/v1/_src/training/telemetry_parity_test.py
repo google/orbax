@@ -33,10 +33,10 @@ from jax.experimental import multihost_utils
 import numpy as np
 from orbax.checkpoint import args as args_lib
 from orbax.checkpoint import checkpoint_manager
-from orbax.checkpoint._src.logging import abstract_logger
-from orbax.checkpoint._src.logging import monitoring
-from orbax.checkpoint._src.multihost import multihost
 import orbax.checkpoint.experimental.v1 as ocp
+from orbax.checkpoint.v0._src.logging import abstract_logger
+from orbax.checkpoint.v0._src.logging import monitoring
+from orbax.checkpoint.v0._src.multihost import multihost
 
 save_decision_policies = ocp.training.save_decision_policies
 preservation_policies = ocp.training.preservation_policies

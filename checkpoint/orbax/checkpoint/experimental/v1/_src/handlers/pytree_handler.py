@@ -25,13 +25,13 @@ from absl import logging
 import jax
 import numpy as np
 from orbax.checkpoint import options as v0_options_lib
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.futures import synchronization
-from orbax.checkpoint._src.handlers import base_pytree_checkpoint_handler
-from orbax.checkpoint._src.handlers import partial_save_utils
-from orbax.checkpoint._src.metadata import array_metadata_store as array_metadata_store_lib
-from orbax.checkpoint._src.metadata import tree as tree_metadata
-from orbax.checkpoint._src.serialization import type_handlers as type_handlers_v0
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.futures import synchronization
+from orbax.checkpoint.v0._src.handlers import base_pytree_checkpoint_handler
+from orbax.checkpoint.v0._src.handlers import partial_save_utils
+from orbax.checkpoint.v0._src.metadata import array_metadata_store as array_metadata_store_lib
+from orbax.checkpoint.v0._src.metadata import tree as tree_metadata
+from orbax.checkpoint.v0._src.serialization import type_handlers as type_handlers_v0
 from orbax.checkpoint._src.serialization import types as v0_serialization_types
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib

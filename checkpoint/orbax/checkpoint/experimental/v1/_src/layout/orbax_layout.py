@@ -20,12 +20,12 @@ import enum
 from typing import Any, Awaitable
 
 from absl import logging
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.metadata import step_metadata_serialization
-from orbax.checkpoint._src.multihost import multihost
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import fs_probe
-from orbax.checkpoint._src.path import temporary_paths
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.metadata import step_metadata_serialization
+from orbax.checkpoint.v0._src.multihost import multihost
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import fs_probe
+from orbax.checkpoint.v0._src.path import temporary_paths
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.deletion import metadata as deletion_metadata
 from orbax.checkpoint.experimental.v1._src.handlers import registration

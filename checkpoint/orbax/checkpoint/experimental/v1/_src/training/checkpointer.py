@@ -26,11 +26,11 @@ from typing import Any, Callable, Iterable, Sequence
 from absl import logging
 from etils import epy
 from orbax.checkpoint import checkpoint_manager
-from orbax.checkpoint._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
-from orbax.checkpoint._src.logging import abstract_logger
-from orbax.checkpoint._src.logging import event_tracking
-from orbax.checkpoint._src.logging import standard_logger
-from orbax.checkpoint._src.logging import step_statistics
+from orbax.checkpoint.v0._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
+from orbax.checkpoint.v0._src.logging import abstract_logger
+from orbax.checkpoint.v0._src.logging import event_tracking
+from orbax.checkpoint.v0._src.logging import standard_logger
+from orbax.checkpoint.v0._src.logging import step_statistics
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.deletion import execution as deletion_execution
 from orbax.checkpoint.experimental.v1._src.deletion import validation as deletion_validation

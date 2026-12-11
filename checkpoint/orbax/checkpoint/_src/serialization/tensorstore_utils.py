@@ -31,14 +31,14 @@ from etils import epath
 import jax
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.arrays import subchunking
-from orbax.checkpoint._src.arrays import types as arrays_types
-from orbax.checkpoint._src.metadata import array_metadata
-from orbax.checkpoint._src.metadata import sharding as sharding_metadata
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import gcs_utils
-from orbax.checkpoint._src.serialization import ocdbt_process_spec as ocdbt_process_spec_lib
+from orbax.checkpoint.v0._src.arrays import subchunking
+from orbax.checkpoint.v0._src.arrays import types as arrays_types
+from orbax.checkpoint.v0._src.metadata import array_metadata
+from orbax.checkpoint.v0._src.metadata import sharding as sharding_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import gcs_utils
+from orbax.checkpoint.v0._src.serialization import ocdbt_process_spec as ocdbt_process_spec_lib
 from orbax.checkpoint._src.serialization import types
 import tensorstore as ts
 

@@ -29,14 +29,14 @@ from etils import epath
 import jax
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.arrays import types as arrays_types
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.metadata import empty_values
-from orbax.checkpoint._src.metadata import pytree_metadata_options as pytree_metadata_options_lib
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.path import types as path_types
-from orbax.checkpoint._src.serialization import limits
-from orbax.checkpoint._src.tree import types as tree_types
+from orbax.checkpoint.v0._src.arrays import types as arrays_types
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.metadata import empty_values
+from orbax.checkpoint.v0._src.metadata import pytree_metadata_options as pytree_metadata_options_lib
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.path import types as path_types
+from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.tree import types as tree_types
 import tensorstore as ts
 
 PyTreeMetadataOptions = pytree_metadata_options_lib.PyTreeMetadataOptions

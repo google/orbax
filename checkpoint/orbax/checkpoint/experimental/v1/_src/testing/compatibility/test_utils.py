@@ -20,8 +20,8 @@ from etils import epath
 import jax
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.metadata import sharding as sharding_metadata
-from orbax.checkpoint._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.metadata import sharding as sharding_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
 from orbax.checkpoint.experimental.v1._src.serialization import array_leaf_handler
 
 

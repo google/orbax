@@ -16,21 +16,21 @@
 
 # pylint: disable=g-importing-member, g-bad-import-order
 
-from orbax.checkpoint._src.metadata.checkpoint import RootMetadata
-from orbax.checkpoint._src.metadata.checkpoint import StepMetadata
-from orbax.checkpoint._src.metadata.checkpoint import MetadataStore
-from orbax.checkpoint._src.metadata.checkpoint import metadata_store
-from orbax.checkpoint._src.metadata.step_metadata_serialization import get_step_metadata
+from orbax.checkpoint.v0._src.metadata.checkpoint import RootMetadata
+from orbax.checkpoint.v0._src.metadata.checkpoint import StepMetadata
+from orbax.checkpoint.v0._src.metadata.checkpoint import MetadataStore
+from orbax.checkpoint.v0._src.metadata.checkpoint import metadata_store
+from orbax.checkpoint.v0._src.metadata.step_metadata_serialization import get_step_metadata
 
-from orbax.checkpoint._src.metadata.sharding import ShardingMetadata
-from orbax.checkpoint._src.metadata.sharding import NamedShardingMetadata
-from orbax.checkpoint._src.metadata.sharding import SingleDeviceShardingMetadata
+from orbax.checkpoint.v0._src.metadata.sharding import ShardingMetadata
+from orbax.checkpoint.v0._src.metadata.sharding import NamedShardingMetadata
+from orbax.checkpoint.v0._src.metadata.sharding import SingleDeviceShardingMetadata
 
 from orbax.checkpoint.metadata import value
 from orbax.checkpoint.metadata import tree
 
 # Prefer to use metadata.value instead of the following symbols.
-from orbax.checkpoint._src.metadata.value import Metadata
+from orbax.checkpoint.v0._src.metadata.value import Metadata
 from orbax.checkpoint.metadata.value import ArrayMetadata
 from orbax.checkpoint.metadata.value import StringMetadata
 from orbax.checkpoint.metadata.value import ScalarMetadata

@@ -24,9 +24,9 @@ from absl.testing import parameterized
 from etils import epath
 import jax.numpy as jnp
 from orbax.checkpoint import options as v0_options_lib
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.serialization import limits
-from orbax.checkpoint._src.serialization import memory_regulator as memory_regulator_lib
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import memory_regulator as memory_regulator_lib
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as ocp_options
 from orbax.checkpoint.experimental.v1._src.partial import saving as partial_saving
@@ -155,7 +155,7 @@ class MemoryOptionsTest(parameterized.TestCase):
     ctx.memory.copy_device_arrays_for_async_transfer = True
     with ctx:
       with mock.patch(
-          'orbax.checkpoint._src.handlers.base_pytree_checkpoint_handler.BasePyTreeCheckpointHandler',
+          'orbax.checkpoint.v0._src.handlers.base_pytree_checkpoint_handler.BasePyTreeCheckpointHandler',
           autospec=True,
       ) as mock_handler_class:
         # Mock async_save to return a future as expected by PyTreeHandler.save

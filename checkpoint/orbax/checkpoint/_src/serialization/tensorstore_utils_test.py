@@ -23,9 +23,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
 import numpy as np
-from orbax.checkpoint._src.arrays import subchunking
-from orbax.checkpoint._src.arrays import types
-from orbax.checkpoint._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.arrays import subchunking
+from orbax.checkpoint.v0._src.arrays import types
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
 from orbax.checkpoint._src.serialization import tensorstore_utils as ts_utils
 from orbax.checkpoint._src.serialization import types as serialization_types
 import tensorstore as ts

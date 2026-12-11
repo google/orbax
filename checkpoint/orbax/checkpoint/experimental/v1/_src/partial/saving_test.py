@@ -24,9 +24,9 @@ from absl.testing import parameterized
 from etils import epath
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.logging import monitoring
-from orbax.checkpoint._src.path.snapshot import snapshot
-from orbax.checkpoint._src.tree import structure_utils as tree_structure_utils
+from orbax.checkpoint.v0._src.logging import monitoring
+from orbax.checkpoint.v0._src.path.snapshot import snapshot
+from orbax.checkpoint.v0._src.tree import structure_utils as tree_structure_utils
 from orbax.checkpoint.experimental.v1._src.handlers import pytree_handler
 from orbax.checkpoint.experimental.v1._src.loading import loading
 from orbax.checkpoint.experimental.v1._src.metadata import loading as metadata_loading

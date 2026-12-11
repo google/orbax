@@ -24,9 +24,9 @@ from orbax.checkpoint import args
 from orbax.checkpoint import checkpoint_manager
 from orbax.checkpoint import options as v0_options_lib
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import atomicity
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import atomicity
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as v1_options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout

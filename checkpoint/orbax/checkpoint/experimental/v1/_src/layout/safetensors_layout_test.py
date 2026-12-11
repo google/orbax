@@ -22,7 +22,7 @@ from absl.testing import parameterized
 from etils import epath
 import jax
 import numpy as np
-from orbax.checkpoint._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import limits
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout

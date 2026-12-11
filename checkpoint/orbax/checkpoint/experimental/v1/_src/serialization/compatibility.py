@@ -25,12 +25,12 @@ import jax
 from jax import tree_util as jtu
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.metadata import sharding as sharding_metadata
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.multihost import multihost
-from orbax.checkpoint._src.serialization import type_handler_registry
-from orbax.checkpoint._src.serialization import type_handlers as type_handlers_v0
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.metadata import sharding as sharding_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.multihost import multihost
+from orbax.checkpoint.v0._src.serialization import type_handler_registry
+from orbax.checkpoint.v0._src.serialization import type_handlers as type_handlers_v0
 from orbax.checkpoint._src.serialization import types as types_v0
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.path import types as path_types

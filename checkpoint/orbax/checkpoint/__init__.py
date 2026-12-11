@@ -38,9 +38,10 @@ from orbax.checkpoint import tree
 from orbax.checkpoint import type_handlers
 from orbax.checkpoint import utils
 from orbax.checkpoint import version
+
 # TODO(cpgaffney): Import the public multihost API.
-from orbax.checkpoint._src.multihost import multihost
-from orbax.checkpoint._src.path import step
+from orbax.checkpoint.v0._src.multihost import multihost
+from orbax.checkpoint.v0._src.path import step
 
 from orbax.checkpoint.future import Future
 
@@ -55,43 +56,44 @@ from orbax.checkpoint.checkpoint_manager import CheckpointManager
 from orbax.checkpoint.checkpoint_manager import AsyncOptions
 from orbax.checkpoint.checkpoint_manager import CheckpointManagerOptions
 
-from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import RestoreArgs
-from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import ArrayRestoreArgs
-from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import SaveArgs
+from orbax.checkpoint.v0._src.handlers.pytree_checkpoint_handler import RestoreArgs
+from orbax.checkpoint.v0._src.handlers.pytree_checkpoint_handler import ArrayRestoreArgs
+from orbax.checkpoint.v0._src.handlers.pytree_checkpoint_handler import SaveArgs
 
 # Important handlers.
-from orbax.checkpoint._src.handlers.checkpoint_handler import CheckpointHandler
-from orbax.checkpoint._src.handlers.async_checkpoint_handler import AsyncCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.checkpoint_handler import CheckpointHandler
+from orbax.checkpoint.v0._src.handlers.async_checkpoint_handler import AsyncCheckpointHandler
 
-from orbax.checkpoint._src.handlers.array_checkpoint_handler import ArrayCheckpointHandler
-from orbax.checkpoint._src.handlers.composite_checkpoint_handler import CompositeCheckpointHandler
-from orbax.checkpoint._src.handlers.composite_checkpoint_handler import CompositeOptions
-from orbax.checkpoint._src.handlers.json_checkpoint_handler import JsonCheckpointHandler
-from orbax.checkpoint._src.handlers.proto_checkpoint_handler import ProtoCheckpointHandler
-from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import PyTreeCheckpointHandler
-from orbax.checkpoint._src.handlers.random_key_checkpoint_handler import JaxRandomKeyCheckpointHandler
-from orbax.checkpoint._src.handlers.random_key_checkpoint_handler import NumpyRandomKeyCheckpointHandler
-from orbax.checkpoint._src.handlers.standard_checkpoint_handler import StandardCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.array_checkpoint_handler import ArrayCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.composite_checkpoint_handler import CompositeCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.composite_checkpoint_handler import CompositeOptions
+from orbax.checkpoint.v0._src.handlers.json_checkpoint_handler import JsonCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.proto_checkpoint_handler import ProtoCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.pytree_checkpoint_handler import PyTreeCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.random_key_checkpoint_handler import JaxRandomKeyCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.random_key_checkpoint_handler import NumpyRandomKeyCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.standard_checkpoint_handler import StandardCheckpointHandler
 
-from orbax.checkpoint._src.handlers.handler_registration import CheckpointHandlerRegistry
-from orbax.checkpoint._src.handlers.handler_registration import DefaultCheckpointHandlerRegistry
+from orbax.checkpoint.v0._src.handlers.handler_registration import CheckpointHandlerRegistry
+from orbax.checkpoint.v0._src.handlers.handler_registration import DefaultCheckpointHandlerRegistry
 
 # This class should be regarded as internal-only, and may be removed without
 # warning.
-from orbax.checkpoint._src.handlers.base_pytree_checkpoint_handler import BasePyTreeCheckpointHandler
+from orbax.checkpoint.v0._src.handlers.base_pytree_checkpoint_handler import BasePyTreeCheckpointHandler
 
+from orbax.checkpoint import v0
 from orbax.checkpoint.experimental import v1
 
 # Test utils.
 from orbax.checkpoint import test_utils
 
-from orbax.checkpoint._src.serialization.type_handlers import PLACEHOLDER
+from orbax.checkpoint.v0._src.serialization.type_handlers import PLACEHOLDER
 
 # A new PyPI release will be pushed everytime `__version__` is increased.
 __version__ = version.__version__
 del version
 
-from orbax.checkpoint._src.logging import monitoring as _orbax_monitoring
+from orbax.checkpoint.v0._src.logging import monitoring as _orbax_monitoring
 
 _orbax_monitoring.initialize_from_env()
 del _orbax_monitoring

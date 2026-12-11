@@ -17,8 +17,8 @@
 import threading
 from typing import Sequence
 from absl import logging
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.futures import synchronization
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.futures import synchronization
 from orbax.checkpoint.experimental.v1._src.synchronization import multihost
 from orbax.checkpoint.experimental.v1._src.synchronization import signaling_client
 

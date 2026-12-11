@@ -19,11 +19,11 @@ from etils import epath
 import numpy as np
 from orbax.checkpoint import args
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.checkpointers import checkpointer
-from orbax.checkpoint._src.checkpointers import standard_checkpointer
-from orbax.checkpoint._src.handlers import composite_checkpoint_handler
-from orbax.checkpoint._src.handlers import standard_checkpoint_handler
-from orbax.checkpoint._src.path import async_path
+from orbax.checkpoint.v0._src.checkpointers import checkpointer
+from orbax.checkpoint.v0._src.checkpointers import standard_checkpointer
+from orbax.checkpoint.v0._src.handlers import composite_checkpoint_handler
+from orbax.checkpoint.v0._src.handlers import standard_checkpoint_handler
+from orbax.checkpoint.v0._src.path import async_path
 from orbax.checkpoint.checkpoint_manager import CheckpointManager
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.layout import orbax_v0_layout

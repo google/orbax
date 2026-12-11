@@ -19,7 +19,7 @@ from typing import Generic, Iterator, Protocol, Sequence, TypeVar
 
 from absl import logging
 from etils import epath
-from orbax.checkpoint._src.path import step as step_lib
+from orbax.checkpoint.v0._src.path import step as step_lib
 from orbax.checkpoint.experimental.v1._src.training.metadata import types as training_metadata_types
 
 CheckpointMetadata = training_metadata_types.CheckpointMetadata

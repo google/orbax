@@ -57,13 +57,13 @@ import humanize
 import jax
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.arrays import numpy_utils
-from orbax.checkpoint._src.arrays import types as arrays_types
-from orbax.checkpoint._src.multihost import multihost
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import fs_probe
-from orbax.checkpoint._src.serialization import limits
-from orbax.checkpoint._src.tree import utils as tree_utils
+from orbax.checkpoint.v0._src.arrays import numpy_utils
+from orbax.checkpoint.v0._src.arrays import types as arrays_types
+from orbax.checkpoint.v0._src.multihost import multihost
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import fs_probe
+from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.tree import utils as tree_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types

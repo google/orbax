@@ -19,7 +19,7 @@ from typing import Any, cast
 import jax
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.arrays import abstract_arrays
+from orbax.checkpoint.v0._src.arrays import abstract_arrays
 from orbax.checkpoint.experimental.v1._src.serialization import numpy_leaf_handler
 from orbax.checkpoint.experimental.v1._src.tree import types as tree_types
 

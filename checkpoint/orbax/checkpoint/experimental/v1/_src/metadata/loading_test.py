@@ -19,7 +19,7 @@ from etils import epath
 import jax
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib

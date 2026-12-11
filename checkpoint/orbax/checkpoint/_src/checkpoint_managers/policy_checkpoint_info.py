@@ -14,34 +14,9 @@
 
 """Checkpoint info for checkpoint policies."""
 
-import datetime
-from typing import Any, Protocol, TYPE_CHECKING
+# pylint: disable=g-bad-import-order,g-importing-member,unused-import,unused-wildcard-import,wildcard-import
+import sys
+from orbax.checkpoint.v0._src.checkpoint_managers import policy_checkpoint_info as _mod
+from orbax.checkpoint.v0._src.checkpoint_managers.policy_checkpoint_info import *
 
-
-class PolicyCheckpointInfo(Protocol):
-  """Protocol for info about checkpoint policies."""
-
-  # Declare read-only properties for static type checkers so read-only
-  # implementations (such as v1 `CheckpointMetadata`) satisfy this protocol,
-  # while keeping plain annotations at runtime so `@dataclass` subclasses that
-  # inherit from `PolicyCheckpointInfo` do not inherit read-only descriptors.
-  # TODO: b/595691995 - Remove the TYPE_CHECKING guard once external dataclass
-  # subclasses stop inheriting from `PolicyCheckpointInfo`.
-  if TYPE_CHECKING:
-
-    @property
-    def step(self) -> int:
-      ...
-
-    @property
-    def metrics(self) -> Any | None:
-      ...
-
-    @property
-    def time(self) -> datetime.datetime:
-      ...
-
-  else:
-    step: int
-    metrics: Any | None
-    time: datetime.datetime
+sys.modules[__name__] = _mod

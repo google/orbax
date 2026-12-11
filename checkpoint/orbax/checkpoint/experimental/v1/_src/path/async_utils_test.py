@@ -18,9 +18,9 @@ import unittest
 from unittest import mock
 from absl.testing import absltest
 from etils import epath
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import atomicity
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import atomicity
 from orbax.checkpoint.experimental.v1._src.path import async_utils
 from orbax.checkpoint.experimental.v1._src.synchronization import synchronization
 

@@ -20,7 +20,7 @@ import concurrent.futures
 import time
 from absl import logging
 import jax
-from orbax.checkpoint._src.futures import future
+from orbax.checkpoint.v0._src.futures import future
 
 
 class FuturesAwaitable:

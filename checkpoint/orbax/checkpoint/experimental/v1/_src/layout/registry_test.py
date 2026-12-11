@@ -21,9 +21,9 @@ from absl.testing import parameterized
 from etils import epath
 import numpy as np
 from orbax.checkpoint import args
-from orbax.checkpoint._src.checkpointers import checkpointer
-from orbax.checkpoint._src.handlers import composite_checkpoint_handler
-from orbax.checkpoint._src.handlers import standard_checkpoint_handler
+from orbax.checkpoint.v0._src.checkpointers import checkpointer
+from orbax.checkpoint.v0._src.handlers import composite_checkpoint_handler
+from orbax.checkpoint.v0._src.handlers import standard_checkpoint_handler
 from orbax.checkpoint.checkpoint_manager import CheckpointManager
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.layout import orbax_layout

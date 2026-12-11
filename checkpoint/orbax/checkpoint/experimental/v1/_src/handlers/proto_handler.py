@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Type
 
 from google.protobuf import message
 from google.protobuf import text_format
-from orbax.checkpoint._src.path import async_path
+from orbax.checkpoint.v0._src.path import async_path
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types
 from orbax.checkpoint.experimental.v1._src.path import types as path_types

@@ -22,9 +22,9 @@ from typing import Awaitable, Iterable, Sequence
 
 from absl import logging
 import jax
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import atomicity_types
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import atomicity_types
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.path import types
 from orbax.checkpoint.experimental.v1._src.synchronization import multihost

@@ -26,7 +26,7 @@ from etils import epath
 import jax
 from orbax.checkpoint import checkpoint_args as v0_args
 from orbax.checkpoint import handlers as v0_handlers
-from orbax.checkpoint._src import asyncio_utils
+from orbax.checkpoint.v0._src import asyncio_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types
 from orbax.checkpoint.experimental.v1._src.path import types as path_types

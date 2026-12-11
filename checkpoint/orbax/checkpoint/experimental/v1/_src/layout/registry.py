@@ -19,8 +19,8 @@ import asyncio
 from typing import Any
 
 from absl import logging
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.path import fs_probe
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.path import fs_probe
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.deletion import metadata as deletion_metadata

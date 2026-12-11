@@ -21,7 +21,7 @@ from absl.testing import parameterized
 import jax
 import numpy as np
 import optax
-from orbax.checkpoint._src.testing import test_tree_utils
+from orbax.checkpoint.v0._src.testing import test_tree_utils
 from orbax.checkpoint.experimental.v1._src.loading import validation
 
 

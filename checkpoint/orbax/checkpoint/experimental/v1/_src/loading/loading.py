@@ -24,8 +24,8 @@ from typing import Any, Protocol, TypeVar
 from absl import logging
 import jax
 
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.logging import event_tracking
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.logging import event_tracking
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types

@@ -25,8 +25,8 @@ from unittest import mock
 from absl.testing import parameterized
 from etils import epath
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.path import atomicity
-from orbax.checkpoint._src.serialization import serialization
+from orbax.checkpoint.v0._src.path import atomicity
+from orbax.checkpoint.v0._src.serialization import serialization
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.path import step as path_step_lib
