@@ -173,7 +173,7 @@ class TestParseSimDeviceConfig(parameterized.TestCase):
         'simdevice': {
             'device_type': 'v7x',
             'topology': [4, 4, 1],
-            'num_processes': 2,
+            'chips_per_host_bounds': [4, 2, 1],
             'fabricated_fill_seed': 7,
             'num_slices': 2,
             'timeout_seconds': 600,
@@ -185,18 +185,21 @@ class TestParseSimDeviceConfig(parameterized.TestCase):
         config_lib.SimDeviceConfig(
             device_type='v7x',
             topology=(4, 4, 1),
-            num_processes=2,
+            chips_per_host_bounds=(4, 2, 1),
             fabricated_fill_seed=7,
             num_slices=2,
             timeout_seconds=600,
         ),
     )
+    # 2 hosts in each of the 2 slices.
+    self.assertEqual(config.num_processes, 4)
 
   def test_defaults(self):
     config = self._parse(
         {'simdevice': {'device_type': 'v6e', 'topology': [2, 2, 1]}}
     )
 
+    self.assertIsNone(config.chips_per_host_bounds)
     self.assertEqual(config.num_processes, 1)
     self.assertIsNone(config.fabricated_fill_seed)
     self.assertIsNone(config.num_slices)
@@ -249,11 +252,38 @@ class TestParseSimDeviceConfig(parameterized.TestCase):
           error='topology',
       ),
       dict(
-          testcase_name='zero_processes',
+          testcase_name='two_host_bounds',
           block={
               'device_type': 'v6e',
               'topology': [2, 2, 1],
-              'num_processes': 0,
+              'chips_per_host_bounds': [2, 1],
+          },
+          error='chips_per_host_bounds',
+      ),
+      dict(
+          testcase_name='zero_host_bound',
+          block={
+              'device_type': 'v6e',
+              'topology': [2, 2, 1],
+              'chips_per_host_bounds': [2, 0, 1],
+          },
+          error='chips_per_host_bounds',
+      ),
+      dict(
+          testcase_name='host_bounds_do_not_divide_topology',
+          block={
+              'device_type': 'v6e',
+              'topology': [4, 2, 1],
+              'chips_per_host_bounds': [3, 2, 1],
+          },
+          error='chips_per_host_bounds',
+      ),
+      dict(
+          testcase_name='num_processes_is_not_a_key',
+          block={
+              'device_type': 'v6e',
+              'topology': [2, 2, 1],
+              'num_processes': 2,
           },
           error='num_processes',
       ),
@@ -281,16 +311,6 @@ class TestParseSimDeviceConfig(parameterized.TestCase):
               'device_type': 'v6e',
               'topology': [2, 2, 1],
               'num_slices': 0,
-          },
-          error='num_slices',
-      ),
-      dict(
-          testcase_name='slices_do_not_divide_processes',
-          block={
-              'device_type': 'v6e',
-              'topology': [2, 2, 1],
-              'num_processes': 3,
-              'num_slices': 2,
           },
           error='num_slices',
       ),
