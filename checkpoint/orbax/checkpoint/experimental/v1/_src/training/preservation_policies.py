@@ -16,7 +16,7 @@
 
 import typing
 from typing import Any, Dict, Protocol, Sequence
-from orbax.checkpoint._src.checkpoint_managers import preservation_policy as preservation_policy_lib
+from orbax.checkpoint.v0._src.checkpoint_managers import preservation_policy as preservation_policy_lib
 from orbax.checkpoint.experimental.v1._src.training.metadata import types
 
 

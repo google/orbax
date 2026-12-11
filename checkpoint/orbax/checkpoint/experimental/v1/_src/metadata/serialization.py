@@ -16,7 +16,7 @@
 
 import json
 from absl import logging
-from orbax.checkpoint._src.path import async_path
+from orbax.checkpoint.v0._src.path import async_path
 from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
 

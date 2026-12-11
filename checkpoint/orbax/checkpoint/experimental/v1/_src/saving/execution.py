@@ -25,13 +25,13 @@ import uuid
 from absl import logging
 import jax
 import numpy as np
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.logging import event_tracking
-from orbax.checkpoint._src.metadata import step_metadata_serialization
-from orbax.checkpoint._src.path import atomicity
-from orbax.checkpoint._src.path import atomicity_types
-from orbax.checkpoint._src.path.snapshot import snapshot as snapshot_lib
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.logging import event_tracking
+from orbax.checkpoint.v0._src.metadata import step_metadata_serialization
+from orbax.checkpoint.v0._src.path import atomicity
+from orbax.checkpoint.v0._src.path import atomicity_types
+from orbax.checkpoint.v0._src.path.snapshot import snapshot as snapshot_lib
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import resolution as handler_resolution
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types
@@ -67,7 +67,7 @@ def _should_create_directories_synchronously(
 def _should_defer_destination_preparation(
     context: context_lib.Context, partial_save: bool
 ) -> bool:
-  """Opt-in: check for / remove an existing destination in the background."""
+  """Whether to check for / remove an existing destination in the background."""
   return (
       context.file_options.skip_sync_file_validations
       and not _should_create_directories_synchronously(context, partial_save)
@@ -91,7 +91,7 @@ def add_internal_checkpointables(
     The updated dictionary of checkpointables.
   """
   # Global registration ties metrics key to JsonHandler.
-  if metrics:
+  if metrics is not None:
     checkpointables[checkpoint_layout.METRICS_CHECKPOINTABLE_KEY] = metrics
   return checkpointables
 
@@ -109,7 +109,7 @@ class _SaveResponse(AsyncResponse[None]):
       start_time: float,
       custom_metadata: tree_types.JsonType | None,
       context: context_lib.Context,
-      async_origin: bool,
+      recorder: event_tracking.OperationRecorder,
       partial_save: bool = False,
   ):
     self._operation_id = operation_id
@@ -119,10 +119,10 @@ class _SaveResponse(AsyncResponse[None]):
     self._start_time = start_time
     self._custom_metadata = custom_metadata
     self._context = context
-    self._async_origin = async_origin
+    self._recorder = recorder
     self._partial_save = partial_save
     self._thread_runner = thread_utils.BackgroundThreadRunner[None](
-        self._finalize_save()
+        self._run_finalize_save()
     )
 
   @classmethod
@@ -135,16 +135,12 @@ class _SaveResponse(AsyncResponse[None]):
       *,
       context: context_lib.Context,
       custom_metadata: tree_types.JsonType | None,
-      async_origin: bool,
+      recorder: event_tracking.OperationRecorder,
       partial_save: bool = False,
   ) -> _SaveResponse:
     """Creates and returns the final AsyncResponse for a save operation."""
     blocking_end_time = time.time()
-    event_tracking.OperationRecorder(
-        temporary_path.temporary_path.get_final(),
-        operation_type=event_tracking.OperationType.SAVE,
-        async_origin=async_origin,
-    ).record_blocking_completion(
+    recorder.record_blocking_completion(
         blocking_end_time - start_time,
         blocking_end_time,
     )
@@ -164,9 +160,16 @@ class _SaveResponse(AsyncResponse[None]):
         start_time=start_time,
         custom_metadata=custom_metadata,
         context=context,
-        async_origin=async_origin,
+        recorder=recorder,
         partial_save=partial_save,
     )
+
+  async def _run_finalize_save(self):
+    try:
+      await self._finalize_save()
+    except BaseException as e:
+      self._recorder.record_failure(e)
+      raise
 
   async def _finalize_save(self):
     logging.info(
@@ -216,6 +219,9 @@ class _SaveResponse(AsyncResponse[None]):
           '[process=%s] Finished writing checkpoint metadata.',
           multihost.process_index(),
       )
+      callback = self._context.async_options.post_finalization_callback
+      if callback is not None:
+        callback()
       await atomicity.on_commit_callback(
           self._temporary_path.temporary_path,
           checkpoint_start_time=self._start_time,
@@ -231,17 +237,15 @@ class _SaveResponse(AsyncResponse[None]):
     await multihost.sync_global_processes(
         multihost.unique_barrier_key(
             'save_checkpointables_async:finalize',
-            prefix=self._context.multiprocessing_options.barrier_sync_key_prefix,
+            prefix=(
+                self._context.multiprocessing_options.barrier_sync_key_prefix
+            ),
         ),
         operation_id=self._operation_id,
         processes=self._context.multiprocessing_options.active_processes,
     )
     total_duration_secs = time.time() - self._start_time
-    event_tracking.OperationRecorder(
-        self._temporary_path.temporary_path.get_final(),
-        operation_type=event_tracking.OperationType.SAVE,
-        async_origin=self._async_origin,
-    ).record_completion(total_duration_secs)
+    self._recorder.record_completion(total_duration_secs)
 
   def result(self, timeout: float | None = None) -> None:
     return self._thread_runner.result(timeout=timeout)
@@ -414,15 +418,28 @@ def save_checkpointables_impl(
     overwrite: bool,
     custom_metadata: tree_types.JsonType | None,
     partial_save: bool = False,
+    metrics: tree_types.JsonType | None = None,
 ) -> async_types.AsyncResponse[None]:
-  """See caller docstrings."""
+  """Starts saving `checkpointables` to `path` and returns an `AsyncResponse`.
+
+  Args:
+    path: Destination checkpoint directory.
+    checkpointables: Mapping from checkpointable name to object to save.
+    async_origin: Whether this save originates from an async API.
+    overwrite: Whether to overwrite an existing checkpoint at `path` instead of
+      raising an error.
+    custom_metadata: Optional user metadata to record in the step metadata.
+    partial_save: Whether to write only the provided checkpointables into an
+      unfinalized checkpoint without committing a whole checkpoint.
+    metrics: Metrics saved as the reserved `metrics` checkpointable. Used by
+      `training.Checkpointer`, not exposed by the public free functions.
+
+  Returns:
+    An `AsyncResponse` whose `result()` blocks until the save completes and
+    returns `None`.
+  """
   validation.validate_save_checkpointables(checkpointables)
   start_time = time.time()
-  event_tracking.OperationRecorder(
-      path,  # pyrefly: ignore[bad-argument-type]
-      operation_type=event_tracking.OperationType.SAVE,
-      async_origin=async_origin,
-  ).record_start(start_time)
   context = context_lib.get_context()
   # Ensure the operation ID is incremented as soon as possible. This must be
   # done uniquely for each save operation.
@@ -432,13 +449,51 @@ def save_checkpointables_impl(
           processes=context.multiprocessing_options.active_processes,
       )
   )
+  recorder = event_tracking.OperationRecorder(
+      # path_types.PathLike is not narrowed to epath.PathLike by pyrefly.
+      path,  # pyrefly: ignore[bad-argument-type]
+      operation_type=event_tracking.OperationType.SAVE,
+      async_origin=async_origin,
+      operation_id=synchronization.get_operation_id(),
+      partial_save=partial_save,
+  )
+  recorder.record_start(start_time)
+  try:
+    return _execute_save_checkpointables(
+        path,
+        checkpointables,
+        start_time=start_time,
+        context=context,
+        overwrite=overwrite,
+        custom_metadata=custom_metadata,
+        recorder=recorder,
+        partial_save=partial_save,
+        metrics=metrics,
+    )
+  except BaseException as e:
+    recorder.record_failure(e)
+    raise
 
+
+def _execute_save_checkpointables(
+    path: path_types.PathLike,
+    checkpointables: dict[str, Any],
+    *,
+    start_time: float,
+    context: context_lib.Context,
+    overwrite: bool,
+    custom_metadata: tree_types.JsonType | None,
+    recorder: event_tracking.OperationRecorder,
+    partial_save: bool = False,
+    metrics: tree_types.JsonType | None = None,
+) -> async_types.AsyncResponse[None]:
+  """See `save_checkpointables_impl` docstring."""
   path = context.file_options.path_class(path)
   _check_directory_consistency(path)
   # Prevent internal mutation from affecting the caller.
   checkpointables = dict(checkpointables)
   checkpointables = add_internal_checkpointables(
-      checkpointables, context=context
+      checkpointables, context=context, metrics=metrics
   )
   snapshot_type = snapshot_lib.SnapshotType.EMPTY if partial_save else None
   temporary_path = _TemporaryPathAwaitingCreation(
@@ -469,6 +524,6 @@ def save_checkpointables_impl(
       start_time,
       context=context,
       custom_metadata=custom_metadata,
-      async_origin=async_origin,
+      recorder=recorder,
       partial_save=partial_save,
   )

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import io
 import unittest
 from unittest import mock
 
@@ -20,7 +22,7 @@ from absl.testing import parameterized
 from etils import epath
 import jax
 import numpy as np
-from orbax.checkpoint._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import limits
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
@@ -60,7 +62,7 @@ class SafetensorsLayoutTest(
     )
     saving.save(
         self.orbax_path,
-        self.object_to_save,  # pyrefly: ignore[bad-argument-type]
+        self.object_to_save,
     )
 
   async def test_valid_safetensors_checkpoint(self):
@@ -91,6 +93,7 @@ class SafetensorsLayoutTest(
           np.bool_,
           jax.numpy.bfloat16,
           jax.numpy.float8_e4m3fn,
+          jax.numpy.float8_e8m0fnu,
       ]
   )
   async def test_load_safetensors_checkpoint(self, dtype: np.dtype):
@@ -163,6 +166,26 @@ class SafetensorsLayoutTest(
     self.assertGreater(
         metadata.commit_timestamp_nsecs, 1_000_000_000_000_000_000
     )
+
+  async def test_header_is_reread_only_after_the_file_changes(self):
+    layout = SafetensorsLayout()
+    with mock.patch.object(
+        safetensors_layout,
+        '_read_header',
+        wraps=safetensors_layout._read_header,
+    ) as read_header:
+      await layout.metadata(self.safetensors_path, None)
+      await (await layout.load(self.safetensors_path))
+      self.assertEqual(read_header.call_count, 1)
+      # `e` has no bytes, so no chunk read assembles it.
+      np_save_file(
+          {'c': np.arange(5, dtype=np.int16), 'e': np.zeros((0, 3), np.int16)},
+          self.safetensors_path,
+      )
+      loaded = await (await layout.load(self.safetensors_path))
+    self.assertEqual(read_header.call_count, 2)
+    np.testing.assert_array_equal(loaded['c'], np.arange(5, dtype=np.int16))
+    self.assertEqual(loaded['e'].shape, (0, 3))
 
   async def test_checkpointables_metadata_raises(self):
     layout = SafetensorsLayout()
@@ -611,14 +634,14 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
     self.payload = bytes(range(256)) * 16  # 4 KB of varied bytes
     self.file_path.write_bytes(self.payload)
 
-  async def _run(self, ratio, chunk_bytes, offsets, lengths):
+  async def _run(self, ratio, chunk_bytes, offsets, lengths, on_ready=None):
     """Reads `(offset, length)` runs; returns the bytes each received."""
     # +1 mirrors `_load`: LimitInFlightBytes reserves strictly fewer than its
     # max, so the largest reservable chunk is `chunk_bytes`.
     budget = limits.LimitInFlightBytes(chunk_bytes + 1)
     reads = [
-        safetensors_layout._Read(o, l, np.zeros(l, dtype=np.uint8))
-        for o, l in zip(offsets, lengths)
+        safetensors_layout._Read(o, l, np.zeros(l, dtype=np.uint8), tag)
+        for tag, (o, l) in enumerate(zip(offsets, lengths))
     ]
     await safetensors_layout._read_file(
         self.file_path,
@@ -626,6 +649,7 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
         budget,
         max_over_read_ratio=ratio,
         chunk_bytes=chunk_bytes,
+        on_ready=on_ready,
     )
     return [r.dst.tobytes() for r in reads]
 
@@ -661,6 +685,86 @@ class FileReadTest(unittest.IsolatedAsyncioTestCase, parameterized.TestCase):
     # quarter of the run.
     received = await self._run(1.0, 16, [0], [64])
     self.assertEqual(received[0], self.payload[:64])
+
+  async def test_delivers_strided_runs_split_across_chunks(self):
+    offsets = np.array([0, 40, 80, 120, 300])
+    read = safetensors_layout._Read(offsets, 16, np.zeros(80, np.uint8))
+    await safetensors_layout._read_file(
+        self.file_path,
+        [read],
+        limits.LimitInFlightBytes(65),
+        max_over_read_ratio=1.0,
+        chunk_bytes=64,
+    )
+    expected = b''.join(self.payload[o : o + 16] for o in offsets)
+    self.assertEqual(read.dst.tobytes(), expected)
+
+  async def test_each_tensor_is_ready_while_its_file_still_reads(self):
+    first_ready = asyncio.Event()
+    read_chunk = safetensors_layout._read_chunk
+
+    async def second_chunk_waits(path, chunk, byte_budget, buffers):
+      # Times out unless tensor 0 is reported before this chunk is read.
+      if chunk.offset:
+        await asyncio.wait_for(first_ready.wait(), timeout=10)
+      await read_chunk(path, chunk, byte_budget, buffers)
+
+    ready = []
+
+    def on_ready(tag):
+      ready.append(tag)
+      first_ready.set()
+
+    with mock.patch.object(
+        safetensors_layout, '_read_chunk', side_effect=second_chunk_waits
+    ):
+      received = await self._run(1.0, 64, [0, 64], [64, 64], on_ready)
+    self.assertEqual(ready, [0, 1])
+    self.assertEqual(received, [self.payload[:64], self.payload[64:128]])
+
+  async def test_chunks_reuse_read_buffers(self):
+    # One 16-byte chunk in flight at a time: all four chunks share one buffer.
+    buffers = safetensors_layout._ReadBuffers(16)
+    read = safetensors_layout._Read(0, 64, np.zeros(64, np.uint8))
+    await safetensors_layout._read_file(
+        self.file_path,
+        [read],
+        limits.LimitInFlightBytes(17),
+        max_over_read_ratio=1.0,
+        chunk_bytes=16,
+        buffers=buffers,
+    )
+    self.assertEqual(read.dst.tobytes(), self.payload[:64])
+    self.assertLen(buffers._free, 1)
+    # Idle buffers beyond `max_free` are dropped.
+    first, second = buffers.take(), buffers.take()
+    buffers.give(first)
+    buffers.give(second)
+    self.assertLen(buffers._free, 1)
+
+  def test_read_into_handles_short_reads_and_files_without_readinto(self):
+    data = bytes(range(10))
+
+    class ShortReads:  # Like a pipe: at most 3 bytes per call.
+
+      def __init__(self):
+        self._f = io.BytesIO(data)
+
+      def readinto(self, dst):
+        return self._f.readinto(memoryview(dst)[:3])
+
+    class NoReadinto:  # Like `tf.io.gfile.GFile`.
+
+      def __init__(self):
+        self._f = io.BytesIO(data)
+
+      def read(self, n):
+        return self._f.read(n)
+
+    for f in (ShortReads(), NoReadinto()):
+      dst = np.zeros(12, np.uint8)
+      self.assertEqual(safetensors_layout._read_into(f, dst), 10)
+      self.assertEqual(dst[:10].tobytes(), data)
 
   async def test_read_file_returns_read_stats(self):
     # 4 dense 16-byte runs coalesce into one 64-byte block (ratio 1.0); the
@@ -993,10 +1097,10 @@ class SingleHostOneReadInvariantTest(
     read_count = 0
     original = safetensors_layout._read_chunk
 
-    async def counting_read_chunk(path, chunk, byte_budget):
+    async def counting_read_chunk(path, chunk, byte_budget, buffers):
       nonlocal read_count
       read_count += 1
-      return await original(path, chunk, byte_budget)
+      return await original(path, chunk, byte_budget, buffers)
 
     layout = SafetensorsLayout()
     with mock.patch.object(

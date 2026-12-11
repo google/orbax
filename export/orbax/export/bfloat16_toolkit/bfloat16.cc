@@ -152,6 +152,41 @@ absl::Status CastFloatTensor(Graph* g, Node* node, int src_output,
   return absl::OkStatus();
 }
 
+absl::StatusOr<Node*> CastFloatEdge(Graph* graph, const Edge* edge,
+                                    DataType src_dtype,
+                                    DataType desired_dst_dtype) {
+  std::string new_dst_dtype_name =
+      desired_dst_dtype == DT_FLOAT ? "Float" : "Bfloat16";
+
+  static int i = 0;
+  NodeBuilder cast_builder(absl::StrCat(edge->src()->name(), "/CastTo",
+                                        new_dst_dtype_name, "_", i++),
+                           "Cast");
+  cast_builder.Attr("DstT", desired_dst_dtype)
+      .Attr("SrcT", src_dtype)
+      .Attr("Truncate", false)
+      .Input(edge->src(), edge->src_output());
+
+  TF_ASSIGN_OR_RETURN(std::string cluster_name, FindTPUClusterName(edge));
+  if (!cluster_name.empty()) cast_builder.Attr("_tpu_replicate", cluster_name);
+
+  // Some rare models have outside compilation tags that need to be propagated
+  // so the cast is also outside compiled.
+  const AttrValue* attr = edge->src()->attrs().Find(kXlaOutsideCompilationAttr);
+  if (attr != nullptr && attr->has_s()) {
+    cast_builder.Attr(kXlaOutsideCompilationAttr, attr->s());
+  }
+
+  Node* cast_node = nullptr;
+  TF_RETURN_IF_ERROR(cast_builder.Finalize(graph, &cast_node));
+  VLOG(4) << "Adding Cast node: " << cast_node->name();
+
+  graph->RemoveEdge(edge);
+  graph->AddEdge(cast_node, 0, edge->dst(), edge->dst_input());
+
+  return cast_node;
+}
+
 void ConvertFunctionCallNodeToBfloat16(Node* node) {
   CHECK(IsStandardFunctionNode(node));
   // Tin.
@@ -377,20 +412,26 @@ absl::Status VarFloatToBfloat16(FunctionInfo* bfloat16_func,
     // 2. Process AssignVariableOp.
     for (auto it : info.assign_node_to_rval_edge_map) {
       ResourceNodeInfo* assign_resource_node_info = it.first;
-      const Edge* rval_edge = it.second;
 
       // 2.1 AssignVariableOp dtype DT_FLOAT -> DT_BFLOAT16.
       const NodeInfo& assign_node_info = assign_resource_node_info->node_info;
       ConvertNodeToBfloat16(assign_node_info.node);
+
+      // Re-fetch input edge 1 in case an earlier variable's Step 3 replaced it.
+      const Edge* rval_edge = nullptr;
+      TF_RETURN_IF_ERROR(assign_node_info.node->input_edge(1, &rval_edge));
 
       // 2.2 Insert Cast node before Assign.
       if (!options.convert_checkpoint_bfloat16() ||
           (rval_edge->src()->type_string() != "RestoreV2" &&
            !absl::StrContains(assign_node_info.func->name(),
                               "traced_restore"))) {
-        TF_RETURN_IF_ERROR(CastFloatTensor(assign_node_info.func->get_graph(),
-                                           rval_edge->src(),
-                                           rval_edge->src_output()));
+        if (rval_edge->src()->output_type(rval_edge->src_output()) ==
+            DT_FLOAT) {
+          TF_RETURN_IF_ERROR(CastFloatEdge(assign_node_info.func->get_graph(),
+                                           rval_edge, DT_FLOAT, DT_BFLOAT16)
+                                 .status());
+        }
       }
 
       TF_RETURN_IF_ERROR(assign_node_info.func->MarkMutated(kOptimFuncSuffix));
@@ -518,47 +559,14 @@ absl::Status CastSrcOfRetvalToBfloat16(
       edges_to_cast.push_back(edge);
     }
     for (const Edge* edge : edges_to_cast) {
-      TF_RETURN_IF_ERROR(CastFloatTensor(g, edge->src(), edge->src_output(),
-                                         /*src_dtype=*/DT_BFLOAT16,
-                                         /*dst_dtype=*/DT_FLOAT));
+      if (edge->src()->output_type(edge->src_output()) == DT_BFLOAT16) {
+        TF_RETURN_IF_ERROR(CastFloatEdge(g, edge, /*src_dtype=*/DT_BFLOAT16,
+                                         /*desired_dst_dtype=*/DT_FLOAT)
+                               .status());
+      }
     }
   }
   return absl::OkStatus();
-}
-
-absl::StatusOr<Node*> CastFloatEdge(Graph* graph, const Edge* edge,
-                                    DataType src_dtype,
-                                    DataType desired_dst_dtype) {
-  std::string new_dst_dtype_name =
-      desired_dst_dtype == DT_FLOAT ? "Float" : "Bfloat16";
-
-  static int i = 0;
-  NodeBuilder cast_builder(absl::StrCat(edge->src()->name(), "/CastTo",
-                                        new_dst_dtype_name, "_", i++),
-                           "Cast");
-  cast_builder.Attr("DstT", desired_dst_dtype)
-      .Attr("SrcT", src_dtype)
-      .Attr("Truncate", false)
-      .Input(edge->src(), edge->src_output());
-
-  TF_ASSIGN_OR_RETURN(std::string cluster_name, FindTPUClusterName(edge));
-  if (!cluster_name.empty()) cast_builder.Attr("_tpu_replicate", cluster_name);
-
-  // Some rare models have outside compilation tags that need to be propagated
-  // so the cast is also outside compiled.
-  const AttrValue* attr = edge->src()->attrs().Find(kXlaOutsideCompilationAttr);
-  if (attr != nullptr && attr->has_s()) {
-    cast_builder.Attr(kXlaOutsideCompilationAttr, attr->s());
-  }
-
-  Node* cast_node = nullptr;
-  TF_RETURN_IF_ERROR(cast_builder.Finalize(graph, &cast_node));
-  VLOG(4) << "Adding Cast node: " << cast_node->name();
-
-  graph->RemoveEdge(edge);
-  graph->AddEdge(cast_node, 0, edge->dst(), edge->dst_input());
-
-  return cast_node;
 }
 
 absl::Status WrapNodeFloatValue(
@@ -588,38 +596,34 @@ absl::Status WrapNodeFloatValue(
   }
   for (const Edge* edge : old_out_edges) {
     Node* cast_node = nullptr;
-    if (!output_tensor_to_cast_node->contains(
-            std::make_pair(edge->src(), edge->src_output()))) {
+    const std::pair<Node*, int> key(edge->src(), edge->src_output());
+    if (!output_tensor_to_cast_node->contains(key)) {
       // Build Cast Node.
       TF_ASSIGN_OR_RETURN(cast_node,
                           CastFloatEdge(graph, edge, node_dtype, graph_dtype));
       // Cache the Cast Node so it can be reused later.
-      (*output_tensor_to_cast_node)[std::make_pair(
-          edge->src(), edge->src_output())] = cast_node;
+      (*output_tensor_to_cast_node)[key] = cast_node;
 
     } else {
       // Reuse existing Cast Node.
-      cast_node = output_tensor_to_cast_node->at(
-          std::make_pair(edge->src(), edge->src_output()));
+      cast_node = output_tensor_to_cast_node->at(key);
       graph->RemoveEdge(edge);
       graph->AddEdge(cast_node, 0, edge->dst(), edge->dst_input());
     }
   }
   for (const Edge* edge : old_in_edges) {
     Node* cast_node = nullptr;
-    if (!input_tensor_to_cast_node->contains(
-            std::make_pair(edge->src(), edge->dst_input()))) {
+    const std::pair<Node*, int> key(edge->src(), edge->src_output());
+    if (!input_tensor_to_cast_node->contains(key)) {
       // Build Cast Node.
       TF_ASSIGN_OR_RETURN(cast_node,
                           CastFloatEdge(graph, edge, graph_dtype, node_dtype));
       // Cache the Cast Node so it can be reused later.
-      (*input_tensor_to_cast_node)[std::make_pair(
-          edge->src(), edge->dst_input())] = cast_node;
+      (*input_tensor_to_cast_node)[key] = cast_node;
 
     } else {
       // Reuse existing Cast Node.
-      cast_node = input_tensor_to_cast_node->at(
-          std::make_pair(edge->src(), edge->dst_input()));
+      cast_node = input_tensor_to_cast_node->at(key);
       graph->RemoveEdge(edge);
       graph->AddEdge(cast_node, 0, edge->dst(), edge->dst_input());
     }
@@ -690,7 +694,7 @@ absl::Status PartiallyWrapNodeFloatValue(
     DataType src_dtype = datatypes.first;
     DataType desired_dst_dtype = datatypes.second;
     Node* cast_node = nullptr;
-    auto key = std::make_pair(edge->src(), edge->dst_input());
+    const std::pair<Node*, int> key(edge->src(), edge->src_output());
     // Check if an existing Cast Node can be reused.
     auto it = input_tensor_to_cast_node->find(key);
     if (it != input_tensor_to_cast_node->end()) {
@@ -1289,7 +1293,7 @@ absl::Status GenerateFilterlists(
     "Assert",  // Unexpected behaviour if try to modify Assert.
     "Bucketize",
     "Const",
-    "Dequantize",  // TODO(lzr): Support Dequantize to Bfloat16.
+    "Dequantize",
     "FakeQuantWithMinMaxVars",
     "FusedBatchNorm",
     "FusedBatchNormV3",
@@ -1345,6 +1349,7 @@ absl::Status GenerateFilterlists(
   }
 
   if (!auto_generate_filterlist) return absl::OkStatus();
+  XlaOpRegistry::RegisterCompilationKernels();
 
   // Auto-generate filter list by checking kernel definitions.
   absl::string_view tpu_xla_jit_device = DEVICE_TPU_XLA_JIT;
@@ -1504,7 +1509,7 @@ absl::Status FuncFloatToBFloat16(
       [](FunctionInfo* func) {
         return CastConstNodesToBfloat16(func->get_graph());
       }));
-  if (!options.bfloat16_cast_outside()) {
+  if (!bfloat16_func->IsRoot() && !options.bfloat16_cast_outside()) {
     TF_RETURN_IF_ERROR(
         CastNonVariableArgToBfloat16(bfloat16_func->get_graph()));
   }
@@ -1547,6 +1552,7 @@ absl::Status FuncFloatToBFloat16(
               filterlist.contains(node->type_string()) ||
               ((node->type_string() == "_Arg" ||
                 node->type_string() == "_Retval") &&
+               !func->IsRoot() &&
                (func->node_in_parent_graph()->type_string() == "While" ||
                 func->node_in_parent_graph()->type_string() == "If" ||
                 func->node_in_parent_graph()->type_string() ==
@@ -1577,7 +1583,7 @@ absl::Status FuncFloatToBFloat16(
       ControlFlowsToBFloat16));
 
   // 8. Cast to bfloat16 before _Retval, if bfloat16_cast_in_func.
-  if (!options.bfloat16_cast_outside()) {
+  if (!bfloat16_func->IsRoot() && !options.bfloat16_cast_outside()) {
     TF_RETURN_IF_ERROR(CastSrcOfRetvalToBfloat16(bfloat16_func->get_graph(),
                                                  bfloat16_arg_ret));
   }

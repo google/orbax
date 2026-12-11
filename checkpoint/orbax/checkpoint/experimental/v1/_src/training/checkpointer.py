@@ -26,10 +26,11 @@ from typing import Any, Callable, Iterable, Sequence
 from absl import logging
 from etils import epy
 from orbax.checkpoint import checkpoint_manager
-from orbax.checkpoint._src.logging import abstract_logger
-from orbax.checkpoint._src.logging import standard_logger
-from orbax.checkpoint._src.logging import step_statistics
-from orbax.checkpoint._src.metadata import checkpoint_info
+from orbax.checkpoint.v0._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
+from orbax.checkpoint.v0._src.logging import abstract_logger
+from orbax.checkpoint.v0._src.logging import event_tracking
+from orbax.checkpoint.v0._src.logging import standard_logger
+from orbax.checkpoint.v0._src.logging import step_statistics
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.deletion import execution as deletion_execution
 from orbax.checkpoint.experimental.v1._src.deletion import validation as deletion_validation
@@ -369,6 +370,12 @@ class Checkpointer(epy.ContextManager):
         return checkpoint
     raise errors.StepNotFoundError(f'No checkpoint found at step {step}.')
 
+  def _record_preemption_save_skipped(
+      self, step: int, current_time: datetime.datetime, reason: str
+  ) -> None:
+    """Records the same preemption telemetry as `CheckpointManager`."""
+    self._manager._record_preemption_save_skipped(step, current_time, reason)  # pylint: disable=protected-access
+
   def _should_save(
       self,
       step: int,
@@ -391,25 +398,6 @@ class Checkpointer(epy.ContextManager):
         for info in self._manager._checkpoints  # pylint: disable=protected-access
         if not (replacing and info.step == step)
     ]
-    # Steps are expected to increase; never save at or before the latest step.
-    if previous_steps and previous_steps[-1].step >= step:
-      latest_step = previous_steps[-1].step
-      if latest_step > step:
-        logging.log_first_n(
-            logging.WARNING,
-            'Skipping save at step %d because a newer checkpoint at step %d'
-            ' already exists in %s. Until a step greater than %d is saved, a'
-            ' restart restoring the latest step will resume step %d. To roll'
-            ' back, start a new checkpoint directory or delete checkpoints'
-            ' newer than the restored step before continuing training.',
-            1,
-            step,
-            latest_step,
-            self.directory,
-            latest_step,
-            latest_step,
-        )
-      return False
     context = save_decision_policies.DecisionContext(
         is_saving_in_progress=self._manager.is_saving_in_progress(),
         in_progress_step=self._manager._in_progress_step(),  # pylint: disable=protected-access
@@ -417,13 +405,14 @@ class Checkpointer(epy.ContextManager):
         multiprocessing_options=self._context.multiprocessing_options.v0(),
         cancel_in_progress_save=cancel_in_progress_save,
     )
-    current_step = checkpoint_info.CheckpointInfo(
-        step=step,
-        time=datetime.datetime.now(tz=datetime.timezone.utc),
-        metrics=None,
-    )
-    return self._save_decision_policy.should_save(
-        current_step, previous_steps=previous_steps, context=context  # pyrefly: ignore[bad-argument-type]
+    return save_decision_policy_lib.should_save(
+        step,
+        policy=self._save_decision_policy,  # pyrefly: ignore[bad-argument-type]
+        previous_steps=previous_steps,
+        latest_step=previous_steps[-1].step if previous_steps else None,
+        context=context,
+        directory=self.directory,
+        record_preemption_save_skipped=self._record_preemption_save_skipped,
     )
 
   def should_save(self, step: int) -> bool:
@@ -443,7 +432,7 @@ class Checkpointer(epy.ContextManager):
   def save(
       self,
       step: int,
-      state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+      state: tree_types.PyTreeOf[tree_types.Leaf],
       *,
       checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
       force: bool = False,
@@ -638,7 +627,7 @@ class Checkpointer(epy.ContextManager):
   def save_async(
       self,
       step: int,
-      state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+      state: tree_types.PyTreeOf[tree_types.Leaf],
       *,
       checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
       force: bool = False,
@@ -795,11 +784,11 @@ class Checkpointer(epy.ContextManager):
       self,
       step: int | CheckpointMetadata | None = None,
       abstract_state: (
-          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None  # pyrefly: ignore[bad-specialization]
-      )=None,
+          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None
+      ) = None,
       *,
       checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
-  ) -> tree_types.PyTreeOf[tree_types.Leaf]:  # pyrefly: ignore[bad-specialization]
+  ) -> tree_types.PyTreeOf[tree_types.Leaf]:
     """Loads a PyTree checkpoint at the given step.
 
     This method behaves similarly to the standalone free function
@@ -983,10 +972,11 @@ class Checkpointer(epy.ContextManager):
       # TODO(b/568044767): Update RestoreStepStatistics field naming for V1 or
       # replace with trace-level telemetry.
       step_stats.checkpointer_start_time = time.time()
-      restored = loading.load_checkpointables(
-          restore_directory,
-          abstract_checkpointables,
-      )
+      with event_tracking.step_context(step):
+        restored = loading.load_checkpointables(
+            restore_directory,
+            abstract_checkpointables,
+        )
       step_stats.checkpointer_duration_secs = (
           time.time() - step_stats.checkpointer_start_time
       )
@@ -1000,9 +990,9 @@ class Checkpointer(epy.ContextManager):
       self,
       step: int | CheckpointMetadata | None = None,
       abstract_state: (
-          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None  # pyrefly: ignore[bad-specialization]
-      )=None,
-  ) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:  # pyrefly: ignore[bad-specialization]
+          tree_types.PyTreeOf[tree_types.AbstractLeaf] | None
+      ) = None,
+  ) -> async_types.AsyncResponse[tree_types.PyTreeOf[tree_types.Leaf]]:
     """Not yet supported."""
     raise NotImplementedError()
 

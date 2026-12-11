@@ -27,7 +27,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
 import numpy as np
-from orbax.checkpoint._src.path import deleter
+from orbax.checkpoint.v0._src.path import deleter
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.deletion import execution
 from orbax.checkpoint.experimental.v1._src.deletion import metadata
@@ -363,7 +363,7 @@ class ManagedReplacementTest(parameterized.TestCase):
     self.updated: Any = {'weights': np.ones(8)}
     self.policy = ocp.training.save_decision_policies.FixedIntervalPolicy(4)
     self.ckptr = ocp.training.Checkpointer(
-        self.directory, save_decision_policy=self.policy  # pyrefly: ignore[bad-argument-type]
+        self.directory, save_decision_policy=self.policy
     )
 
   def tearDown(self):
@@ -458,7 +458,7 @@ class ManagedReplacementTest(parameterized.TestCase):
     policy = ocp.training.save_decision_policies.FixedIntervalPolicy(2)
     with ocp.training.Checkpointer(
         self.directory / 'rollback',
-        save_decision_policy=policy,  # pyrefly: ignore[bad-argument-type]
+        save_decision_policy=policy,
     ) as run_a:
       for step in (2, 4, 6):
         self.assertTrue(run_a.save(step, self.state))
@@ -467,7 +467,7 @@ class ManagedReplacementTest(parameterized.TestCase):
         mock.patch.object(absl_logging, '_log_counter_per_token', {}),
         ocp.training.Checkpointer(
             self.directory / 'rollback',
-            save_decision_policy=policy,  # pyrefly: ignore[bad-argument-type]
+            save_decision_policy=policy,
         ) as run_b,
     ):
       # Loading an older step or checking step == latest must not warn.
@@ -497,7 +497,7 @@ class ManagedReplacementTest(parameterized.TestCase):
         mock.patch.object(absl_logging, '_log_counter_per_token', {}),
         ocp.training.Checkpointer(
             self.directory / 'rollback',
-            save_decision_policy=policy,  # pyrefly: ignore[bad-argument-type]
+            save_decision_policy=policy,
         ) as run_c,
     ):
       for ckpt in reversed(run_c.checkpoints):

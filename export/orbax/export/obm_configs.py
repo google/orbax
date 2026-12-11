@@ -19,6 +19,7 @@ import dataclasses
 import enum
 import itertools
 import logging
+from typing import Any
 import jax
 from jax import export as jax_export
 from jax.experimental import layout as jax_layout
@@ -437,6 +438,17 @@ class Jax2ObmOptions:
       example, linear layouts (`tiling=((1,),)`) on rank-1 TPU outputs let PJRT
       copy them straight into host buffers instead of unpacking them on the
       host. Not supported with input aliasing or `enable_auto_layout`.
+    upper_bound_inputs: The inputs whose size of dimension 0 is an upper bound
+      rather than the exact size at serving time: a pytree of bools with the
+      structure of the inputs of the function (the second argument of
+      `apply_fn`) or a prefix of it, so `True` selects every input. The function
+      is compiled for the full size. A caller may pass fewer elements along
+      dimension 0 of a selected input; the serving runtime then transfers only
+      the elements present (dynamic DMA) and leaves the rest of the device
+      buffer uninitialized, so the function must not depend on them. Dimension 0
+      of a selected input needs a concrete size, the same in all the functions
+      exported for `input_polymorphic_shape_symbol_values`. None selects no
+      input.
   """
 
   # TODO: b/448900820 - Consider constraint the type to the proto enums.
@@ -460,6 +472,7 @@ class Jax2ObmOptions:
   output_layout_fn: (
       Callable[[jax.ShapeDtypeStruct], jax_layout.Layout | None] | None
   ) = None
+  upper_bound_inputs: Any | None = None
 
 
 @dataclasses.dataclass(kw_only=True)

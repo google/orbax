@@ -20,8 +20,8 @@ from unittest import mock
 from absl.testing import parameterized
 from etils import epath
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.path.snapshot import snapshot
-from orbax.checkpoint._src.testing import multiprocess_test
+from orbax.checkpoint.v0._src.path.snapshot import snapshot
+from orbax.checkpoint.v0._src.testing import multiprocess_test
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.partial import path as partial_path_lib
 from orbax.checkpoint.experimental.v1._src.partial import saving
@@ -126,8 +126,8 @@ class PartialSavingMultihostTest(
     final_path = self.directory / 'test_finalize_file_collision'
     partial_path = partial_path_lib.add_partial_save_suffix(final_path)
 
-    saving.save(final_path, {'a': 1})  # pyrefly: ignore[bad-argument-type]
-    saving.save(final_path, {'b': 2})  # pyrefly: ignore[bad-argument-type]
+    saving.save(final_path, {'a': 1})
+    saving.save(final_path, {'b': 2})
 
     pending_dirs = asyncio.run(snapshot.list_pending_dirs(partial_path))
     self.assertLen(pending_dirs, 2)

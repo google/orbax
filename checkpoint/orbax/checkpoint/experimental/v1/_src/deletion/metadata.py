@@ -29,8 +29,8 @@ from typing import Any
 from urllib import parse
 
 from absl import logging
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import gcs_utils
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import gcs_utils
 from orbax.checkpoint.experimental.v1._src.deletion import errors
 from orbax.checkpoint.experimental.v1._src.deletion import validation
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout

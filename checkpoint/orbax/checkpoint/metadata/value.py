@@ -16,8 +16,8 @@
 
 # pylint: disable=g-importing-member, g-bad-import-order, unused-import
 
-from orbax.checkpoint._src.metadata.value import Metadata
-from orbax.checkpoint._src.metadata.value import ArrayMetadata
-from orbax.checkpoint._src.metadata.value import StringMetadata
-from orbax.checkpoint._src.metadata.value import ScalarMetadata
-from orbax.checkpoint._src.metadata.value import StorageMetadata
+from orbax.checkpoint.v0._src.metadata.value import Metadata
+from orbax.checkpoint.v0._src.metadata.value import ArrayMetadata
+from orbax.checkpoint.v0._src.metadata.value import StringMetadata
+from orbax.checkpoint.v0._src.metadata.value import ScalarMetadata
+from orbax.checkpoint.v0._src.metadata.value import StorageMetadata

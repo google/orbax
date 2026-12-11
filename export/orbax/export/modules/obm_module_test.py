@@ -408,7 +408,9 @@ class ObmModuleTest(parameterized.TestCase):
     )
 
     xla_compile_options_map = (
-        orbax_model_module.xla_compile_options_per_platform
+        orbax_model_module.method_xla_compile_options_per_platform(
+            model_function_name
+        )
     )
     self.assertIsNotNone(xla_compile_options_map)
     build_options_cuda = xla_compile_options_map.map['cuda']

@@ -25,8 +25,8 @@ from unittest import mock
 from absl.testing import parameterized
 from etils import epath
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.path import atomicity
-from orbax.checkpoint._src.serialization import serialization
+from orbax.checkpoint.v0._src.path import atomicity
+from orbax.checkpoint.v0._src.serialization import serialization
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.path import step as path_step_lib
@@ -312,6 +312,37 @@ class CheckpointerTestBase:
       self.assertLen(checkpointer.checkpoints, 1)
       assert checkpointer.latest is not None
       self.assertEqual(checkpointer.latest.step, 0)
+
+    def test_constrained_continuous_checkpointing_dynamic_deferral(self):
+      policy = save_decision_policies.ContinuousCheckpointingPolicy(
+          target_interval_steps=4,
+          deferral_save_time_percentile=0.9,
+      )
+      checkpointer = Checkpointer(
+          self.directory, save_decision_policy=policy
+      )
+      self.enter_context(checkpointer)
+
+      def simulate_history():
+        # Enough history to pass the warmup guard: 3 saves of 20s each and a
+        # full window of 10s steps.
+        policy._save_durations_secs.clear()
+        policy._save_durations_secs.extend([20.0] * 3)
+        policy._step_durations_secs.clear()
+        policy._step_durations_secs.extend([10.0] * 20)
+        policy._last_observed_step_time = None
+
+      self.assertTrue(checkpointer.save(0, self.pytree))  # pyrefly: ignore[bad-argument-type]
+      simulate_history()
+      self.assertTrue(checkpointer.save(1, self.pytree))  # pyrefly: ignore[bad-argument-type]
+      simulate_history()
+      self.assertFalse(checkpointer.save(2, self.pytree))  # pyrefly: ignore[bad-argument-type]
+      simulate_history()
+      self.assertFalse(checkpointer.save(3, self.pytree))  # pyrefly: ignore[bad-argument-type]
+      self.assertTrue(checkpointer.save(4, self.pytree))  # pyrefly: ignore[bad-argument-type]
+      self.assertSequenceEqual(
+          [c.step for c in checkpointer.checkpoints], [0, 1, 4]
+      )
 
     def test_constrained_continuous_checkpointing_cancels_ongoing_continuous_save(
         self,

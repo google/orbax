@@ -7,11 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Allow `SingleReplicaArrayHandler` to restore mixed batches of
+  `SingleReplicaArrayRestoreArgs` and `ArrayRestoreArgs`, so arrays partitioned
+  across the replica axis can use the normal restore path.
+- #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales
+  stored with FP8 and FP4 weights.
+- `SerializationStatusCallback.key_priority` may now return `None` to abstain
+  from assigning a priority; the parameter is then transferred with
+  `TransferPriority.SYNCHRONOUS`.
+- `ContinuousCheckpointingPolicy(deferral_save_time_percentile=...)` opts in to
+  deferring opportunistic saves before each `target_interval_steps` step when
+  the time left is within that percentile of recent save durations (e.g. `0.9`).
+  Deferral starts once 3 saves have completed. Off by default.
+- #v1 Add `find_latest` in `orbax.checkpoint.v1.path.step` to find the latest
+  committed checkpoint step metadata without initializing a `Checkpointer`.
+- Added `CompressionPreset` (`NONE`, `ZSTD`) to `orbax.checkpoint.options`,
+  and added `compression` options to `PyTreeCheckpointHandler` and
+  `PyTreeCheckpointer` (deprecating `use_compression: bool`).
+- `ReplicatorCheckpointManager.all_steps()` works with colocated Python
+  (`use_colocated_python=True`) instead of raising `NotImplementedError`. It
+  returns the steps present on every worker, from at most each worker's latest
+  128 (`MAX_TRACKED_STEPS`). `read=True` still raises in that mode, as
+  `reload()` does.
+
+### Changed
+
+- #v1 SafeTensors loads are faster. File headers are reused across loads of
+  an unchanged file, read threads copy their own data, and each tensor goes to
+  its devices as soon as its bytes have arrived.
+- The preemption `duration_lost_secs` metric for
+  `ContinuousCheckpointingPolicy` now reports why the save was skipped
+  (`save_in_progress`, `deferred_for_target_step` or
+  `minimum_interval_not_met`).
+- `ReplicatorCheckpointManager` no longer compresses local checkpoints with
+  zstd. Compression ran in the background during training and used host CPU
+  that slowed the steps after each save. Local checkpoints are larger;
+  checkpoints written with compression still restore.
+- `ArrayHandler(..., balance_arrays_across_replicas=True)` now caps whole-array
+  balancing to `max_replicas_for_replica_parallel` when specified, and when a
+  `Dispatcher` (such as `ColocatedPythonDispatcher`) is configured, selects each
+  array's assigned replica shards on device before host transfer (avoiding
+  redundant D2H copies on unselected replicas). On Pathways, upgrade Orbax in
+  the workload and `colocated-python-sidecar` images together before enabling
+  `balance_arrays_across_replicas=True`.
+- `ArrayHandler.deserialize()` now falls back to `restore_args.dtype` to wrap
+  typed `jax.dtypes.prng_key` arrays when `array_metadata_store` is disabled or
+  `array_metadatas/` is absent from the checkpoint (matching
+  `SingleReplicaArrayHandler.deserialize()`). Stored `array_metadata_store`
+  metadata still takes precedence when present.
+- `FileOptions.skip_sync_file_validations` (V0 and #v1) now defaults to `True`:
+  async saves check for and remove an existing destination in the background
+  directory-creation thread. With `force=False` / `overwrite=False`, an
+  existing destination raises when the save is awaited (e.g.
+  `wait_until_finished()`) instead of from `save()`. Set it to `False` to
+  restore the previous behavior. `emergency.CheckpointManager` keeps it
+  disabled.
+
+## [0.12.13] - 2026-11-30
+
+### Added
+
+- #v1 Export `MemoryProfiler`, `SerializationStatusCallback`, and
+  `TransferPriority` in `orbax.checkpoint.v1.options`.
+- #v1 Add `may_alias` to `v1.training.pathways.Snapshotter.save()` to allow
+  aliasing inputs already in `pinned_host` memory instead of copying them.
+
 ### Changed
 
 - `use_replica_parallel=True` with `replica_id=None` (local checkpointing) now
   raises `ValueError` for every `jax.Array`. Small `pinned_host` arrays
   previously fell back to single-replica saving.
+- `CheckpointManager(create=True)` (and so `v1.training.Checkpointer`) now
+  supports `MultiprocessingOptions.active_processes` instead of raising
+  `NotImplementedError`: the primary host creates the root directory and only
+  the active processes sync. It raises `ValueError` if `active_processes` is
+  empty or excludes `primary_host`.
+- Minimum `protobuf` dependency is now `>= 6.33.5`, required by generated
+  code from edition-2024 `checkpoint_operation.proto`.
 
 ### Fixed
 
@@ -24,6 +98,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys in `ocdbt_utils.get_tensor_raw_bytes`.
 - #v1 Convert `SafetensorsLayout.metadata()` `commit_timestamp_nsecs` from
   seconds to nanoseconds.
+- #v1 Recognize Zarr v3 `zarr.json` metadata with batched probing when
+  validating TensorStore data files, materialize `async_path.iterdir`/`glob`
+  off the event loop, and read PyTree/composite metadata asynchronously in
+  parallel.
 
 ## [0.12.12] - 2026-11-18
 
@@ -136,9 +214,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Allow `SingleReplicaArrayHandler` to restore mixed batches of
-  `SingleReplicaArrayRestoreArgs` and `ArrayRestoreArgs`, so arrays partitioned
-  across the replica axis can use the normal restore path.
 - #v1 Add `logger` parameter to `v1.training.Checkpointer` and log
   `RestoreStepStatistics` in `load_checkpointables`.
 - #v1 Add `delete` and `delete_async` free functions and

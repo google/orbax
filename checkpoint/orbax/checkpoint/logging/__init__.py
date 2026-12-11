@@ -12,17 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Defines exported symbols for package orbax.checkpoint.logging."""
+"""Defines exported symbols for package orbax.checkpoint.logging.
+
+Note: `CloudLogger` and `CloudLoggerOptions` are optional exports that require
+the `google-cloud-logging` package to be installed separately, as Orbax does not
+install it automatically.
+"""
 
 # pylint: disable=g-importing-member, g-bad-import-order, g-import-not-at-top, unused-import
 
-from orbax.checkpoint._src.logging.abstract_logger import AbstractLogger
-from orbax.checkpoint._src.logging.composite_logger import CompositeLogger
-from orbax.checkpoint._src.logging.standard_logger import StandardLogger
+from orbax.checkpoint.v0._src.logging.abstract_logger import AbstractLogger
+from orbax.checkpoint.v0._src.logging.composite_logger import CompositeLogger
+from orbax.checkpoint.v0._src.logging.standard_logger import StandardLogger
 from orbax.checkpoint.logging import step_statistics
 
 try:
-  from orbax.checkpoint._src.logging.cloud_logger import CloudLogger
-  from orbax.checkpoint._src.logging.cloud_logger import CloudLoggerOptions
+  from orbax.checkpoint.v0._src.logging.cloud_logger import CloudLogger  # pyrefly: ignore[missing-import]
+  from orbax.checkpoint.v0._src.logging.cloud_logger import CloudLoggerOptions  # pyrefly: ignore[missing-import]
 except ImportError:
   pass

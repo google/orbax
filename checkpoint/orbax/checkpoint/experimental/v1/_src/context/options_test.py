@@ -24,9 +24,9 @@ from absl.testing import parameterized
 from etils import epath
 import jax.numpy as jnp
 from orbax.checkpoint import options as v0_options_lib
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.serialization import limits
-from orbax.checkpoint._src.serialization import memory_regulator as memory_regulator_lib
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import memory_regulator as memory_regulator_lib
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as ocp_options
 from orbax.checkpoint.experimental.v1._src.partial import saving as partial_saving
@@ -75,18 +75,19 @@ class FileOptionsTest(parameterized.TestCase):
     v0_opts = opts.v0()
     self.assertIsInstance(v0_opts, v0_options_lib.FileOptions)
     self.assertIsNone(v0_opts.path_permission_mode)
-    self.assertFalse(v0_opts.skip_sync_file_validations)
+    self.assertTrue(v0_opts.skip_sync_file_validations)
 
   def test_v0_conversion_with_all_options(self):
 
     opts = ocp_options.FileOptions(
         path_permission_mode=0o777,
-        skip_sync_file_validations=True,
+        # Non-default value, so the test checks it is carried over.
+        skip_sync_file_validations=False,
     )
     v0_opts = opts.v0()
     self.assertIsInstance(v0_opts, v0_options_lib.FileOptions)
     self.assertEqual(v0_opts.path_permission_mode, 0o777)
-    self.assertTrue(v0_opts.skip_sync_file_validations)
+    self.assertFalse(v0_opts.skip_sync_file_validations)
 
   @parameterized.parameters((False,), (True,))
   def test_save_async_overwrite_removal_thread(
@@ -95,7 +96,7 @@ class FileOptionsTest(parameterized.TestCase):
     """Removal runs off MainThread only when deferral is enabled."""
     directory = epath.Path(self.create_tempdir().full_path) / 'ckpt'
     pytree = {'a': jnp.ones((2,))}
-    saving.save(str(directory), pytree)  # pyrefly: ignore[bad-argument-type]
+    saving.save(str(directory), pytree)
     self.assertTrue(directory.exists())
 
     events: list[tuple[str, str, str]] = []
@@ -109,7 +110,7 @@ class FileOptionsTest(parameterized.TestCase):
     ):
       response = saving.save_async(
           str(directory),
-          {'a': jnp.ones((2,)) * 2},  # pyrefly: ignore[bad-argument-type]
+          {'a': jnp.ones((2,)) * 2},
           overwrite=True,
       )
       response.result()
@@ -154,7 +155,7 @@ class MemoryOptionsTest(parameterized.TestCase):
     ctx.memory.copy_device_arrays_for_async_transfer = True
     with ctx:
       with mock.patch(
-          'orbax.checkpoint._src.handlers.base_pytree_checkpoint_handler.BasePyTreeCheckpointHandler',
+          'orbax.checkpoint.v0._src.handlers.base_pytree_checkpoint_handler.BasePyTreeCheckpointHandler',
           autospec=True,
       ) as mock_handler_class:
         # Mock async_save to return a future as expected by PyTreeHandler.save
@@ -167,7 +168,7 @@ class MemoryOptionsTest(parameterized.TestCase):
 
         # save will eventually call BasePyTreeCheckpointHandler
         try:
-          saving.save('/tmp/test', pytree)  # pyrefly: ignore[bad-argument-type]
+          saving.save('/tmp/test', pytree)
         except Exception:  # pylint: disable=broad-except
           # We might get some errors because we mocked too much,
           # but we check if mock_handler_class was called.
@@ -293,7 +294,7 @@ class MemoryOptionsTest(parameterized.TestCase):
 
     ckptr = training_checkpointer.Checkpointer(
         directory,
-        save_decision_policy=save_decision_policies.FixedIntervalPolicy(2),  # pyrefly: ignore[bad-argument-type]
+        save_decision_policy=save_decision_policies.FixedIntervalPolicy(2),
         context=ctx,
     )
     self.addCleanup(ckptr.close)
@@ -409,10 +410,10 @@ class MemoryOptionsTest(parameterized.TestCase):
         limits, 'get_byte_limiter', wraps=limits.get_byte_limiter
     ) as spy_limiter:
       with ctx:
-        partial_saving.save(path, {'a': jnp.ones((2,))})  # pyrefly: ignore[bad-argument-type]
+        partial_saving.save(path, {'a': jnp.ones((2,))})
         # error = 200 - 100 = 100 -> 10 + 0.4 * 100 = 50 GiB
         spy_limiter.assert_any_call(50 * 1024**3)
-        partial_saving.save(path, {'b': jnp.ones((2,))})  # pyrefly: ignore[bad-argument-type]
+        partial_saving.save(path, {'b': jnp.ones((2,))})
         # 50 + 40 = 90 GiB, clamped to the 80 GiB maximum.
         spy_limiter.assert_any_call(80 * 1024**3)
 

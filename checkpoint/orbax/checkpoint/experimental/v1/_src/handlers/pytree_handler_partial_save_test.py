@@ -27,9 +27,9 @@ from absl.testing import parameterized
 from etils import epath
 import jax
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.path.snapshot import snapshot
-from orbax.checkpoint._src.testing import multiprocess_test
-from orbax.checkpoint._src.tree import structure_utils as tree_structure_utils
+from orbax.checkpoint.v0._src.path.snapshot import snapshot
+from orbax.checkpoint.v0._src.testing import multiprocess_test
+from orbax.checkpoint.v0._src.tree import structure_utils as tree_structure_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import pytree_handler
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
@@ -146,7 +146,7 @@ class PyTreeHandlerPartialSaveTest(
     self.assertLen(pending_dirs, 1)
     self.assertTrue((pending_dirs[0] / STATE_CHECKPOINTABLE_KEY).exists())
 
-    partial_saving.save(final_path, second_save_pytree)  # pyrefly: ignore[bad-argument-type]
+    partial_saving.save(final_path, second_save_pytree)
     pending_dirs = asyncio.run(snapshot.list_pending_dirs(partial_path))
     self.assertLen(pending_dirs, 2)
     for d in pending_dirs:
@@ -178,7 +178,7 @@ class PyTreeHandlerPartialSaveTest(
         pytree_handler.PartialSaveReplacementError,
         'Partial saving currently does not support REPLACEMENT.',
     ):
-      partial_saving.save(final_path, second_save_pytree)  # pyrefly: ignore[bad-argument-type]
+      partial_saving.save(final_path, second_save_pytree)
 
   @parameterized.product(first_save_leaf_is_subtree=(True, False))
   def test_partial_save_subtree_replacement_raises_error(
@@ -193,12 +193,12 @@ class PyTreeHandlerPartialSaveTest(
       first_save_pytree = {'a': 2}
       second_save_pytree = {'a': {'b': 1}}
 
-    partial_saving.save(final_path, first_save_pytree)  # pyrefly: ignore[bad-argument-type]
+    partial_saving.save(final_path, first_save_pytree)
     with self.assertRaisesRegex(
         pytree_handler.PartialSaveReplacementError,
         'Partial saving currently does not support REPLACEMENT.',
     ):
-      partial_saving.save(final_path, second_save_pytree)  # pyrefly: ignore[bad-argument-type]
+      partial_saving.save(final_path, second_save_pytree)
 
 
 if __name__ == '__main__':

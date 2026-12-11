@@ -26,10 +26,10 @@ from typing import Awaitable, Sequence, cast
 from absl import logging
 import jax
 import jax.numpy as jnp
-from orbax.checkpoint._src.arrays import types as arrays_types_v0
-from orbax.checkpoint._src.metadata import sharding as sharding_metadata
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.serialization import type_handlers as type_handlers_v0
+from orbax.checkpoint.v0._src.arrays import types as arrays_types_v0
+from orbax.checkpoint.v0._src.metadata import sharding as sharding_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.serialization import type_handlers as type_handlers_v0
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.serialization import options_resolution
 from orbax.checkpoint.experimental.v1._src.serialization import protocol_utils

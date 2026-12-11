@@ -1189,9 +1189,9 @@ void BuildVarHandleInfo(ResourceNodeInfo* resource, VarHandleInfo* info) {
   if (node->type_string() == "AssignVariableOp") {
     // (Initializer / RestoreV2) --> AssignVariableOp
     for (const Edge* assign_in_edge : GetInEdges(node)) {
-      if (assign_in_edge->src()->output_type(assign_in_edge->src_output()) !=
-              DT_RESOURCE &&
-          !assign_in_edge->IsControlEdge()) {
+      if (!assign_in_edge->IsControlEdge() &&
+          assign_in_edge->src()->output_type(assign_in_edge->src_output()) !=
+              DT_RESOURCE) {
         info->assign_node_to_rval_edge_map[resource] = assign_in_edge;
         break;
       }
@@ -1200,6 +1200,7 @@ void BuildVarHandleInfo(ResourceNodeInfo* resource, VarHandleInfo* info) {
              node->type_string() == "ResourceGather" ||
              node->type_string() == "ResourceGatherNd") {
     // VarHandleOp --> ReadVariableOp --> (SaveV2, Identity, etc.)
+    info->consumers.insert(resource);
   } else if (node->type_string() ==
              absl::StrCat("Ad", "BrainResourceDeserialize")) {
     info->resource_deserialize_node = resource;

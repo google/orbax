@@ -14,6 +14,6 @@
 
 """Higher-level utilities for working with tree structures."""
 
-from orbax.checkpoint._src.tree import structure_utils
+from orbax.checkpoint.v0._src.tree import structure_utils
 
 merge_trees = structure_utils.merge_trees

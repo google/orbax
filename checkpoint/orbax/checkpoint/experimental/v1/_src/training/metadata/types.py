@@ -31,7 +31,7 @@ CheckpointableMetadataT = TypeVar('CheckpointableMetadataT')
 
 @typing.final
 class CheckpointMetadata(
-    metadata_types.CheckpointMetadata[CheckpointableMetadataT],  # pyrefly: ignore[invalid-inheritance]
+    metadata_types.CheckpointMetadata[CheckpointableMetadataT],
 ):
   """Represents metadata for a single checkpoint (corresponding to a step).
 

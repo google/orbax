@@ -26,10 +26,10 @@ deferred until `is_pathways_backend()` returns True.
 Pathways dependencies should not be added to this file.
 """
 
-from orbax.checkpoint._src.serialization import jax_array_handlers
-from orbax.checkpoint._src.serialization import pathways_handler_registry
-from orbax.checkpoint._src.serialization import pathways_types
-from orbax.checkpoint._src.serialization import type_handlers
+from orbax.checkpoint.v0._src.serialization import jax_array_handlers
+from orbax.checkpoint.v0._src.serialization import pathways_handler_registry
+from orbax.checkpoint.v0._src.serialization import pathways_types
+from orbax.checkpoint.v0._src.serialization import type_handlers
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.synchronization import multihost
 
