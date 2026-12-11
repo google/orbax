@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Allow `SingleReplicaArrayHandler` to restore mixed batches of
+  `SingleReplicaArrayRestoreArgs` and `ArrayRestoreArgs`, so arrays partitioned
+  across the replica axis can use the normal restore path.
 - #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales
   stored with FP8 and FP4 weights.
 - `SerializationStatusCallback.key_priority` may now return `None` to abstain
