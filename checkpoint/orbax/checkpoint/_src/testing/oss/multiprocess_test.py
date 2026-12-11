@@ -300,20 +300,17 @@ def _main(argv):
         assert retval == 0, f"process {i} failed, return value: {retval}"
 
 
-def _sync_operation_id(client, sync_key: str):
-  """Synchronizes the OperationIdGenerator across processes."""
+def _sync_operation_id(client, sync_key: str, barrier_key: str):
+  """Synchronizes the OperationIdGenerator counters across processes."""
+  generator = synchronization.OperationIdGenerator
+  current = generator.next_operation_id()
   if jax.process_index() == 0:
-    client.key_value_set(
-        sync_key,
-        synchronization.OperationIdGenerator.get_current_operation_id(),
-        allow_overwrite=True,
-    )
+    client.key_value_set(sync_key, str(current), allow_overwrite=True)
+  client.wait_at_barrier(barrier_key, 10000)
   target = int(client.blocking_key_value_get(sync_key, 10000))
-  while (
-      int(synchronization.OperationIdGenerator.get_current_operation_id())
-      < target
-  ):
-    synchronization.OperationIdGenerator.next_operation_id()
+  while current < target:
+    current = generator.next_operation_id()
+  generator.reset_share_counters(f"{target}:")
 
 
 class MultiProcessTest(absltest.TestCase):
@@ -329,14 +326,14 @@ class MultiProcessTest(absltest.TestCase):
     else:
       # Make sure all processes are at the same test case.
       client = multihost.get_jax_distributed_client()
+      test_id = self.id()
       # Note that the name of this barrier is long and complicated, to prevent
       # any collisions with barriers in user test code.
-      client.wait_at_barrier(
-          f"multiprocess_test_ensure_all_processes_arrive_at_test_case_{self._testMethodName}",
-          10000,
+      barrier_key = (
+          "multiprocess_test_ensure_all_processes_arrive_at_test_case_"
+          f"{test_id}"
       )
-      sync_key = f"sync_op_id_{self._testMethodName}"
-      _sync_operation_id(client, sync_key)
+      _sync_operation_id(client, f"sync_op_id_{test_id}", barrier_key)
 
   def multiprocess_create_tempdir(self, name: str | None = None) -> str:
     """Creates a temporary directory for the test."""
