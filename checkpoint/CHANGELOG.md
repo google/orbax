@@ -84,6 +84,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file on both the controller and every worker (avoiding `O(num_workers^2)`
   metadata file opens on Pathways restores). On Pathways, upgrade Orbax in the
   workload and `colocated-python-sidecar` images together.
+- #v1 Keep `MemoryOptions.RegulatorOptions` profiling active through the
+  background phase of asynchronous saves (both free-function saves and
+  `training.Checkpointer`) so `MemoryProfiler.profiler_end()` runs after
+  background device-to-host transfers finish rather than when the blocking phase
+  returns. `profiler_end()` may now be called from a background thread, and an
+  error it raises is logged instead of raised. Saves that share a regulator
+  must not overlap, so wait for an asynchronous save to finish before starting
+  the next one (`training.Checkpointer` already does). A save that overlaps
+  logs a warning and is not regulated.
 
 ## [0.12.13] - 2026-11-30
 
