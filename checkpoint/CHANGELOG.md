@@ -62,6 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restore the previous behavior. `emergency.CheckpointManager` keeps it
   disabled.
 
+### Fixed
+
+- `ArrayHandler.deserialize()` and `SingleReplicaArrayHandler.deserialize()` now
+  read a single `array_metadatas/process_<id>` file instead of opening every
+  saved process's metadata file, and prefetch it once on the controller when a
+  `Dispatcher` is configured instead of re-reading on every worker (avoiding
+  `O(num_workers^2)` metadata file opens on multi-host and Pathways restores).
+  On Pathways, upgrade Orbax in the workload and `colocated-python-sidecar`
+  images together.
+
 ## [0.12.13] - 2026-11-30
 
 ### Added

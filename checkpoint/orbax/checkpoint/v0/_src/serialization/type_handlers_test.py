@@ -2948,17 +2948,16 @@ class SingleReplicaArrayHandlerTest(
     mock_store = None
     if use_array_metadata_store:
       mock_store = mock.create_autospec(array_metadata_store_lib.Store)
+      mock_store.primary_host = 0
       mock_store.read = mock.AsyncMock(
-          return_value={
-              0: [
-                  ts_utils.SerializedArrayMetadata(
-                      param_name='rng',
-                      write_shape=key_data.shape,
-                      chunk_shape=key_data.shape,
-                      ext_metadata={'random_key_impl': key_impl},
-                  )
-              ]
-          }
+          return_value=[
+              ts_utils.SerializedArrayMetadata(
+                  param_name='rng',
+                  write_shape=key_data.shape,
+                  chunk_shape=key_data.shape,
+                  ext_metadata={'random_key_impl': key_impl},
+              )
+          ]
       )
 
     handler = type_handlers.SingleReplicaArrayHandler(
@@ -2991,6 +2990,10 @@ class SingleReplicaArrayHandlerTest(
     test_utils.assert_array_equal(self, key, restored)
     self.assertEqual(restored.shape, key.shape)
     self.assertEqual(restored.dtype, key.dtype)
+    if mock_store is not None:
+      mock_store.read.assert_awaited_once_with(
+          checkpoint_dir=self.directory, process_index=0
+      )
     self.assertEqual(restored.sharding, sharding)
 
     with self.assertRaisesRegex(

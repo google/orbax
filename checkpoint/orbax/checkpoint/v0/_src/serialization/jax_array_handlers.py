@@ -1785,24 +1785,78 @@ async def _async_serialize_replica_slices(
   return array_metadatas
 
 
+async def _read_single_process_array_metadatas(
+    array_metadata_store: array_metadata_store_lib.Store,
+    checkpoint_dir: epath.Path,
+    *,
+    prefer_local_process: bool,
+    primary_host: int | None = None,
+) -> list[array_metadata_lib.SerializedArrayMetadata] | None:
+  """Reads one process's `SerializedArrayMetadata` without opening all files.
+
+  All saved `array_metadatas/process_<id>` files contain the same per-array
+  entries (validated at save finalization), so restore only needs one file.
+
+  Args:
+    array_metadata_store: Store to read array metadata from.
+    checkpoint_dir: Checkpoint directory containing `array_metadatas/`.
+    prefer_local_process: If True, probe `multihost.process_index()` first so
+      multi-controller restores distribute reads across each host's own file.
+    primary_host: Optional handler primary host to probe after the store's
+      primary host.
+
+  Returns:
+    One process's list of `SerializedArrayMetadata`, or `None` if none exists.
+  """
+  candidates: list[int] = []
+  if prefer_local_process:
+    candidates.append(multihost.process_index())
+  for host in (array_metadata_store.primary_host, primary_host, 0):
+    if host is not None and host not in candidates:
+      candidates.append(host)
+
+  for process_index in candidates:
+    array_metadatas = await array_metadata_store.read(
+        checkpoint_dir=checkpoint_dir,
+        process_index=process_index,
+    )
+    if array_metadatas is not None:
+      assert isinstance(array_metadatas, list)
+      return array_metadatas
+
+  # Fall back to the lowest available process index when the checkpoint was
+  # written by a worker subset excluding `primary_host` and `0` (e.g. elastic
+  # Pathways or sub-mesh saves), still opening only a single file.
+  fallback_indices = [
+      idx
+      for path in await async_path.glob(
+          checkpoint_dir, 'array_metadatas/process_*'
+      )
+      if (suffix := path.name.removeprefix('process_')).isascii()
+      and suffix.isdigit()
+      and (idx := int(suffix)) not in candidates
+  ]
+  if not fallback_indices:
+    return None
+  array_metadatas = await array_metadata_store.read(
+      checkpoint_dir=checkpoint_dir,
+      process_index=min(fallback_indices),
+  )
+  assert array_metadatas is None or isinstance(array_metadatas, list)
+  return array_metadatas
+
+
 def _wrap_random_key_data(
-    array_metadatas: Any,
+    array_metadatas: Sequence[array_metadata_lib.SerializedArrayMetadata],
     infos: Sequence[types.ParamInfo],
     deserialized_arrays: list[jax.Array],
 ) -> Sequence[jax.Array]:
   """Parse array_metadatas and wrap deserialized_arrays as random keys."""
 
   logging.vlog(1, 'array_metadatas = %s', array_metadatas)
-  if not isinstance(array_metadatas, Dict):
-    raise ValueError(
-        'Expecting array_metadatas to be a "Dict" but got'
-        f' {type(array_metadatas)}.'
-    )
-
-  # use the first available array_metadata
   array_metadatas_cache = {
       array_metadata.param_name: array_metadata
-      for array_metadata in next(iter(array_metadatas.values()))
+      for array_metadata in array_metadatas
   }
 
   for i, (info, v) in enumerate(zip(infos, deserialized_arrays)):
@@ -1967,6 +2021,11 @@ async def _deserialize_arrays(
     shardings: Sequence[jax.sharding.Sharding],
     metadata_key: str | None,
     array_metadata_store: array_metadata_store_lib.Store | None,
+    *,
+    primary_host: int | None = None,
+    array_metadatas: (
+        Sequence[array_metadata_lib.SerializedArrayMetadata] | None
+    ) = None,
 ) -> Sequence[jax.Array]:
   """Deserializes arrays and applies array_metadata if available."""
   initial_raw_bytes = ts_utils.get_tensorstore_raw_bytes(
@@ -2028,8 +2087,12 @@ async def _deserialize_arrays(
       total_io_bytes += io_bytes
     return deserialized_arrays, total_io_bytes
 
-  array_metadatas = None
-  if array_metadata_store is not None:
+  if (
+      array_metadatas is None
+      and array_metadata_store is not None
+      and infos
+      and infos[0].parent_dir is not None
+  ):
     (ret, logical_bytes), array_metadatas = await asyncio.gather(
         _async_deserialize(
             infos,
@@ -2037,12 +2100,13 @@ async def _deserialize_arrays(
             shardings,
             metadata_key=metadata_key,
         ),
-        array_metadata_store.read(
-            checkpoint_dir=infos[0].parent_dir,
+        _read_single_process_array_metadatas(
+            array_metadata_store,
+            infos[0].parent_dir,
+            prefer_local_process=True,
+            primary_host=primary_host,
         ),
     )
-    if array_metadatas:
-      ret = _wrap_random_key_data(array_metadatas, infos, ret)
   else:
     ret, logical_bytes = await _async_deserialize(
         infos,
@@ -2053,18 +2117,11 @@ async def _deserialize_arrays(
 
   flat_metadatas = None
   if array_metadatas:
-    if isinstance(array_metadatas, dict):
-      all_metadatas = list(
-          itertools.chain.from_iterable(array_metadatas.values())
-      )
-    elif isinstance(array_metadatas, (list, tuple)):
-      all_metadatas = list(array_metadatas)
-    else:
-      all_metadatas = []
+    ret = _wrap_random_key_data(array_metadatas, infos, ret)
     param_names = {info.name for info in infos if info.name}
     flat_metadatas = [
         metadata
-        for metadata in all_metadatas
+        for metadata in array_metadatas
         if metadata.param_name in param_names
     ]
 
@@ -2086,6 +2143,9 @@ def _sync_deserialize_arrays(
     shardings: Sequence[jax.sharding.Sharding],
     metadata_key: str | None,
     array_metadata_store: array_metadata_store_lib.Store | None,
+    array_metadatas: (
+        Sequence[array_metadata_lib.SerializedArrayMetadata] | None
+    ) = None,
 ) -> Sequence[jax.Array]:
   """Deserializes arrays and applies array_metadata if available."""
 
@@ -2097,6 +2157,7 @@ def _sync_deserialize_arrays(
           shardings,
           metadata_key,
           array_metadata_store,
+          array_metadatas=array_metadatas,
       )
   )
   # Wrap on the worker so outputs match logical PRNG key `result_specs` when
@@ -2110,6 +2171,10 @@ async def _get_abstract_arrays(
     shardings: Sequence[jax.sharding.Sharding],
     array_metadata_store: array_metadata_store_lib.Store | None = None,
     infos: Sequence[types.ParamInfo] | None = None,
+    *,
+    array_metadatas: (
+        Sequence[array_metadata_lib.SerializedArrayMetadata] | None
+    ) = None,
 ) -> Sequence[jax.ShapeDtypeStruct]:
   """Returns result specs for dispatchers.
 
@@ -2124,21 +2189,24 @@ async def _get_abstract_arrays(
     shardings: Shardings for each parameter.
     array_metadata_store: Store to read PRNG key impl metadata from.
     infos: ParamInfo for each parameter.
+    array_metadatas: Optional prefetched `SerializedArrayMetadata` entries; when
+      provided, `array_metadata_store` is not queried.
 
   Returns:
     Sequence of ShapeDtypeStruct result specs for the dispatcher.
   """
-  metadatas_cache: dict[str, Any] = {}
-  if array_metadata_store is not None and infos:
-    array_metadatas = await array_metadata_store.read(
-        checkpoint_dir=infos[0].parent_dir,
+  if (
+      array_metadatas is None
+      and array_metadata_store is not None
+      and infos
+      and infos[0].parent_dir is not None
+  ):
+    array_metadatas = await _read_single_process_array_metadatas(
+        array_metadata_store,
+        infos[0].parent_dir,
+        prefer_local_process=False,
     )
-    if array_metadatas:
-      if isinstance(array_metadatas, dict):
-        target_list = next(iter(array_metadatas.values()))
-      else:
-        target_list = array_metadatas
-      metadatas_cache = {meta.param_name: meta for meta in target_list}
+  metadatas_cache = {meta.param_name: meta for meta in array_metadatas or ()}
 
   abstract_arrays: list[jax.ShapeDtypeStruct] = []
   for i, (arg, sharding) in enumerate(zip(args, shardings)):
@@ -2622,13 +2690,22 @@ class ArrayHandler(types.TypeHandler):
           shardings,
           self._metadata_key,
           self._array_metadata_store,
+          primary_host=self._primary_host,
       )
     else:
       args = await self._maybe_read_metadata_and_update_restore_args(
           infos, args
       )
+      array_metadatas = None
+      if self._array_metadata_store is not None:
+        array_metadatas = await _read_single_process_array_metadatas(
+            self._array_metadata_store,
+            infos[0].parent_dir,
+            prefer_local_process=False,
+            primary_host=self._primary_host,
+        )
       result_specs = await _get_abstract_arrays(
-          args, shardings, self._array_metadata_store, infos
+          args, shardings, infos=infos, array_metadatas=array_metadatas
       )
       if isinstance(self._dispatcher, dispatchers.ColocatedPythonDispatcher):
         colocated_transport.validate_single_device_list(
@@ -2658,18 +2735,30 @@ class ArrayHandler(types.TypeHandler):
             ' `ocp.pathways.register_type_handlers` (or `ArrayHandler`) to'
             ' restore in memory-budgeted batches.'
         )
+      metadatas_by_name = {
+          meta.param_name: meta for meta in array_metadatas or ()
+      }
       ret = []
       for batch in batches:
+        batch_infos = [infos[i] for i in batch]
+        func_kwargs: dict[str, Any] = {
+            'infos': batch_infos,
+            'args': [args[i] for i in batch],
+            'shardings': [shardings[i] for i in batch],
+            'metadata_key': self._metadata_key,
+            'array_metadata_store': None,
+        }
+        batch_metadatas = [
+            meta
+            for info in batch_infos
+            if (meta := metadatas_by_name.get(info.name)) is not None
+        ]
+        if batch_metadatas:
+          func_kwargs['array_metadatas'] = batch_metadatas
         batch_ret = self._dispatcher.dispatch(
             _sync_deserialize_arrays,
             result_specs=[result_specs[i] for i in batch],
-            func_kwargs={
-                'infos': [infos[i] for i in batch],
-                'args': [args[i] for i in batch],
-                'shardings': [shardings[i] for i in batch],
-                'metadata_key': self._metadata_key,
-                'array_metadata_store': self._array_metadata_store,
-            },
+            func_kwargs=func_kwargs,
         )
         jax.block_until_ready(batch_ret)
         ret.extend(batch_ret)
@@ -3052,9 +3141,16 @@ class SingleReplicaArrayHandler(ArrayHandler):
       ret = jax.tree.map(jax.device_put, ret, physical_shardings)
       jax.block_until_ready(ret)
 
-    if self._array_metadata_store is not None:
-      array_metadatas = await self._array_metadata_store.read(
-          checkpoint_dir=infos[0].parent_dir,
+    if (
+        self._array_metadata_store is not None
+        and infos
+        and infos[0].parent_dir is not None
+    ):
+      array_metadatas = await _read_single_process_array_metadatas(
+          self._array_metadata_store,
+          infos[0].parent_dir,
+          prefer_local_process=self._dispatcher is None,
+          primary_host=self._primary_host,
       )
       if array_metadatas:
         ret = _wrap_random_key_data(array_metadatas, infos, list(ret))
