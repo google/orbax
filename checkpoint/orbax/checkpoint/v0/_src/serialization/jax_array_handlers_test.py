@@ -2018,5 +2018,271 @@ class PrngKeyRestoreFallbackTest(
     test_utils.assert_tree_equal(self, key, wrapped)
 
 
+class SingleProcessArrayMetadataRestoreTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _replicate_array_metadata(self, process_indices: Sequence[int]) -> None:
+    metadata_dir = self.directory / 'array_metadatas'
+    payload = (metadata_dir / 'process_0').read_text()
+    for idx in process_indices:
+      if idx != 0:
+        (metadata_dir / f'process_{idx}').write_text(payload)
+    if 0 not in process_indices:
+      (metadata_dir / 'process_0').unlink()
+
+  @parameterized.parameters(False, True)
+  async def test_dispatcher_restore_prefetches_single_metadata_file_once(
+      self, provide_global_shape: bool
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    compressed = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32), sharded
+    )
+    uncompressed = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32) + 100.0, sharded
+    )
+    rbg_key = jax.device_put(jax.random.key(7, impl='rbg'), replicated)
+    arrays = [compressed, uncompressed, rbg_key]
+    infos = [
+        _param_info(
+            'compressed',
+            self.directory,
+            compression_spec=types.ZstdCompression(level=3),
+        ),
+        _param_info(
+            'uncompressed',
+            self.directory,
+            compression_spec=types.NoCompression(),
+        ),
+        _param_info('rng', self.directory),
+    ]
+    store = array_metadata_store_lib.Store()
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=store)
+    for save_future in await save_handler.serialize(arrays, infos):
+      save_future.result()
+    self._replicate_array_metadata(range(8))
+
+    dispatcher = _OutputRecordingLocalDispatcher()
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=store,
+        dispatcher=dispatcher,
+        dispatcher_restore_concurrent_bytes=1,
+    )
+    other_impl = 'unsafe_rbg' if provide_global_shape else 'threefry2x32'
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=sharded,
+            global_shape=compressed.shape if provide_global_shape else None,
+            dtype=compressed.dtype,
+        ),
+        ArrayRestoreArgs(
+            sharding=sharded,
+            global_shape=uncompressed.shape if provide_global_shape else None,
+            dtype=uncompressed.dtype,
+        ),
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape if provide_global_shape else None,
+            dtype=jax.random.key(0, impl=other_impl).dtype,
+        ),
+    ]
+
+    compression_tags: list[tuple[str | None, str | None]] = []
+
+    def _capture_scalar(name: str, value: Any, *_args: Any, **kwargs: Any):
+      del value
+      if name == '/jax/orbax/read/worker/io/raw/gbytes':
+        compression_tags.append((
+            kwargs.get('compression_algorithm'),
+            kwargs.get('compression_level'),
+        ))
+
+    with (
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            jax_array_handlers.async_path,
+            'glob',
+            wraps=jax_array_handlers.async_path.glob,
+        ) as spy_glob,
+        mock.patch.object(
+            jax.monitoring, 'record_scalar', side_effect=_capture_scalar
+        ),
+    ):
+      restored = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, arrays, list(restored))
+    self.assertEqual(restored[2].dtype, rbg_key.dtype)
+    spy_read.assert_awaited_once_with(
+        checkpoint_dir=self.directory, process_index=0
+    )
+    spy_glob.assert_not_awaited()
+    calls = dispatcher.calls_to('_sync_deserialize_arrays')
+    self.assertLen(calls, 3)
+    for call, info in zip(calls, infos, strict=True):
+      self.assertIsNone(call.func_kwargs['array_metadata_store'])
+      self.assertEqual(
+          [m.param_name for m in call.func_kwargs['array_metadatas']],
+          [info.name],
+      )
+    self.assertEqual(compression_tags[:2], [('zstd', '3'), ('none', 'None')])
+
+  @parameterized.parameters(False, True)
+  async def test_restore_falls_back_to_lowest_process_when_primary_absent(
+      self, use_dispatcher: bool
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rbg_key = jax.device_put(jax.random.key(11, impl='rbg'), replicated)
+    infos = [_param_info('rng', self.directory)]
+    store = array_metadata_store_lib.Store(primary_host=0)
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=store)
+    for save_future in await save_handler.serialize([rbg_key], infos):
+      save_future.result()
+    self._replicate_array_metadata([2, 5])
+
+    dispatcher = _OutputRecordingLocalDispatcher() if use_dispatcher else None
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=store,
+        dispatcher=dispatcher,
+        primary_host=0,
+    )
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape,
+            dtype=jax.random.key(0, impl='unsafe_rbg').dtype,
+        )
+    ]
+    with (
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            jax_array_handlers.async_path,
+            'glob',
+            wraps=jax_array_handlers.async_path.glob,
+        ) as spy_glob,
+    ):
+      [restored] = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, rbg_key, restored)
+    self.assertEqual(restored.dtype, rbg_key.dtype)
+    self.assertEqual(
+        [c.kwargs['process_index'] for c in spy_read.call_args_list], [0, 2]
+    )
+    spy_glob.assert_awaited_once()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='local_process_present',
+          local_process=3,
+          expected_reads=[3],
+      ),
+      dict(
+          testcase_name='upscaled_host_falls_back_to_primary',
+          local_process=9,
+          expected_reads=[9, 0],
+      ),
+  )
+  async def test_non_dispatcher_restore_prefers_local_process_without_glob(
+      self, local_process: int, expected_reads: list[int]
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rbg_key = jax.device_put(jax.random.key(19, impl='rbg'), replicated)
+    infos = [_param_info('rng', self.directory)]
+    store = array_metadata_store_lib.Store(primary_host=0)
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=store)
+    for save_future in await save_handler.serialize([rbg_key], infos):
+      save_future.result()
+    self._replicate_array_metadata(range(8))
+
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=store, primary_host=0
+    )
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape,
+            dtype=jax.random.key(0, impl='unsafe_rbg').dtype,
+        )
+    ]
+    with (
+        mock.patch.object(
+            multihost, 'process_index', return_value=local_process
+        ),
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            jax_array_handlers.async_path,
+            'glob',
+            wraps=jax_array_handlers.async_path.glob,
+        ) as spy_glob,
+    ):
+      [restored] = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, rbg_key, restored)
+    self.assertEqual(restored.dtype, rbg_key.dtype)
+    self.assertEqual(
+        [c.kwargs['process_index'] for c in spy_read.call_args_list],
+        expected_reads,
+    )
+    spy_glob.assert_not_awaited()
+
+  @parameterized.parameters(False, True)
+  async def test_single_replica_restore_reads_single_metadata_file(
+      self, use_dispatcher: bool
+  ):
+    if jax.device_count() < 8:
+      self.skipTest('Requires at least 8 devices.')
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()[:8]).reshape(2, 4), ('replica', 'data')
+    )
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rbg_key = jax.device_put(jax.random.key(23, impl='rbg'), replicated)
+    infos = [_param_info('rng', self.directory)]
+    store = array_metadata_store_lib.Store()
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=store)
+    for save_future in await save_handler.serialize([rbg_key], infos):
+      save_future.result()
+    self._replicate_array_metadata(range(8))
+
+    dispatcher = _OutputRecordingLocalDispatcher() if use_dispatcher else None
+    restore_handler = jax_array_handlers.SingleReplicaArrayHandler(
+        replica_axis_index=0,
+        primary_replica_id=0,
+        array_metadata_store=store,
+        dispatcher=dispatcher,
+    )
+    restore_args = [
+        jax_array_handlers.SingleReplicaArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape,
+            dtype=jax.random.key(0, impl='unsafe_rbg').dtype,
+        )
+    ]
+    with (
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            jax_array_handlers.async_path,
+            'glob',
+            wraps=jax_array_handlers.async_path.glob,
+        ) as spy_glob,
+    ):
+      [restored] = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, rbg_key, restored)
+    self.assertEqual(restored.dtype, rbg_key.dtype)
+    spy_read.assert_awaited_once_with(
+        checkpoint_dir=self.directory, process_index=0
+    )
+    spy_glob.assert_not_awaited()
+
+
 if __name__ == '__main__':
   absltest.main()
