@@ -174,7 +174,7 @@ class ObmModule(orbax_module_base.OrbaxModuleBase):
       *,
       input_polymorphic_shape: Any = None,
       input_polymorphic_shape_symbol_values: Union[
-          Mapping[str, PyTree], Mapping[str, Mapping[str, PyTree]], None
+          PyTree, Mapping[str, PyTree], None
       ] = None,
       jax2obm_options: (
           obm_configs.Jax2ObmOptions
@@ -199,7 +199,12 @@ class ObmModule(orbax_module_base.OrbaxModuleBase):
         form of a flat mapping, this argument must be a flat mapping with the
         same keys (e.g. { 'serving_default': { 'b': (1, 2), 'l': (128, 512)}).
         When this argument is set, the polymorphic shape will be concretized to
-        a set of all possible concretized input shape combinations.
+        a set of all possible concretized input shape combinations. Symbols
+        whose values depend on each other can be grouped under a key that is a
+        tuple of their names. Each value of that key is then a tuple with one
+        value per symbol, and only the listed combinations of those symbols are
+        concretized (e.g. {'b': (1, 2), ('l', 'm'): ((128, 8), (512, 32))} only
+        concretizes (l, m) to (128, 8) and (512, 32)).
       jax2obm_options: Options for jax2obm conversion. If `apply_fn` is a
         mapping, this can also be a mapping from method keys to
         `Jax2ObmOptions`. When it is a mapping, all options must be shared
