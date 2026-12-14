@@ -28,6 +28,8 @@ limitations under the License.
 
 #include "base/logging.h"
 #include "third_party/absl/algorithm/container.h"
+#include "third_party/absl/container/flat_hash_map.h"
+#include "third_party/absl/container/linked_hash_set.h"
 #include "third_party/absl/flags/flag.h"
 #include "third_party/absl/log/check.h"
 #include "third_party/absl/status/status.h"
@@ -48,6 +50,7 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/framework/attr_value.proto.h"
 #include "tensorflow/core/framework/function.h"
+#include "tensorflow/core/framework/node_def.proto.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -74,6 +77,122 @@ ABSL_FLAG(bool, experimental_remove_all_chained_casts_for_obm, false,
 
 namespace tensorflow {
 namespace orbax {
+namespace {
+
+enum class Bfloat16Target { kTfCpu, kXlaCpu, kXlaTpu };
+
+using FilterlistByTarget =
+    absl::flat_hash_map<Bfloat16Target, absl::linked_hash_set<std::string>>;
+
+absl::string_view ToDeviceName(Bfloat16Target target) {
+  switch (target) {
+    case Bfloat16Target::kTfCpu:
+      return DEVICE_CPU;
+    case Bfloat16Target::kXlaCpu:
+      return DEVICE_CPU_XLA_JIT;
+    case Bfloat16Target::kXlaTpu:
+      return DEVICE_TPU_XLA_JIT;
+  }
+}
+
+Bfloat16Target GetBfloat16Target(FunctionInfo* function_info) {
+  if (function_info->ExecutesOnXlaDevice() && !function_info->ExecutesOnGpu()) {
+    return Bfloat16Target::kXlaTpu;
+  }
+  // XLA GPU functions (`_XlaMustCompile=true`) intentionally fall through to
+  // `kXlaCpu`: `DEVICE_GPU_XLA_JIT` (`xla_gpu_backend.cc`) is only linked in
+  // CUDA/ROCm builds, and XLA:CPU and XLA:GPU share the same bf16 type/op
+  // registrations.
+  for (const FunctionInfo* current = function_info; !current->IsRoot();
+       current = current->parent()) {
+    if (GetBooleanAttribute(current->node_in_parent_graph(),
+                            "_XlaMustCompile")) {
+      return Bfloat16Target::kXlaCpu;
+    }
+  }
+  return Bfloat16Target::kTfCpu;
+}
+
+// Rewrites DT_FLOAT entries in `attr` (scalar or type list) to DT_BFLOAT16.
+// Returns true if any entry changed.
+bool RewriteFloatTypeAttrToBfloat16(AttrValue* attr) {
+  if (attr->has_type() && attr->type() == DT_FLOAT) {
+    attr->set_type(DT_BFLOAT16);
+    return true;
+  }
+  if (!attr->has_list()) {
+    return false;
+  }
+  bool rewritten = false;
+  AttrValue::ListValue* list = attr->mutable_list();
+  for (int i = 0; i < list->type_size(); ++i) {
+    if (list->type(i) == DT_FLOAT) {
+      list->set_type(i, DT_BFLOAT16);
+      rewritten = true;
+    }
+  }
+  return rewritten;
+}
+
+bool RewriteFloatTypeAttrsToBfloat16(NodeDef* node_def) {
+  bool rewritten = false;
+  for (auto& [unused_name, attr] : *node_def->mutable_attr()) {
+    if (RewriteFloatTypeAttrToBfloat16(&attr)) {
+      rewritten = true;
+    }
+  }
+  return rewritten;
+}
+
+// Skips ops handled by dedicated passes (Steps 1, 2, 3, 4, 7) and TPU
+// replication/partitioning ops that do not execute via standard kernels.
+// Explicit user filterlist entries still apply (including for XlaCallModule,
+// whose DEVICE_CPU kernel is not in core:all_kernels).
+bool ShouldSkipKernelCheck(Node* node) {
+  if (IsStandardFunctionNode(node)) {
+    return true;
+  }
+  static constexpr absl::string_view kSkippedOpTypes[] = {
+      // Handled by Steps 1-4 and 7.
+      "Const",
+      "Cast",
+      "VarHandleOp",
+      "ReadVariableOp",
+      "ResourceGather",
+      "ResourceGatherNd",
+      "XlaCallModule",
+      "_Arg",
+      "_Retval",
+      "While",
+      "If",
+      "StatelessWhile",
+      "StatelessIf",
+      // TPU replication / partitioning.
+      "TPUReplicatedInput",
+      "TPUReplicatedOutput",
+      "TPUReplicateMetadata",
+      "TPUPartitionedInput",
+      "TPUPartitionedInputV2",
+      "TPUPartitionedOutput",
+      "TPUPartitionedOutputV2",
+  };
+  return absl::c_linear_search(kSkippedOpTypes, node->type_string());
+}
+
+bool IsBfloat16Supported(const Node& node, Bfloat16Target target) {
+  NodeDef bfloat16_def = node.def();
+  // Skip nodes with no DT_FLOAT attributes so a non-float instance (e.g.
+  // Add(DT_STRING) on XLA) cannot poison DT_FLOAT instances of the same op.
+  if (!RewriteFloatTypeAttrsToBfloat16(&bfloat16_def)) {
+    return true;
+  }
+  if (!ValidateNodeDef(bfloat16_def, node.op_def()).ok()) {
+    return false;
+  }
+  return KernelDefAvailable(DeviceType(ToDeviceName(target)), bfloat16_def);
+}
+
+}  // namespace
 
 constexpr absl::string_view kXlaOutsideCompilationAttr =
     "_xla_outside_compilation";
@@ -229,46 +348,17 @@ void ConvertNodeToBfloat16(Node* node) {
   }
   if (node->type_string() == "Cast") return;
 
-  // Gather list of attributes that should be updated.
-  ::gtl::linked_hash_set<std::string> datatypes;
-  ::gtl::linked_hash_map<std::string, DataTypeVector> datatype_vectors;
-  for (auto& attr_value : node->attrs()) {
-    std::string name = attr_value.first;
-    const AttrValue& attr = attr_value.second;
-    // Only one data type attached.
-    if (attr.has_type() && attr.type() == DT_FLOAT) {
-      datatypes.insert(name);
-    }
-    // A list of data types attached.
-    if (attr.has_list() && attr.list().type_size() > 0) {
-      auto original_dtypes = attr.list();
-      std::vector<DataType> dtypes;
-      for (int i = 0; i < original_dtypes.type_size(); ++i) {
-        DataType dtype_original = original_dtypes.type(i);
-        if (dtype_original == DT_FLOAT)
-          dtypes.push_back(DT_BFLOAT16);
-        else
-          dtypes.push_back(dtype_original);
-      }
-      DataTypeVector& dtype_vec = datatype_vectors[name];
-      dtype_vec.assign(dtypes.begin(), dtypes.end());
+  std::vector<std::pair<std::string, AttrValue>> updated_attrs;
+  for (const auto& [name, attr] : node->attrs()) {
+    AttrValue rewritten = attr;
+    if (RewriteFloatTypeAttrToBfloat16(&rewritten)) {
+      updated_attrs.emplace_back(name, std::move(rewritten));
     }
   }
-
-  // Update attributes.
-  for (auto& datatype : datatypes) {
-    node->ClearAttr(datatype.data());
-    node->AddAttr(datatype.data(), DT_BFLOAT16);
-    VLOG(4) << "Converting attribute " << datatype << " to DT_BFLOAT16 for "
-               << node->name();
-  }
-  for (auto& datatype_vector : datatype_vectors) {
-    absl::string_view name = datatype_vector.first;
-    node->ClearAttr(name.data());
-    node->AddAttr(name.data(), datatype_vector.second);
-    VLOG(4) << "Converting attribute (list of "
-               << datatype_vector.second.size() << ") " << name
-               << " to DT_BFLOAT16 for " << node->name();
+  for (const auto& [name, attr] : updated_attrs) {
+    node->AddAttr(name, attr);
+    VLOG(4) << "Converting attribute " << name << " to DT_BFLOAT16 for "
+            << node->name();
   }
 }
 
@@ -1283,11 +1373,10 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
   return absl::OkStatus();
 }
 
-absl::Status GenerateFilterlists(
+absl::StatusOr<FilterlistByTarget> GenerateFilterlists(
     FunctionInfo* bfloat16_func, const ConverterOptions& options,
-    bool auto_generate_filterlist,
-    ::gtl::linked_hash_set<std::string>& tpu_filterlist,
-    ::gtl::linked_hash_set<std::string>& cpu_filterlist) {
+    bool auto_generate_filterlist) {
+  FilterlistByTarget filterlists;
   ::gtl::linked_hash_set<std::string> general_filterlist({
       // clang-format off
     "Assert",  // Unexpected behaviour if try to modify Assert.
@@ -1337,75 +1426,43 @@ absl::Status GenerateFilterlists(
   general_filterlist.insert(options.bfloat16_filterlist().begin(),
                             options.bfloat16_filterlist().end());
 
-  tpu_filterlist.insert(general_filterlist.begin(), general_filterlist.end());
-  cpu_filterlist.insert(general_filterlist.begin(), general_filterlist.end());
-
   if (options.bfloat16_scope() == ::orbax::BFloat16Scope::ALL &&
       !options.convert_checkpoint_bfloat16()) {
-    // RestoreV2 is in bfloat16 scope under ALL mode.
-    cpu_filterlist.insert("RestoreV2");
-    // SaveV2 is in bfloat16 scope under ALL mode.
-    cpu_filterlist.insert("SaveV2");
+    // RestoreV2 and SaveV2 are in bfloat16 scope under ALL mode.
+    general_filterlist.insert("RestoreV2");
+    general_filterlist.insert("SaveV2");
   }
 
-  if (!auto_generate_filterlist) return absl::OkStatus();
+  for (Bfloat16Target target : {Bfloat16Target::kTfCpu, Bfloat16Target::kXlaCpu,
+                                Bfloat16Target::kXlaTpu}) {
+    filterlists[target].insert(general_filterlist.begin(),
+                               general_filterlist.end());
+  }
+
+  if (!auto_generate_filterlist) return filterlists;
   XlaOpRegistry::RegisterCompilationKernels();
 
-  // Auto-generate filter list by checking kernel definitions.
-  absl::string_view tpu_xla_jit_device = DEVICE_TPU_XLA_JIT;
-  absl::string_view cpu_xla_jit_device = DEVICE_CPU_XLA_JIT;
+  // Auto-generate per-target filterlists by checking runtime-matching kernels.
   std::vector<FunctionInfo*> funcs;
   TF_RETURN_IF_ERROR(bfloat16_func->Find(
       [&](FunctionInfo* func) {
-        bool executes_on_tpu = func->ExecutesOnTpu();
-        absl::string_view xla_jit_device =
-            executes_on_tpu ? tpu_xla_jit_device : cpu_xla_jit_device;
-        auto& filterlist = executes_on_tpu ? tpu_filterlist : cpu_filterlist;
+        const Bfloat16Target target = GetBfloat16Target(func);
+        absl::linked_hash_set<std::string>& filterlist = filterlists.at(target);
 
         for (Node* node : func->get_graph()->nodes()) {
-          if (filterlist.contains(node->type_string())) continue;
-
-          // Get a list of the current float attributes.
-          ::gtl::linked_hash_set<std::string> float_attrs;
-          for (auto& [name, attr] : node->attrs()) {
-            // Only one data type attached.
-            if (attr.has_type() && attr.type() == DT_FLOAT) {
-              float_attrs.insert(name);
-            }
-            // A list of data types attached.
-            if (attr.has_list() && attr.list().type_size() > 0) {
-              auto original_dtypes = attr.list();
-              for (int i = 0; i < original_dtypes.type_size(); ++i) {
-                DataType dtype_original = original_dtypes.type(i);
-                if (dtype_original == DT_FLOAT) {
-                  float_attrs.insert(name);
-                  break;
-                }
-              }
-            }
+          if (ShouldSkipKernelCheck(node) ||
+              filterlist.contains(node->type_string())) {
+            continue;
           }
-          // Get the kernel def of the node.
-          const KernelDef* kernel_def = nullptr;
-          absl::Status s = FindKernelDef(DeviceType(xla_jit_device),
-                                         node->def(), &kernel_def, nullptr);
-          // If the node does not have a kernel registration, skip it.
-          if (!s.ok()) continue;
-
-          // Check if the kernel def supports updating the float types to
-          // bfloat16.
-          for (const auto& constraint : kernel_def->constraint()) {
-            if (!float_attrs.contains(constraint.name())) continue;
-            if (!absl::c_linear_search(
-                    constraint.allowed_values().list().type(), DT_BFLOAT16)) {
-              filterlist.insert(node->type_string());
-            }
+          if (!IsBfloat16Supported(*node, target)) {
+            filterlist.insert(node->type_string());
           }
         }
         return false;
       },
       &funcs));
 
-  return absl::OkStatus();
+  return filterlists;
 }
 
 absl::Status UpdateTensorInfo(
@@ -1464,11 +1521,9 @@ absl::Status FuncFloatToBFloat16(
     bool auto_generate_filterlist) {
   LOG(INFO) << "BFloat16 scope function: " << bfloat16_func->name();
   // 0. Generate filterlist.
-  ::gtl::linked_hash_set<std::string> tpu_filterlist;
-  ::gtl::linked_hash_set<std::string> cpu_filterlist;
-  TF_RETURN_IF_ERROR(GenerateFilterlists(bfloat16_func, options,
-                                         auto_generate_filterlist,
-                                         tpu_filterlist, cpu_filterlist));
+  TF_ASSIGN_OR_RETURN(
+      FilterlistByTarget filterlists,
+      GenerateFilterlists(bfloat16_func, options, auto_generate_filterlist));
 
   // 1. Convert Var-related nodes.
   // TODO(b/240491117): Only upcast variables that are inputs to high precision
@@ -1528,9 +1583,7 @@ absl::Status FuncFloatToBFloat16(
   TF_RETURN_IF_ERROR(bfloat16_func->RewriteGraphRecursively(
       kOptimFuncSuffix, RewriteGraphRecursivelyFilterFn,
       [&](FunctionInfo* func) {
-        auto& filterlist =
-            func->ExecutesOnTpu() ? tpu_filterlist : cpu_filterlist;
-        if (filterlist.contains("XlaCallModule")) {
+        if (filterlists.at(GetBfloat16Target(func)).contains("XlaCallModule")) {
           VLOG(4) << "Skip XlaCallModule Op, node is in filterlist";
           return absl::OkStatus();
         }
@@ -1541,8 +1594,8 @@ absl::Status FuncFloatToBFloat16(
   TF_RETURN_IF_ERROR(bfloat16_func->RewriteGraphRecursively(
       kOptimFuncSuffix, RewriteGraphRecursivelyFilterFn,
       [&](FunctionInfo* func) {
-        auto& filterlist =
-            func->ExecutesOnTpu() ? tpu_filterlist : cpu_filterlist;
+        const absl::linked_hash_set<std::string>& filterlist =
+            filterlists.at(GetBfloat16Target(func));
         return ConvertGraphNodesToBfloat16(func->get_graph(), [&](Node* node) {
           // If the node type is in filterlist, or if the node is an _Arg or
           // _Retval node for While / If. _Arg and _Retval nodes for While / If
@@ -1592,9 +1645,8 @@ absl::Status FuncFloatToBFloat16(
   TF_RETURN_IF_ERROR(bfloat16_func->RewriteGraphRecursively(
       kOptimFuncSuffix, RewriteGraphRecursivelyFilterFn,
       [&](FunctionInfo* func) {
-        auto& filterlist =
-            func->ExecutesOnTpu() ? tpu_filterlist : cpu_filterlist;
-        return WrapBfloat16IncompatibleNodes(func->get_graph(), filterlist);
+        return WrapBfloat16IncompatibleNodes(
+            func->get_graph(), filterlists.at(GetBfloat16Target(func)));
       }));
 
   // 10. Remove duplicate casts.
