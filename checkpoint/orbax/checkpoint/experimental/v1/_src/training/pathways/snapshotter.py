@@ -181,6 +181,34 @@ def _put_arrays(arrays_tree: Any, target_shardings: Any = None) -> Any:
   return jax.tree.unflatten(treedef, arrays)
 
 
+def _replicate_single_device_leaves(
+    tree: tree_types.PyTree,
+) -> tree_types.PyTree:
+  """Replicates single-device array leaves across a mesh in `tree`."""
+  arrays = _extract_arrays(tree)
+  mesh = next(
+      (
+          named_mesh
+          for array in arrays
+          if (named_mesh := _named_mesh(array)) is not None
+      ),
+      None,
+  )
+  if mesh is None or not any(
+      isinstance(array.sharding, jax.sharding.SingleDeviceSharding)
+      for array in arrays
+  ):
+    return tree
+  replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+  shardings = [
+      replicated
+      if isinstance(array.sharding, jax.sharding.SingleDeviceSharding)
+      else array.sharding
+      for array in arrays
+  ]
+  return _replace_arrays(tree, _put_arrays(arrays, shardings))
+
+
 def _get_pathwaysutils():
   """Imports and returns pathwaysutils experimental modules."""
   try:
@@ -250,7 +278,8 @@ class Snapshotter:
       `state`. Non-array leaves (e.g., scalars, strings, metadata, Python
       objects) are preserved across all replica PyTrees.
     """
-    arrays = _extract_arrays(state)
+    replicated = _replicate_single_device_leaves(state)
+    arrays = _extract_arrays(replicated)
     if not arrays:
       return [state]
     mesh_groups, num_replicas = _validate_array_replica_counts(
@@ -264,7 +293,7 @@ class Snapshotter:
     if num_replicas == 1:
       # Avoid calling split_by_mesh_axis for a single replica since it does not
       # short-circuit.
-      return [_replace_arrays(state, pinned)]
+      return [_replace_arrays(replicated, pinned)]
 
     replicas = [list(arrays) for _ in range(num_replicas)]
     for mesh, indices in mesh_groups.items():
@@ -276,7 +305,7 @@ class Snapshotter:
       ):
         for i, array in zip(indices, group_replica, strict=True):
           replicas[replica_index][i] = array
-    return [_replace_arrays(state, replica) for replica in replicas]
+    return [_replace_arrays(replicated, replica) for replica in replicas]
 
   def save(
       self,
