@@ -346,6 +346,7 @@ class P2PCheckpointManagerMultiprocessTest(multiprocess_test.MultiProcessTest):
 
     # Event to signal that persistent save has finished waiting
     _slow_save_event = threading.Event()
+    release_persistent_save = threading.Event()
 
     class SlowSingleReplicaArrayHandler(
         persistent.type_handlers.SingleReplicaArrayHandler
@@ -358,8 +359,8 @@ class P2PCheckpointManagerMultiprocessTest(multiprocess_test.MultiProcessTest):
           args: Optional[Sequence[Any]] = None,
       ) -> Sequence[future.Future]:
         async def slow_coro():
-          logging.info('Persistent save sleeping...')
-          await asyncio.sleep(2.0)
+          logging.info('Persistent save waiting for release...')
+          await asyncio.to_thread(release_persistent_save.wait, timeout=60.0)
           logging.info('Persistent save woke up!')
           _slow_save_event.set()
 
@@ -387,25 +388,28 @@ class P2PCheckpointManagerMultiprocessTest(multiprocess_test.MultiProcessTest):
       state = {'a': arr}
       save_args = Composite(state=args_lib.PyTreeSave(state))
 
-      # Start persistent save (Async)
-      logging.info('Starting persistent save')
-      persistent_manager.save(1, args=save_args)
+      try:
+        # Start persistent save (Async)
+        logging.info('Starting persistent save')
+        persistent_manager.save(1, args=save_args)
 
-      # Start local save (Async)
-      logging.info('Starting local save')
-      local_manager.save(1, args=save_args)
-      logging.info('Local save started (sync)')
+        # Start local save (Async)
+        logging.info('Starting local save')
+        local_manager.save(1, args=save_args)
+        logging.info('Local save started (sync)')
 
-      # Wait for local save to finish
-      local_manager.wait_until_finished()
-      logging.info('Local save finished waiting')
+        # Wait for local save to finish
+        local_manager.wait_until_finished()
+        logging.info('Local save finished waiting')
 
-      # At this point, persistent save should still be sleeping or running,
-      # so slow_save_event should NOT be set yet.
-      self.assertFalse(
-          _slow_save_event.is_set(),
-          'Persistent save finished before Local save!',
-      )
+        # At this point, persistent save should still be waiting for release,
+        # so slow_save_event should NOT be set yet.
+        self.assertFalse(
+            _slow_save_event.is_set(),
+            'Persistent save finished before Local save!',
+        )
+      finally:
+        release_persistent_save.set()
 
       # Now wait for persistent
       persistent_manager.wait_until_finished()
