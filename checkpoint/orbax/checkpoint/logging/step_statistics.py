@@ -16,7 +16,7 @@
 
 # pylint: disable=g-importing-member, g-multiple-import, unused-import
 
-from orbax.checkpoint._src.logging.step_statistics import (
+from orbax.checkpoint.v0._src.logging.step_statistics import (
     SaveStepStatistics,
     RestoreStepStatistics,
     EmergencyRestoreStepStatistics,

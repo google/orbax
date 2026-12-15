@@ -14,7 +14,7 @@
 
 """Controller-side colocated orchestration for Pathways MTC."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
 import logging as python_logging
 import math
@@ -49,7 +49,7 @@ from orbax.checkpoint.experimental.emergency.multi_tier_checkpointing.time_block
 PyTree = Any
 _STATE_ITEM_NAME = 'state'
 _DATASET_ITEM_NAME = 'dataset'
-_LATEST_STEP_RETRY_TIMEOUT_SECS = 30
+_STEP_QUERY_RETRY_TIMEOUT_SECS = 30
 # Abseil maps standard levels below DEBUG to increasing VLOG levels.
 _VLOG2_LEVEL = python_logging.DEBUG - 1
 _RETRIABLE_COLOCATED_CALL_EXCEPTIONS = (
@@ -833,79 +833,138 @@ class ColocatedController:
     """Returns a fresh dummy input array for worker-management RPCs."""
     return dispatchers.get_dummy_input_array(self._worker_cpu_devices)
 
-  def latest_step(self) -> int | None:
-    """Returns the highest step present on every worker, or `None`."""
+  def _worker_step_sets(self, op_name: str) -> list[set[int]]:
+    """Returns each worker's local checkpoint steps.
+
+    Each worker reports at most its latest `colocated_utils.MAX_TRACKED_STEPS`
+    steps. Retries transient colocated call failures for up to
+    `_STEP_QUERY_RETRY_TIMEOUT_SECS`.
+
+    Args:
+      op_name: The caller's name, for logs and errors.
+
+    Returns:
+      One set of steps per worker, or an empty list if no worker answered.
+
+    Raises:
+      RuntimeError: If the workers' colocated calls still fail when the retry
+        budget runs out.
+    """
     attempt = 0
-    deadline = time.time() + _LATEST_STEP_RETRY_TIMEOUT_SECS
+    deadline = time.time() + _STEP_QUERY_RETRY_TIMEOUT_SECS
     last_error = None
     while time.time() < deadline:
       attempt += 1
       try:
         with TimeBlock(
-            f'Pathways colocated MTC latest_step attempt={attempt}',
+            f'Pathways colocated MTC {op_name} attempt={attempt}',
             level=_VLOG2_LEVEL,
         ):
           result = self._worker_manager.all_steps(self._worker_dummy())
           jax.block_until_ready(result)
         worker_step_arrays = colocated_utils.array_result_values(
-            result, op_name='all_steps'
+            result, op_name=op_name
         )
-        if not worker_step_arrays:
-          return None
-
-        worker_step_sets = []
-        for steps in worker_step_arrays:
-          worker_step_sets.append({
-              int(step)
-              for step in steps.reshape(-1)
-              # Checkpoint steps are non-negative; this drops the
-              # NO_STEP_SENTINEL padding.
-              if int(step) >= 0
-          })
-
-        common_steps = set.intersection(*worker_step_sets)
-        worker_latest_steps = [
-            max(steps) if steps else None for steps in worker_step_sets
+        return [
+            {
+                int(step)
+                for step in steps.reshape(-1)
+                # Checkpoint steps are non-negative; this drops the
+                # NO_STEP_SENTINEL padding.
+                if int(step) >= 0
+            }
+            for steps in worker_step_arrays
         ]
-        if not common_steps:
-          logging.vlog(
-              2,
-              'Workers reported no common checkpoint steps: %s',
-              [sorted(steps) for steps in worker_step_sets],
-          )
-          return None
-        latest_common_step = max(common_steps)
-        max_worker_step = max(
-            step for step in worker_latest_steps if step is not None
-        )
-        if latest_common_step < max_worker_step:
-          logging.info(
-              'Pathways colocated MTC latest_step selected lower common '
-              'step=%d while worker_latest_steps=%s.',
-              latest_common_step,
-              worker_latest_steps,
-          )
-        else:
-          logging.vlog(
-              2,
-              'Pathways colocated MTC latest_step selected step=%d from '
-              'worker_latest_steps=%s.',
-              latest_common_step,
-              worker_latest_steps,
-          )
-        return latest_common_step
       except _RETRIABLE_COLOCATED_CALL_EXCEPTIONS as e:
         last_error = e
         logging.info(
-            'latest_step transient failure on attempt=%s (%s), retrying...',
+            '%s transient failure on attempt=%s (%s), retrying...',
+            op_name,
             attempt,
             e,
         )
         time.sleep(1)
     raise RuntimeError(
-        'latest_step failed after retry budget'
-        f' ({_LATEST_STEP_RETRY_TIMEOUT_SECS}s).'
+        f'{op_name} failed after retry budget'
+        f' ({_STEP_QUERY_RETRY_TIMEOUT_SECS}s).'
     ) from last_error
+
+  def all_steps(self) -> Sequence[int]:
+    """Returns the steps present on every worker, in ascending order.
+
+    As `latest_step`, only steps that every worker has count, since a restore
+    needs all of them. Each worker reports at most its latest
+    `colocated_utils.MAX_TRACKED_STEPS` steps, so older steps may be missing.
+    """
+    worker_step_sets = self._worker_step_sets('all_steps')
+    if not worker_step_sets:
+      logging.vlog(2, 'Pathways colocated MTC all_steps: no workers.')
+      return []
+    common_steps = set.intersection(*worker_step_sets)
+    dropped_steps = sorted(set.union(*worker_step_sets) - common_steps)
+    if dropped_steps:
+      logging.info(
+          'Pathways colocated MTC all_steps dropped steps=%s that are not on'
+          ' every worker.',
+          dropped_steps,
+      )
+    truncated_workers = [
+        worker
+        for worker, steps in enumerate(worker_step_sets)
+        if len(steps) >= colocated_utils.MAX_TRACKED_STEPS
+    ]
+    if truncated_workers:
+      logging.info(
+          'Pathways colocated MTC all_steps: workers=%s reported %d steps,'
+          ' so older steps may be missing.',
+          truncated_workers,
+          colocated_utils.MAX_TRACKED_STEPS,
+      )
+    all_steps = sorted(common_steps)
+    logging.vlog(
+        2,
+        'Pathways colocated MTC all_steps selected steps=%s from %d workers.',
+        all_steps,
+        len(worker_step_sets),
+    )
+    return all_steps
+
+  def latest_step(self) -> int | None:
+    """Returns the highest step present on every worker, or `None`."""
+    worker_step_sets = self._worker_step_sets('latest_step')
+    if not worker_step_sets:
+      return None
+    common_steps = set.intersection(*worker_step_sets)
+    worker_latest_steps = [
+        max(steps) if steps else None for steps in worker_step_sets
+    ]
+    if not common_steps:
+      logging.vlog(
+          2,
+          'Workers reported no common checkpoint steps: %s',
+          [sorted(steps) for steps in worker_step_sets],
+      )
+      return None
+    latest_common_step = max(common_steps)
+    max_worker_step = max(
+        step for step in worker_latest_steps if step is not None
+    )
+    if latest_common_step < max_worker_step:
+      logging.info(
+          'Pathways colocated MTC latest_step selected lower common '
+          'step=%d while worker_latest_steps=%s.',
+          latest_common_step,
+          worker_latest_steps,
+      )
+    else:
+      logging.vlog(
+          2,
+          'Pathways colocated MTC latest_step selected step=%d from '
+          'worker_latest_steps=%s.',
+          latest_common_step,
+          worker_latest_steps,
+      )
+    return latest_common_step
 
   def should_save(self, step: int) -> bool:
     """Returns whether workers want to save `step`."""

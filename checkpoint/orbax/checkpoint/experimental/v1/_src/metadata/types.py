@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import datetime
 import pprint
-import typing
 from typing import Any, Generic, TypeVar
 
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
@@ -29,7 +28,7 @@ CheckpointableMetadataT = TypeVar('CheckpointableMetadataT')
 SerializedMetadata = TypeVar('SerializedMetadata', bound=dict[str, Any])
 
 
-PyTreeMetadata = tree_types.PyTreeOf[tree_types.AbstractLeaf]  # pyrefly: ignore[bad-specialization]
+PyTreeMetadata = tree_types.PyTreeOf[tree_types.AbstractLeaf]
 """
 Metadata describing a `PyTree` checkpoint.
 
@@ -47,7 +46,6 @@ def _nsecs_to_datetime(nsecs: int | None) -> datetime.datetime | None:
   return datetime.datetime.fromtimestamp(nsecs / 1e9, tz=datetime.timezone.utc)
 
 
-@typing.final
 class CheckpointMetadata(Generic[CheckpointableMetadataT]):
   """Represents complete metadata describing a checkpoint.
 

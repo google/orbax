@@ -23,3 +23,4 @@ Step entities
   :members:
 .. autofunction:: standard_name_format
 .. autofunction:: composite_name_format
+.. autofunction:: find_latest

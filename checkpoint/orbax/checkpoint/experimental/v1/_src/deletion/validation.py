@@ -17,7 +17,7 @@
 import asyncio
 from typing import Any
 
-from orbax.checkpoint._src.path import async_path
+from orbax.checkpoint.v0._src.path import async_path
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options
 from orbax.checkpoint.experimental.v1._src.deletion import path_utils

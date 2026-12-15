@@ -7,15 +7,158 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales
+  stored with FP8 and FP4 weights.
+- `SerializationStatusCallback.key_priority` may now return `None` to abstain
+  from assigning a priority; the parameter is then transferred with
+  `TransferPriority.SYNCHRONOUS`.
+- `ContinuousCheckpointingPolicy(deferral_save_time_percentile=...)` opts in to
+  deferring opportunistic saves before each `target_interval_steps` step when
+  the time left is within that percentile of recent save durations (e.g. `0.9`).
+  Deferral starts once 3 saves have completed. Off by default.
+- #v1 Add `find_latest` in `orbax.checkpoint.v1.path.step` to find the latest
+  committed checkpoint step metadata without initializing a `Checkpointer`.
+- Added `CompressionPreset` (`NONE`, `ZSTD`) to `orbax.checkpoint.options`,
+  and added `compression` options to `PyTreeCheckpointHandler` and
+  `PyTreeCheckpointer` (deprecating `use_compression: bool`).
+- `ReplicatorCheckpointManager.all_steps()` works with colocated Python
+  (`use_colocated_python=True`) instead of raising `NotImplementedError`. It
+  returns the steps present on every worker, from at most each worker's latest
+  128 (`MAX_TRACKED_STEPS`). `read=True` still raises in that mode, as
+  `reload()` does.
+
 ### Changed
 
-- `ContinuousCheckpointingPolicy` raises `ValueError` for a negative
-  `minimum_interval_secs`. `EveryNSteps` raises `ValueError` for a `max_to_keep`
-  below 1.
+- #v1 SafeTensors loads are faster. File headers are reused across loads of
+  an unchanged file, read threads copy their own data, and each tensor goes to
+  its devices as soon as its bytes have arrived.
+- The preemption `duration_lost_secs` metric for
+  `ContinuousCheckpointingPolicy` now reports why the save was skipped
+  (`save_in_progress`, `deferred_for_target_step` or
+  `minimum_interval_not_met`).
+- `ReplicatorCheckpointManager` no longer compresses local checkpoints with
+  zstd. Compression ran in the background during training and used host CPU
+  that slowed the steps after each save. Local checkpoints are larger;
+  checkpoints written with compression still restore.
+- `ArrayHandler(..., balance_arrays_across_replicas=True)` now caps whole-array
+  balancing to `max_replicas_for_replica_parallel` when specified, and when a
+  `Dispatcher` (such as `ColocatedPythonDispatcher`) is configured, selects each
+  array's assigned replica shards on device before host transfer (avoiding
+  redundant D2H copies on unselected replicas). On Pathways, upgrade Orbax in
+  the workload and `colocated-python-sidecar` images together before enabling
+  `balance_arrays_across_replicas=True`.
+- `ArrayHandler.deserialize()` now falls back to `restore_args.dtype` to wrap
+  typed `jax.dtypes.prng_key` arrays when `array_metadata_store` is disabled or
+  `array_metadatas/` is absent from the checkpoint (matching
+  `SingleReplicaArrayHandler.deserialize()`). Stored `array_metadata_store`
+  metadata still takes precedence when present.
+- `FileOptions.skip_sync_file_validations` (V0 and #v1) now defaults to `True`:
+  async saves check for and remove an existing destination in the background
+  directory-creation thread. With `force=False` / `overwrite=False`, an
+  existing destination raises when the save is awaited (e.g.
+  `wait_until_finished()`) instead of from `save()`. Set it to `False` to
+  restore the previous behavior. `emergency.CheckpointManager` keeps it
+  disabled.
 
 ### Fixed
 
 - Restore function-local named tuples when rich PyTree metadata is enabled.
+- `ArrayHandler.deserialize()` with a `Dispatcher` now reads only the primary
+  host's `array_metadatas/process_<id>` file once on the controller (falling
+  back to a controller-only full read if that file is absent) and passes
+  per-batch entries to workers instead of opening every saved process's metadata
+  file on both the controller and every worker (avoiding `O(num_workers^2)`
+  metadata file opens on Pathways restores). On Pathways, upgrade Orbax in the
+  workload and `colocated-python-sidecar` images together.
+
+## [0.12.13] - 2026-11-30
+
+### Added
+
+- #v1 Export `MemoryProfiler`, `SerializationStatusCallback`, and
+  `TransferPriority` in `orbax.checkpoint.v1.options`.
+- #v1 Add `may_alias` to `v1.training.pathways.Snapshotter.save()` to allow
+  aliasing inputs already in `pinned_host` memory instead of copying them.
+
+### Changed
+
+- `use_replica_parallel=True` with `replica_id=None` (local checkpointing) now
+  raises `ValueError` for every `jax.Array`. Small `pinned_host` arrays
+  previously fell back to single-replica saving.
+- `CheckpointManager(create=True)` (and so `v1.training.Checkpointer`) now
+  supports `MultiprocessingOptions.active_processes` instead of raising
+  `NotImplementedError`: the primary host creates the root directory and only
+  the active processes sync. It raises `ValueError` if `active_processes` is
+  empty or excludes `primary_host`.
+- Minimum `protobuf` dependency is now `>= 6.33.5`, required by generated
+  code from edition-2024 `checkpoint_operation.proto`.
+
+### Fixed
+
+- Fix saving and restoring a `jax.Array` on a process that holds none of its
+  shards (for example an array on a sub-mesh of other processes' devices),
+  which previously raised `IndexError` during save and `ValueError` during
+  restore.
+- Normalize Zarr v2 endianness dtype strings (e.g. `<f4` to `float32`) in
+  `Zarr2Metadata` and resolve multi-dimensional `'/'`-separated Zarr v2 chunk
+  keys in `ocdbt_utils.get_tensor_raw_bytes`.
+- #v1 Convert `SafetensorsLayout.metadata()` `commit_timestamp_nsecs` from
+  seconds to nanoseconds.
+- #v1 Recognize Zarr v3 `zarr.json` metadata with batched probing when
+  validating TensorStore data files, materialize `async_path.iterdir`/`glob`
+  off the event loop, and read PyTree/composite metadata asynchronously in
+  parallel.
+
+## [0.12.12] - 2026-11-18
+
+### Added
+
+- `ArrayHandler(dispatcher_restore_concurrent_bytes=...)` (configurable via
+  `ocp.pathways.register_type_handlers`) bounds per-worker staging memory when
+  restoring `jax.Array`s through a dispatcher (e.g. Pathways colocated Python)
+  by restoring in memory-budgeted batches. It is off by default; colocated
+  Python restores of host-offloaded arrays without it log a warning.
+
+### Changed
+
+- #v1 `v1.training.Checkpointer` now defaults `save_decision_policy` to
+  `ContinuousCheckpointingPolicy()` alone (without `InitialSavePolicy` or
+  `PreemptionCheckpointingPolicy`), and when `save_decision_policy` configures
+  `ContinuousCheckpointingPolicy(target_interval_steps=...)` with no explicit
+  `preservation_policy`, defaults `preservation_policy` to preserving all
+  `target_interval_steps` checkpoints plus the latest 2 recovery checkpoints.
+- `ContinuousCheckpointingPolicy` raises `ValueError` for a negative
+  `minimum_interval_secs`. `EveryNSteps` raises `ValueError` for a `max_to_keep`
+  below 1.
+- Colocated Python dispatch: when the dispatched function's output is discarded
+  (as in checkpoint saves), the dummy array that signals completion now keeps
+  the device order of the input mesh if a single `NamedSharding` mesh covers
+  all input devices, instead of sorting devices by id. On Pathways, upgrade
+  Orbax in the workload and `colocated-python-sidecar` images together.
+- Colocated Python now raises an error naming the affected parameters, instead
+  of a generic JAX error, when arrays on different device lists are saved or
+  restored together (even if save or restore batching would split them across
+  calls).
+
+### Fixed
+
+- Pathways colocated (and remote) Python saves no longer stop responding when
+  worker 0 is not among the TPU workers that run the save, e.g. during elastic
+  replica resize with slice 0 down. The worker primary host, which creates
+  TensorStore and `array_metadatas/` metadata, is elected once per save from the
+  workers that run it, and the controller reads `write_shape` from that worker's
+  `ArrayMetadata`. Saves that include worker 0 are unchanged.
+- Colocated Python no longer copies accelerator memory kinds (e.g.
+  `pinned_host` for host-offloaded arrays) onto colocated CPU shardings, which
+  broke saving and restoring such arrays.
+
+### Changed
+
+- Warn once when `CheckpointManager` or `v1.training.Checkpointer` skips a save
+  because a newer checkpoint step already exists in the directory, and document
+  how to roll back to an earlier step.
 
 ## [0.12.11] - 2026-11-16
 

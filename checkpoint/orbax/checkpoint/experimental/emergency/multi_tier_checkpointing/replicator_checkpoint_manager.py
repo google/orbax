@@ -149,6 +149,9 @@ def _local_checkpoint_handler(
   pytree_handler = PyTreeCheckpointHandler(
       use_ocdbt=True,
       use_zarr3=True,
+      # Compressing in the background uses host CPU that training needs, and
+      # slows the steps that follow a save.
+      use_compression=False,
       multiprocessing_options=multiprocessing_options,
       type_handler_registry=local_registry,
       save_concurrent_gb=save_concurrent_gb,
@@ -940,10 +943,25 @@ class ReplicatorCheckpointManager(
     return self._global_mesh
 
   def all_steps(self, read: bool = False) -> Sequence[int]:
+    """Returns the steps of the local checkpoints.
+
+    With colocated Python, these are the steps present on every worker, from
+    at most each worker's latest `colocated_utils.MAX_TRACKED_STEPS` steps, as
+    the workers' managers track them (see `ColocatedController.all_steps`).
+
+    Args:
+      read: If True, reads the steps from storage rather than from the tracked
+        steps. Not supported with colocated Python, as `reload` isn't.
+
+    Raises:
+      NotImplementedError: If `read` is True with colocated Python.
+    """
     if self._colocated_controller is not None:
-      raise NotImplementedError(
-          'all_steps is not supported in colocated mode.'
-      )
+      if read:
+        raise NotImplementedError(
+            'all_steps(read=True) is not supported in colocated mode.'
+        )
+      return self._colocated_controller.all_steps()
     return self._non_null_local_engine.all_steps(read=read)
 
   def latest_step(self) -> int | None:

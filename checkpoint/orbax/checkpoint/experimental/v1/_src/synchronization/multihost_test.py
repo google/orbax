@@ -22,8 +22,8 @@ from absl.testing import parameterized
 from etils import epath
 import jax
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.testing import multiprocess_test
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.testing import multiprocess_test
 from orbax.checkpoint.experimental.v1._src.synchronization import multihost
 
 

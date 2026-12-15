@@ -36,7 +36,7 @@ import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import checkpoint_manager
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.sharding_utils import make_single_device_sharding
+from orbax.checkpoint.v0._src.sharding_utils import make_single_device_sharding
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.handlers import registration
 from orbax.checkpoint.experimental.v1._src.path import step

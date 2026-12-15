@@ -22,10 +22,10 @@ from typing import Any
 
 from absl import logging
 from orbax.checkpoint import checkpoint_args
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.handlers import async_checkpoint_handler
-from orbax.checkpoint._src.multihost import multihost
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.handlers import async_checkpoint_handler
+from orbax.checkpoint.v0._src.multihost import multihost
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
 from orbax.checkpoint.experimental.v1._src.synchronization import synchronization

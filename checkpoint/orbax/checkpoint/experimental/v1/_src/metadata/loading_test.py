@@ -19,7 +19,7 @@ from etils import epath
 import jax
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
 import orbax.checkpoint.experimental.v1 as ocp
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
@@ -157,10 +157,10 @@ class PyTreeMetadataTest(absltest.TestCase):
 
     self.assertIsInstance(ckpt_metadata, metadata_types.CheckpointMetadata)
     self.assertEqual(
-        ckpt_metadata.metadata.keys(), expected_metadata_tree.keys()  # pyrefly: ignore[missing-attribute]
+        ckpt_metadata.metadata.keys(), expected_metadata_tree.keys()
     )
     for key, expected_sds in expected_metadata_tree.items():
-      actual_sds = ckpt_metadata.metadata[key]  # pyrefly: ignore[bad-index]
+      actual_sds = ckpt_metadata.metadata[key]
       self.assertEqual(actual_sds.shape, expected_sds.shape)
       self.assertEqual(actual_sds.dtype, expected_sds.dtype)
     self.assertIsNone(ckpt_metadata.init_timestamp_nsecs)
@@ -254,9 +254,9 @@ class CheckpointablesMetadataTest(absltest.TestCase):
       ckpt_metadata = ocp.metadata(st_path)
 
     self.assertIsInstance(ckpt_metadata, metadata_types.CheckpointMetadata)
-    self.assertEqual(ckpt_metadata.metadata.keys(), expected_metadata.keys())  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(ckpt_metadata.metadata.keys(), expected_metadata.keys())
     for key, expected_sds in expected_metadata.items():
-      actual_sds = ckpt_metadata.metadata[key]  # pyrefly: ignore[bad-index]
+      actual_sds = ckpt_metadata.metadata[key]
       self.assertEqual(actual_sds.shape, expected_sds.shape)
       self.assertEqual(actual_sds.dtype, expected_sds.dtype)
 

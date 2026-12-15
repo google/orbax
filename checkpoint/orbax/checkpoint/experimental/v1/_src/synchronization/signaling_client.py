@@ -16,7 +16,7 @@
 
 import asyncio
 from typing import Protocol, Sequence
-from orbax.checkpoint._src.futures import signaling_client
+from orbax.checkpoint.v0._src.futures import signaling_client
 
 
 class SignalingClient(Protocol):

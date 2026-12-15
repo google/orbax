@@ -272,10 +272,7 @@ class PersistentCheckpointManagerTest(absltest.TestCase):
     test_utils.assert_tree_equal(self, state, restored_state)
     manager.close()
 
-  @mock.patch(
-      'orbax.checkpoint._src.multihost.multihost.process_index', return_value=0
-  )
-  def test_save_restore_with_grain_iterator(self, unused_process_index):
+  def test_save_restore_with_grain_iterator(self):
     self._patch_process_index(process_index=0)
     self.enter_context(mock.patch.object(jax, 'process_count', return_value=1))
     real_devices = jax.local_devices()

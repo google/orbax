@@ -16,18 +16,18 @@
 
 # pylint: disable=g-importing-member, g-bad-import-order
 
-from orbax.checkpoint._src.multihost.multihost import broadcast_one_to_all
-from orbax.checkpoint._src.multihost.multihost import is_primary_host
-from orbax.checkpoint._src.multihost.multihost import reached_preemption
-from orbax.checkpoint._src.multihost.multihost import sync_global_processes
-from orbax.checkpoint._src.multihost.multihost import process_index
+from orbax.checkpoint.v0._src.multihost.multihost import broadcast_one_to_all
+from orbax.checkpoint.v0._src.multihost.multihost import is_primary_host
+from orbax.checkpoint.v0._src.multihost.multihost import reached_preemption
+from orbax.checkpoint.v0._src.multihost.multihost import sync_global_processes
+from orbax.checkpoint.v0._src.multihost.multihost import process_index
 
-from orbax.checkpoint._src.multihost.multihost import BarrierSyncFn
-from orbax.checkpoint._src.multihost.multihost import get_barrier_sync_fn
+from orbax.checkpoint.v0._src.multihost.multihost import BarrierSyncFn
+from orbax.checkpoint.v0._src.multihost.multihost import get_barrier_sync_fn
 
 # TODO(cpgaffney) Export multislice symbols.
 
 # The following symbols are temporary workarounds and WILL be removed in the
 # future. Please do not use.
-from orbax.checkpoint._src.multihost.multihost import is_runtime_to_distributed_ids_initialized
-from orbax.checkpoint._src.multihost.multihost import initialize_runtime_to_distributed_ids
+from orbax.checkpoint.v0._src.multihost.multihost import is_runtime_to_distributed_ids_initialized
+from orbax.checkpoint.v0._src.multihost.multihost import initialize_runtime_to_distributed_ids

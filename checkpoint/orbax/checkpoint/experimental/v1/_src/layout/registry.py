@@ -19,8 +19,8 @@ import asyncio
 from typing import Any
 
 from absl import logging
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.path import fs_probe
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.path import fs_probe
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.deletion import metadata as deletion_metadata
@@ -39,6 +39,8 @@ ORBAX_LAYOUT_CLASSES = [
     orbax_layout.OrbaxLayout,
     orbax_v0_layout.OrbaxV0Layout,
 ]
+
+_AUTO_VALIDATE_BATCH_SIZE = 16
 
 
 async def _is_orbax_checkpoint_async(path: path_types.PathLike) -> bool:
@@ -196,6 +198,17 @@ async def get_checkpoint_layout(
     ) from e
 
 
+def _log_auto_resolved_pytree(name: str | None, path: path_types.Path) -> None:
+  logging.info(
+      "AUTO resolution mode successfully identified a pytree with"
+      " checkpointable name '%s' at path '%s'. Attempting to load with"
+      " this name. If this is not the desired checkpointable, please"
+      " specify the name explicitly.",
+      name,
+      path,
+  )
+
+
 async def _resolve_auto_pytree_name(
     layout: CheckpointLayout, path: path_types.Path
 ) -> str | None:
@@ -212,20 +225,27 @@ async def _resolve_auto_pytree_name(
     InvalidLayoutError: If no valid PyTree checkpointable can be found.
   """
   names = await layout.get_checkpointable_names(path)
-  for name in names:
+  if names and names[0] == orbax_layout.STATE_CHECKPOINTABLE_KEY:
     try:
-      await layout.validate(path, name)
-      logging.info(
-          "AUTO resolution mode successfully identified a pytree with"
-          " checkpointable name '%s' at path '%s'. Attempting to load with"
-          " this name. If this is not the desired checkpointable, please"
-          " specify the name explicitly.",
-          name,
-          path,
-      )
-      return name
+      await layout.validate(path, names[0])
+      _log_auto_resolved_pytree(names[0], path)
+      return names[0]
     except InvalidLayoutError:
-      continue
+      names = names[1:]
+
+  offset = 0
+  async for results in asyncio_utils.gather_batches(
+      (layout.validate(path, name) for name in names),
+      batch_size=_AUTO_VALIDATE_BATCH_SIZE,
+      return_exceptions=True,
+  ):
+    for name, result in zip(names[offset:], results):
+      if result is None:
+        _log_auto_resolved_pytree(name, path)
+        return name
+      if not isinstance(result, InvalidLayoutError):
+        raise result
+    offset += len(results)
 
   if not isinstance(layout, orbax_layout.OrbaxLayout):
     try:

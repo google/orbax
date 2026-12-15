@@ -32,9 +32,9 @@ from etils import epath
 import jax.numpy as jnp
 from orbax.checkpoint import args
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.checkpointers import checkpointer as v0_checkpointer
-from orbax.checkpoint._src.checkpointers import standard_checkpointer
-from orbax.checkpoint._src.handlers import composite_checkpoint_handler
+from orbax.checkpoint.v0._src.checkpointers import checkpointer as v0_checkpointer
+from orbax.checkpoint.v0._src.checkpointers import standard_checkpointer
+from orbax.checkpoint.v0._src.handlers import composite_checkpoint_handler
 
 FLAGS = flags.FLAGS
 

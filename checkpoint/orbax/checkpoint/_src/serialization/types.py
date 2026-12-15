@@ -29,35 +29,40 @@ from etils import epath
 import jax
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.arrays import types as arrays_types
-from orbax.checkpoint._src.futures import future
-from orbax.checkpoint._src.metadata import empty_values
-from orbax.checkpoint._src.metadata import pytree_metadata_options as pytree_metadata_options_lib
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.path import types as path_types
-from orbax.checkpoint._src.serialization import limits
-from orbax.checkpoint._src.tree import types as tree_types
+from orbax.checkpoint.v0._src.arrays import types as arrays_types
+from orbax.checkpoint.v0._src.futures import future
+from orbax.checkpoint.v0._src.metadata import empty_values
+from orbax.checkpoint.v0._src.metadata import pytree_metadata_options as pytree_metadata_options_lib
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.path import types as path_types
+from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.tree import types as tree_types
 import tensorstore as ts
 
 PyTreeMetadataOptions = pytree_metadata_options_lib.PyTreeMetadataOptions
 
 
 class TransferPriority(enum.Enum):
-  """Prioritization of arrays for saving.
+  """Prioritization of arrays for device-to-host transfer during saving.
 
-  NOTE: If the option is ASYNCHRONOUS_*, values may be altered if updated
-  concurrently before transfer.
+  .. note::
+    For ``ASYNCHRONOUS_*`` priorities, array transfers happen in the background
+    after the blocking save call returns. Values may be corrupted if updated or
+    donated concurrently before their transfer completes.
 
-  SYNCHRONOUS: The device to host transfer is scheduled and executed
-    synchronously before returning to the caller. This ensures values are
-    never corrupted by concurrent updates or donations.
-  ASYNCHRONOUS_PRIORITIZED: The device to host transfer is scheduled
-    asynchronously in the background, but prioritized ahead of deprioritized
-    transfers.
-  ASYNCHRONOUS_DEPRIORITIZED: The device to host transfer is scheduled
-    asynchronously in the background after all prioritized transfers have
-    completed.
-  UNKNOWN: The transfer priority is unknown or unspecified.
+  Attributes:
+    SYNCHRONOUS: The device-to-host transfer is scheduled and executed
+      synchronously before returning to the caller. This ensures values are
+      never corrupted by concurrent updates or donations, and bypasses the
+      device-to-host concurrency limit (intended for lightweight arrays).
+    ASYNCHRONOUS_PRIORITIZED: The device-to-host transfer is scheduled
+      asynchronously in the background, prioritized ahead of deprioritized
+      transfers, subject to the device-to-host concurrency limit.
+    ASYNCHRONOUS_DEPRIORITIZED: The device-to-host transfer is scheduled
+      asynchronously in the background after all prioritized transfers have
+      completed, subject to the device-to-host concurrency limit.
+    UNKNOWN: The transfer priority is unknown or unspecified (raises
+      ``ValueError`` if returned during serialization).
   """
 
   SYNCHRONOUS = 0
@@ -66,102 +71,168 @@ class TransferPriority(enum.Enum):
   UNKNOWN = 3
 
 
+def validate_transfer_priority(
+    priority: TransferPriority | None,
+    *,
+    keypath: tree_types.PyTreePath | None = None,
+) -> TransferPriority | None:
+  """Validates a ``key_priority`` return value and returns it unchanged.
+
+  Args:
+    priority: Value returned by ``SerializationStatusCallback.key_priority``: a
+      ``TransferPriority``, or ``None`` to abstain from assigning a priority.
+    keypath: Optional PyTree keypath used in error messages.
+
+  Returns:
+    ``priority``.
+
+  Raises:
+    ValueError: If ``priority`` is ``TransferPriority.UNKNOWN``, or is neither a
+      ``TransferPriority`` nor ``None``.
+  """
+  if priority is None:
+    return None
+  if not isinstance(priority, TransferPriority):
+    raise ValueError(
+        f'Invalid transfer priority {priority!r} for key {keypath}: expected a'
+        ' TransferPriority or None.'
+    )
+  if priority == TransferPriority.UNKNOWN:
+    raise ValueError(f'Prioritization is unknown for key {keypath}.')
+  return priority
+
+
 class IoDirection(enum.Enum):
   READ = 'read'
   WRITE = 'write'
 
 
 class SerializationStatusCallback(Protocol):
-  """Callback for tracking serialization status of PyTree parameters.
+  """Callback for tracking and prioritizing serialization of PyTree parameters.
 
-  NOTE: Callback methods can be called concurrently from parallel background
-  threads. Implementations must ensure thread safety if they access or modify
-  shared state.
+  .. note::
+    Callback methods can be called concurrently from parallel background
+    threads. Implementations must ensure thread safety (for example, using a
+    ``threading.Lock``) if they access or modify shared state.
 
-  Usage:
-    Users can implement this protocol to customize parameter serialization
-    behavior, such as transfer prioritization from device to host or to
-    receive notifications about transfer and write completion.
+  Implement this protocol to control device-to-host transfer prioritization per
+  keypath and receive per-parameter completion notifications for transfers and
+  storage writes.
 
-    To use a custom callback, implement the protocol and register it with
-    `ArrayHandler` for `jax.Array` type before saving:
+  Example usage::
 
-    ```
-    from orbax.checkpoint._src.serialization import types as serialization_types
-    from orbax.checkpoint._src.tree import types as tree_types
+    import jax
+    from orbax.checkpoint import v1 as ocp
 
-    class MyCallback(serialization_types.SerializationStatusCallback):
-      def key_priority(self, keypath: tree_types.PyTreePath):
-        if 'large_param' in jax.tree_util.keystr(keypath):
-          return serialization_types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED
-        return serialization_types.TransferPriority.ASYNCHRONOUS_PRIORITIZED
+    class MyCallback(ocp.options.SerializationStatusCallback):
+      def key_priority(self, keypath):
+        if 'opt_state' in jax.tree_util.keystr(keypath):
+          return ocp.options.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED
+        return ocp.options.TransferPriority.ASYNCHRONOUS_PRIORITIZED
 
-      def on_transfer_end(self, keypath: tree_types.PyTreePath):
+      def on_transfer_start(self, keypath):
+        pass
+
+      def on_transfer_end(self, keypath):
         print(f'Transfer ended for {jax.tree_util.keystr(keypath)}')
 
-      def on_write_end(self, keypath: tree_types.PyTreePath):
+      def on_write_start(self, keypath):
+        pass
+
+      def on_write_end(self, keypath):
         print(f'Write ended for {jax.tree_util.keystr(keypath)}')
 
-    ocp.type_handlers.register_type_handler(
+    ctx = ocp.Context()
+    ctx.memory.transfer_concurrent_bytes = 4 * 1024**3
+    ctx.memory.serialization_status_callback = MyCallback()
+
+  With the V0 API, pass the callback to the ``jax.Array`` type handler instead::
+
+    import orbax.checkpoint as ocp_v0
+
+    ocp_v0.type_handlers.register_type_handler(
         jax.Array,
-        ocp.type_handlers.ArrayHandler(callback=MyCallback()),
+        ocp_v0.type_handlers.ArrayHandler(callback=MyCallback()),
         override=True,
     )
-    ```
   """
 
-  def key_priority(self, keypath: tree_types.PyTreePath) -> TransferPriority:
-    """Callback for when the parameter is checked for transfer priority.
+  def key_priority(
+      self, keypath: tree_types.PyTreePath
+  ) -> TransferPriority | None:
+    """Returns the transfer priority for a parameter.
 
-    Must return a TransferPriority indicating how the transfer will be
-    scheduled.
+    Called during save initialization when a device-to-host transfer concurrency
+    limit is configured (via ``transfer_concurrent_bytes`` or
+    ``regulator_options``).
+
+    Returning ``None`` abstains from assigning a priority to ``keypath``. A
+    parameter that no callback assigns a priority to is transferred with
+    ``TransferPriority.SYNCHRONOUS``, which preserves buffer donation safety.
 
     Args:
-      keypath: The keypath of the parameter being checked.
+      keypath: The PyTree keypath of the parameter being checked.
+
+    Returns:
+      A :py:class:`TransferPriority` indicating how the transfer should be
+      scheduled, or ``None`` to abstain.
     """
     ...
 
   def on_transfer_start(self, keypath: tree_types.PyTreePath) -> None:
     """Callback for when the parameter transfer to host starts.
 
-    Note: Currently not wired up. Reserved for future use.
+    .. note::
+      Currently not wired up. Reserved for future use.
 
     Args:
-      keypath: The keypath of the parameter being transferred.
+      keypath: The PyTree keypath of the parameter being transferred.
     """
     ...
 
   def on_transfer_end(self, keypath: tree_types.PyTreePath) -> None:
-    """Callback for when the parameter transfer to host ends.
+    """Callback invoked after the parameter's device-to-host transfer ends.
+
+    Once invoked for a parameter, its device buffer is no longer needed by the
+    in-flight save and may safely be mutated or donated.
 
     Args:
-      keypath: The keypath of the parameter whose transfer has ended.
+      keypath: The PyTree keypath of the parameter whose transfer has ended.
     """
     ...
 
   def on_write_start(self, keypath: tree_types.PyTreePath) -> None:
     """Callback for when the parameter write starts.
 
-    Note: Currently not wired up. Reserved for future use.
+    .. note::
+      Currently not wired up. Reserved for future use.
 
     Args:
-      keypath: The keypath of the parameter being written.
+      keypath: The PyTree keypath of the parameter being written.
     """
     ...
 
   def on_write_end(self, keypath: tree_types.PyTreePath) -> None:
-    """Callback for when the parameter write ends.
+    """Callback invoked after the parameter's storage write completes.
+
+    Note that checkpoint finalization may still be in progress after all
+    ``on_write_end`` callbacks fire; always await the save response before
+    assuming the checkpoint is committed on storage.
 
     Args:
-      keypath: The keypath of the parameter whose write has ended.
+      keypath: The PyTree keypath of the parameter whose write has ended.
     """
     ...
 
 
 class DefaultSerializationStatusCallback(SerializationStatusCallback):
-  """Default no-op callback for serialization and deserialization."""
+  """Default callback returning ``TransferPriority.SYNCHRONOUS`` with no-op hooks.
 
-  def key_priority(self, _: tree_types.PyTreePath) -> TransferPriority:
+  Subclass this when you only need to override a subset of
+  :py:class:`SerializationStatusCallback` methods.
+  """
+
+  def key_priority(self, _: tree_types.PyTreePath) -> TransferPriority | None:
     """Callback for when the parameter is checked for transfer priority."""
     return TransferPriority.SYNCHRONOUS
 
@@ -402,6 +473,38 @@ class BloscCompression(CompressionSpec):
     return BLOSC_MAX_BUFFERSIZE
 
 
+def resolve_compression_spec(
+    *,
+    compression_spec: CompressionSpec | None = None,
+    use_compression: bool | None = None,
+) -> CompressionSpec:
+  """Resolves `compression_spec` and deprecated `use_compression` into a spec.
+
+  Args:
+    compression_spec: Explicit compression configuration, if provided.
+    use_compression: Deprecated boolean toggle (`True` -> `ZstdCompression()`,
+      `False` -> `NoCompression()`).
+
+  Returns:
+    The resolved `CompressionSpec` (defaults to `ZstdCompression()` when both
+    arguments are `None`).
+
+  Raises:
+    ValueError: If both `use_compression` and `compression_spec` are provided.
+  """
+  if use_compression is not None and compression_spec is not None:
+    raise ValueError(
+        'Cannot specify both use_compression and compression_spec.'
+    )
+  if compression_spec is not None:
+    return compression_spec
+  return (
+      ZstdCompression()
+      if (use_compression is None or use_compression)
+      else NoCompression()
+  )
+
+
 class ParamInfo:
   """Information describing a parameter in a PyTree.
 
@@ -428,7 +531,10 @@ class ParamInfo:
       transferred from device to host memory in parallel.
     is_ocdbt_checkpoint: Indicates whether the checkpoint path uses OCDBT format
       or not. Only used for restoration.
-    use_compression: When True, turn on zstd compression. Default is True.
+    use_compression: Deprecated. When True, turns on zstd compression. Prefer
+      `compression_spec`.
+    compression_spec: Compression configuration for saving arrays. Defaults to
+      `ZstdCompression()`.
     use_zarr3: If True, use Zarr ver3 otherwise ver2.
     ocdbt_target_data_file_size: Specifies the target size (in bytes) of each
       OCDBT data file.
@@ -455,7 +561,8 @@ class ParamInfo:
       byte_limiter: Optional[limits.ByteLimiter] = None,
       device_host_byte_limiter: Optional[limits.ByteLimiter] = None,
       is_ocdbt_checkpoint: Optional[bool] = None,
-      use_compression: bool | None = True,
+      use_compression: bool | None = None,
+      compression_spec: CompressionSpec | None = None,
       use_zarr3: Optional[bool] = False,
       ocdbt_target_data_file_size: Optional[int] = None,
       ts_context: Optional[ts.Context] = None,
@@ -474,7 +581,10 @@ class ParamInfo:
     self.byte_limiter = byte_limiter
     self.device_host_byte_limiter = device_host_byte_limiter
     self.is_ocdbt_checkpoint = is_ocdbt_checkpoint
-    self.use_compression = use_compression
+    self.compression_spec = resolve_compression_spec(
+        compression_spec=compression_spec,
+        use_compression=use_compression,
+    )
     self.use_zarr3 = use_zarr3
     self.ocdbt_target_data_file_size = ocdbt_target_data_file_size
     if ts_context is None:
@@ -493,6 +603,10 @@ class ParamInfo:
     self.copy_device_arrays_for_async_transfer = (
         copy_device_arrays_for_async_transfer
     )
+
+  @property
+  def use_compression(self) -> bool:
+    return not isinstance(self.compression_spec, NoCompression)
 
   @property
   def parent_dir(self) -> epath.Path:
@@ -523,6 +637,18 @@ class ParamInfo:
     self._path = value  # pyrefly: ignore[bad-assignment]
 
   def replace(self, **kwargs) -> ParamInfo:
+    """Returns a shallow copy with the specified attributes updated."""
+    if 'use_compression' in kwargs or 'compression_spec' in kwargs:
+      resolved = resolve_compression_spec(
+          compression_spec=kwargs.get('compression_spec'),
+          use_compression=kwargs.get('use_compression'),
+      )
+      kwargs = {
+          k: v
+          for k, v in kwargs.items()
+          if k not in ('use_compression', 'compression_spec')
+      }
+      kwargs['compression_spec'] = resolved
     new = copy.copy(self)
     for k, v in kwargs.items():
       setattr(new, k, v)

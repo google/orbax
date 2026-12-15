@@ -17,9 +17,9 @@
 import dataclasses
 from typing import Any, Awaitable, Generic, Protocol, Sequence, Tuple, Type, TypeVar
 
-from orbax.checkpoint._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import limits
 from orbax.checkpoint._src.serialization import types as serialization_types
-from orbax.checkpoint._src.tree import utils as tree_utils
+from orbax.checkpoint.v0._src.tree import utils as tree_utils
 from orbax.checkpoint.experimental.v1._src.arrays import types as array_types
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
 from orbax.checkpoint.experimental.v1._src.tree import types as tree_types

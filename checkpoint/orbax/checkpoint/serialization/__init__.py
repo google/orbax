@@ -20,7 +20,7 @@
 from orbax.checkpoint.serialization import tensorstore_utils as ts_utils
 from orbax.checkpoint.serialization.tensorstore_utils import *
 
-from orbax.checkpoint._src.serialization.serialization import (
+from orbax.checkpoint.v0._src.serialization.serialization import (
     async_serialize,
     async_deserialize,
 )

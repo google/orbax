@@ -16,7 +16,7 @@
 
 # pylint: disable=g-importing-member, g-multiple-import, unused-import, g-bad-import-order
 
-from orbax.checkpoint._src.path.types import (
+from orbax.checkpoint.v0._src.path.types import (
     Path,
     PathLike,
     PathAwaitingCreation,

@@ -22,7 +22,7 @@ from absl.testing import parameterized
 from etils import epath
 import jax
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.serialization import ocdbt_utils
+from orbax.checkpoint.v0._src.serialization import ocdbt_utils
 from orbax.checkpoint._src.serialization import tensorstore_utils as ts_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.serialization import string_leaf_handler

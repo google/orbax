@@ -269,7 +269,7 @@ class MetadataCompatibilityTest(parameterized.TestCase):
     # Missing sharding metadata results in a pytree identical to expected
     # values except sharding metadata is None.
     loaded = ocp.metadata(path, checkpointable_name='state')
-    self.assertIsNone(loaded.metadata['a'].sharding_metadata)  # pyrefly: ignore[bad-index]
+    self.assertIsNone(loaded.metadata['a'].sharding_metadata)
 
   @parameterized.product(
       version=['v0', 'v1'],

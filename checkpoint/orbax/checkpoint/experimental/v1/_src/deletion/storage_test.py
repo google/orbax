@@ -24,9 +24,9 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import deleter
-from orbax.checkpoint._src.path import gcs_utils
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import deleter
+from orbax.checkpoint.v0._src.path import gcs_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.deletion import metadata
 from orbax.checkpoint.experimental.v1._src.deletion import path_utils

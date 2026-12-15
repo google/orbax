@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import copy
 import dataclasses
 import enum
+import functools
 import json
 import math
 import os
@@ -30,14 +31,14 @@ from etils import epath
 import jax
 import jax.numpy as jnp
 import numpy as np
-from orbax.checkpoint._src.arrays import subchunking
-from orbax.checkpoint._src.arrays import types as arrays_types
-from orbax.checkpoint._src.metadata import array_metadata
-from orbax.checkpoint._src.metadata import sharding as sharding_metadata
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import gcs_utils
-from orbax.checkpoint._src.serialization import ocdbt_process_spec as ocdbt_process_spec_lib
+from orbax.checkpoint.v0._src.arrays import subchunking
+from orbax.checkpoint.v0._src.arrays import types as arrays_types
+from orbax.checkpoint.v0._src.metadata import array_metadata
+from orbax.checkpoint.v0._src.metadata import sharding as sharding_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import gcs_utils
+from orbax.checkpoint.v0._src.serialization import ocdbt_process_spec as ocdbt_process_spec_lib
 from orbax.checkpoint._src.serialization import types
 import tensorstore as ts
 
@@ -45,6 +46,7 @@ JsonSpec: TypeAlias = dict[str, Any]
 Shape: TypeAlias = arrays_types.Shape
 DType: TypeAlias = arrays_types.DType
 ArrayMetadata: TypeAlias = array_metadata.ArrayMetadata
+Compression: TypeAlias = value_metadata.Compression
 ExtMetadata: TypeAlias = array_metadata.ExtMetadata
 SerializedArrayMetadata: TypeAlias = array_metadata.SerializedArrayMetadata
 
@@ -52,6 +54,41 @@ OcdbtProcessSpec: TypeAlias = ocdbt_process_spec_lib.OcdbtProcessSpec
 
 FILE_DRIVER = 'file'
 DEFAULT_DRIVER = FILE_DRIVER
+
+
+@functools.cache
+def _is_kvstore_driver_registered(driver: str) -> bool:
+  """Returns whether TensorStore has the KvStore driver `driver`."""
+  try:
+    ts.KvStore.Spec({'driver': driver, 'path': '/'})
+  except ValueError:
+    return False
+  return True
+
+
+def _local_driver() -> str:
+  """Returns the KvStore driver for local (non-GCS) paths.
+
+  `DEFAULT_DRIVER`, or `FILE_DRIVER` if TensorStore doesn't have a driver
+  registered under that name. Checked on first use rather than at import time.
+  """
+  if DEFAULT_DRIVER != FILE_DRIVER and not _is_kvstore_driver_registered(
+      DEFAULT_DRIVER
+  ):
+    _warn_local_driver_fallback(DEFAULT_DRIVER)
+    return FILE_DRIVER
+  return DEFAULT_DRIVER
+
+
+@functools.cache
+def _warn_local_driver_fallback(driver: str) -> None:
+  logging.warning(
+      'TensorStore has no %r KvStore driver; using the %r driver for local'
+      ' paths.',
+      driver,
+      FILE_DRIVER,
+  )
+
 
 PROCESS_SUBDIR_PREFIX = ocdbt_process_spec_lib.PROCESS_PREFIX
 REPLICA_SUBDIR_SUFFIX = ocdbt_process_spec_lib.REPLICA_SUFFIX
@@ -67,6 +104,7 @@ _GCS_OCDBT_TARGET_DATA_FILE_SIZE = 400 * 2**20  # 400 MiB
 # is enabled in ArrayWriteSpec, B-tree metadata will be stored in separate files
 # under 'ocdbt_meta/' subdirectory, while values will be stored in files under
 # 'ocdbt_data/' subdirectory.
+_OCDBT_DEFAULT_DATA_PREFIX = 'd/'
 _OCDBT_SPLIT_VALUE_DATA_PREFIX = 'ocdbt_data/'
 _OCDBT_SPLIT_META_DATA_PREFIX = 'ocdbt_meta/'
 _OCDBT_TMP_METADATA_PREFIX = 'ocdbt_tmp_meta/'
@@ -152,8 +190,9 @@ class OcdbtWriteMode(enum.Enum):
 
   Attributes:
     WRITE: Used when writing checkpoint data.
-    MERGE: Used for target (parent) KvStore when merging OCDBT metadata from
-      all per-process subdirectories.
+    MERGE: Used for child (per-process source) and parent (target) KvStores
+      when merging per-process OCDBT metadata (from persistent subdirectories
+      or a consolidated temporary directory).
     COMMIT_TEMPORARY: Used when committing metadata accumulated in a temporary
       metadata directory to its target persistent location.
   """
@@ -186,26 +225,54 @@ class OcdbtTemporaryMetadataContext:
 
   OCDBT kvstore configuration supports storing per-process OCDBT metadata
   (manifest file and B-tree and version tree nodes) in a separate, local
-  temporary directory (backed by in-memory file system), which should later be
-  committed to the persistent metadata directory. This allows to achieve atomic
-  OCDBT metadata writes - especially for manifest files - without having to rely
-  on TensorStore transactions.
+  temporary directory (e.g., backed by an in-memory filesystem) while writing
+  value files directly to persistent storage. This achieves atomic OCDBT
+  metadata writes without relying on a single long-lived TensorStore
+  transaction across array writes.
 
-  Usage (within a single writer process):
-    1) create a temporary directory and provide a OcdbtTemporaryMetadataContext
-       pointing to it to the TensorStore spec construction APIs (ArrayWriteSpec,
-       build_kvstore_tspec with WRITE mode) alongside the main persistent
-       directory
-    2) write all process-local data to TensorStore
-    3) after writing, call `ocdbt_utils.commit_temporary_ocdbt_metadata` to
-       atomically commit the metadata from the temporary directory to the
-       persistent directory
+  Callers must choose between two mutually exclusive finalization routes at
+  write time, setting `process_spec` during writes if and only if using the
+  direct-merge route:
+
+  1) Commit via persistent storage (`process_spec=None` during writes):
+     - Write arrays using `OcdbtTemporaryMetadataContext(path=...)` with
+       `process_spec=None`.
+     - Call `ocdbt_utils.commit_temporary_ocdbt_metadata` on each writer to
+       atomically commit its temporary metadata to persistent storage.
+     - Merge metadata from persistent per-process subdirectories via
+       `ocdbt_utils.merge_ocdbt_per_process_files` (with
+       `temporary_metadata_context=None`).
+
+  2) Direct merge from temporary storage (`process_spec` set during writes):
+     - Write arrays using
+       `OcdbtTemporaryMetadataContext(path=..., process_spec=...)`, which
+       isolates all temporary metadata for that process (both manifest and
+       B-tree/version-tree node files) under `<path>/<process_spec>/`.
+     - Consolidate all processes' `<process_spec>/` subdirectories under a
+       single shared temporary directory without calling
+       `commit_temporary_ocdbt_metadata`.
+     - Call `ocdbt_utils.merge_ocdbt_per_process_files` with
+       `OcdbtTemporaryMetadataContext(path=..., process_spec=None)` to merge
+       directly into the persistent checkpoint root.
 
   Attributes:
     path: The path to the temporary metadata directory. In-memory or local
       filesystem are recommended for performance.
+    process_spec: Per-process OCDBT spec for `WRITE` mode; pass this if and only
+      if temporary metadata will be merged directly via
+      `merge_ocdbt_per_process_files` (route 2 above). Must be `None` when
+      committing via `commit_temporary_ocdbt_metadata` and on the context passed
+      to `merge_ocdbt_per_process_files` itself. When set, value file paths
+      recorded in B-tree leaf nodes are prefixed with `f'{process_spec}/'` while
+      `kvstack` strips that prefix when writing value files to `directory`,
+      allowing `MERGE` to share a single temporary metadata `kvstack` layer
+      across all processes. Note that this does not append `process_spec` to
+      `directory`: callers passing the checkpoint root must still pass
+      `ocdbt_process_spec` (or `process_id`).
   """
+
   path: epath.Path
+  process_spec: OcdbtProcessSpec | None = None
 
 
 def _use_gcs_driver(directory: str) -> bool:
@@ -239,6 +306,9 @@ class _OcdbtKvSpecParameters:
       `version_tree_node_data_prefix` will be set to this value.
     value_prefix_override: [Optional] The value prefix override of the KvStore.
       If set, `value_data_prefix` will be set to this value.
+    base_layer_prefix: [Optional] Prefix to set on the primary persistent layer
+      in `kvstack`. When set, `kvstack` strips this prefix before forwarding
+      value reads/writes to `base_driver_spec`.
     kvstack_layers: Additional prefix-routed layers to mount on top of
       `base_driver_spec` in a `kvstack` driver. In `kvstack`, later layers take
       precedence when key ranges overlap.
@@ -248,12 +318,14 @@ class _OcdbtKvSpecParameters:
   manifest_spec_override: JsonSpec | str | None = None
   metadata_prefix_override: str | None = None
   value_prefix_override: str | None = None
+  base_layer_prefix: str | None = None
   kvstack_layers: Sequence[JsonSpec] = ()
 
 
 def _override_ocdbt_kvspec_parameters_for_temporary_metadata(
     temporary_metadata_context: OcdbtTemporaryMetadataContext | None,
     write_mode: OcdbtWriteMode | None,
+    process_spec: OcdbtProcessSpec | None,
     current_parameters: _OcdbtKvSpecParameters,
 ) -> _OcdbtKvSpecParameters:
   """Returns KvStore spec parameters with overrides for temporary metadata."""
@@ -264,40 +336,101 @@ def _override_ocdbt_kvspec_parameters_for_temporary_metadata(
       )
     return current_parameters
 
-  if write_mode == OcdbtWriteMode.MERGE:
+  context_process_spec = temporary_metadata_context.process_spec
+  if context_process_spec is not None:
+    if write_mode == OcdbtWriteMode.COMMIT_TEMPORARY:
+      raise ValueError(
+          'OCDBT commit_temporary mode does not support per-process temporary'
+          ' metadata context (process_spec must be None during both writes and'
+          ' commit; for direct merge, skip commit_temporary_ocdbt_metadata and'
+          ' pass a context with process_spec=None to'
+          ' merge_ocdbt_per_process_files).'
+      )
+    if write_mode == OcdbtWriteMode.MERGE:
+      raise ValueError(
+          'OCDBT merge mode does not support per-process temporary metadata'
+          ' context; pass an OcdbtTemporaryMetadataContext without'
+          ' process_spec to merge_ocdbt_per_process_files.'
+      )
+  if (
+      process_spec is not None
+      and context_process_spec is not None
+      and process_spec != context_process_spec
+  ):
     raise ValueError(
-        'OCDBT merge mode does not support temporary metadata context.'
+        f'Conflicting process_spec ({process_spec}) and'
+        f' temporary_metadata_context.process_spec ({context_process_spec}).'
     )
 
   manifest_spec = current_parameters.manifest_spec_override
   metadata_prefix = current_parameters.metadata_prefix_override
+  value_prefix = current_parameters.value_prefix_override
+  base_layer_prefix = current_parameters.base_layer_prefix
 
-  base_tmp_dir_spec = f'{DEFAULT_DRIVER}://{temporary_metadata_context.path}/'
-
-  # Route metadata reads/writes to the temporary directory by:
-  #  1) mounting a `kvstack` layer for `_OCDBT_TMP_METADATA_PREFIX` (included
-  #     in all modes so `experimental_copy_range_to` sees identical `kvstack`
-  #     layers on source and destination)
-  #  2) in `WRITE` mode, overriding `metadata_prefix` to match the temporary
-  #     layer's prefix so new nodes land in the temporary directory
-  #  3) pointing `manifest` to the temporary directory (except in
-  #     `COMMIT_TEMPORARY` mode, where the target kvstore opens empty and
-  #     commits the final manifest and metadata to persistent storage)
-  if write_mode != OcdbtWriteMode.COMMIT_TEMPORARY:
-    manifest_spec = f'{base_tmp_dir_spec}{_OCDBT_TMP_METADATA_PREFIX}'
-  if write_mode == OcdbtWriteMode.WRITE:
-    metadata_prefix = _OCDBT_TMP_METADATA_PREFIX
-
-  tmp_layers = [{
+  base_tmp_dir_spec = f'{_local_driver()}://{temporary_metadata_context.path}/'
+  temporary_metadata_layers = [{
       'prefix': _OCDBT_TMP_METADATA_PREFIX,
       'base': base_tmp_dir_spec,
   }]
+
+  is_merge = write_mode == OcdbtWriteMode.MERGE
+  # In `WRITE`/`READ`, per-process isolation is opted into via
+  # `context_process_spec`. In `MERGE`, `temporary_metadata_context` points to
+  # the shared consolidated directory (`context_process_spec=None`) and each
+  # merge child supplies its `process_spec` (while the merge parent has `None`).
+  temp_process_spec = process_spec if is_merge else context_process_spec
+  temp_process_prefix = (
+      f'{temp_process_spec}/' if temp_process_spec is not None else ''
+  )
+
+  # Target layout under `<tmp>/` when `temp_process_spec` is set (isolating all
+  # files for a process under `<tmp>/<process_spec>/`; omit `<process_spec>/`
+  # when `temp_process_spec` is `None`):
+  #   - manifest: `<tmp>/<process_spec>/ocdbt_tmp_meta/manifest.ocdbt`
+  #   - B-tree / version-tree nodes: `<tmp>/<process_spec>/<node_id>`
+  #
+  # `<process_spec>/` and `ocdbt_tmp_meta/` appear in opposite orders below
+  # because only node files route through `kvstack`:
+  #   1) `manifest` is a standalone KvStore outside `base` (`kvstack`), so its
+  #      path maps directly to `<tmp>/<process_spec>/ocdbt_tmp_meta/`.
+  #      (`COMMIT_TEMPORARY` and the `MERGE` parent keep their persistent
+  #      `manifest` so the final manifest is written to `directory`.)
+  if write_mode != OcdbtWriteMode.COMMIT_TEMPORARY and not (
+      is_merge and process_spec is None
+  ):
+    manifest_spec = (
+        f'{base_tmp_dir_spec}{temp_process_prefix}{_OCDBT_TMP_METADATA_PREFIX}'
+    )
+
+  #   2) Node keys go through `base` (`kvstack`): key
+  #      `ocdbt_tmp_meta/<process_spec>/<node_id>` matches the shared
+  #      `'ocdbt_tmp_meta/' -> '<tmp>/'` layer, which strips the leading
+  #      `ocdbt_tmp_meta/` routing prefix and writes `<process_spec>/<node_id>`
+  #      under `<tmp>/` (landing at `<tmp>/<process_spec>/<node_id>`).
+  if write_mode == OcdbtWriteMode.WRITE:
+    metadata_prefix = f'{_OCDBT_TMP_METADATA_PREFIX}{temp_process_prefix}'
+
+  if context_process_spec is not None:
+    # Per-process temporary metadata mode (for direct merge from temporary
+    # metadata): prefix the persistent base layer and `value_data_prefix` with
+    # `f'{context_process_spec}/'` so B-tree leaf nodes record
+    # `ocdbt.process_X/...` while `kvstack` strips that prefix when writing
+    # value files to the per-process persistent directory.
+    base_layer_prefix = f'{context_process_spec}/'
+    if write_mode == OcdbtWriteMode.WRITE:
+      base_value_prefix = value_prefix or _OCDBT_DEFAULT_DATA_PREFIX
+      value_prefix = f'{context_process_spec}/{base_value_prefix}'
 
   return dataclasses.replace(
       current_parameters,
       manifest_spec_override=manifest_spec,
       metadata_prefix_override=metadata_prefix,
-      kvstack_layers=[*current_parameters.kvstack_layers, *tmp_layers],
+      value_prefix_override=value_prefix,
+      base_layer_prefix=base_layer_prefix,
+      kvstack_layers=[
+          *current_parameters.kvstack_layers,
+          *temporary_metadata_layers,
+      ],
   )
 
 
@@ -340,10 +473,11 @@ def _build_ocdbt_kvstore_tspec(
   use_kvstack = temporary_metadata_context is not None
 
   # During `MERGE` (`experimental_copy_range_to`), parent and child `kvstack`
-  # drivers must share identical `layers` rooted at the checkpoint root
-  # `directory`, with the child's process subdirectory set via `kvstack.path`
-  # instead. `process_directory` always includes `process_spec` for the
-  # per-process `manifest` (which sits outside `base`).
+  # drivers must share identical `layers`, so `directory` stays at the
+  # checkpoint root instead of `process_directory`. When merging from persistent
+  # storage, `process_directory` is still used for the child's per-process
+  # `manifest` (outside `base`), and the child's subdirectory is set via
+  # `kvstack.path` below instead.
   process_directory = (
       os.path.join(directory, str(process_spec))
       if process_spec is not None
@@ -359,7 +493,7 @@ def _build_ocdbt_kvstore_tspec(
     )
   else:
     base_driver_spec = {
-        'driver': DEFAULT_DRIVER,
+        'driver': _local_driver(),
         # Explicit slash required for kvstack but is no-op otherwise.
         'path': f'{directory}/',
     }
@@ -408,23 +542,34 @@ def _build_ocdbt_kvstore_tspec(
   kvspec_params = _override_ocdbt_kvspec_parameters_for_temporary_metadata(
       temporary_metadata_context=temporary_metadata_context,
       write_mode=write_mode,
+      process_spec=process_spec,
       current_parameters=kvspec_params,
   )
 
   if use_kvstack:
-    # Assemble the `kvstack` driver from the persistent catch-all base layer
-    # and the collected prefix-scoped override layers (later layers shadow
-    # earlier ones). For merge children, scope keys to `process_spec/` at the
-    # `kvstack` level so `layers` remain identical to the merge parent.
+    # Assemble the `kvstack` driver from the persistent base layer and the
+    # collected prefix-scoped override layers (later layers shadow earlier
+    # ones). When merging from persistent storage (`temporary_metadata_context`
+    # is `None`), set `path` to `f'{process_spec}/'` on the child's `kvstack` so
+    # `layers` remain identical to the merge parent; when merging from
+    # `temporary_metadata_context`, value file paths recorded in B-tree leaves
+    # already include `f'{process_spec}/'` from `WRITE` time.
+    base_layer: JsonSpec = {'base': kvspec_params.base_driver_spec}
+    if kvspec_params.base_layer_prefix is not None:
+      base_layer['prefix'] = kvspec_params.base_layer_prefix
     kvspec_params = dataclasses.replace(
         kvspec_params,
         base_driver_spec={
             'driver': 'kvstack',
             'layers': [
-                {'base': kvspec_params.base_driver_spec},
+                base_layer,
                 *kvspec_params.kvstack_layers,
             ],
-            **({'path': f'{process_spec}/'} if is_merge_child else {}),
+            **(
+                {'path': f'{process_spec}/'}
+                if is_merge_child and temporary_metadata_context is None
+                else {}
+            ),
         },
     )
 
@@ -482,7 +627,7 @@ def _build_non_ocdbt_kvstore_tspec(
   if is_gcs_path:
     kv_spec = gcs_utils.get_kvstore_for_gcs(path)
   else:
-    kv_spec = {'driver': DEFAULT_DRIVER, 'path': path}
+    kv_spec = {'driver': _local_driver(), 'path': path}
 
   return kv_spec
 
@@ -540,16 +685,12 @@ def _get_backend_ocdbt_target_data_file_size(
     if gcs_utils.is_gcs_path(epath.Path(base)):
       return _GCS_OCDBT_TARGET_DATA_FILE_SIZE
   elif isinstance(base, dict):
-    # OCDBT base can also be a dict with 'driver' and 'path' keys, or a kvstack.
+    # OCDBT base can also be a dict with 'driver' and 'path' keys, or a kvstack
+    # where `layers[0]` is the primary persistent value storage layer.
     if base.get('driver') in ('gcs', 'gcs_grpc'):
       return _GCS_OCDBT_TARGET_DATA_FILE_SIZE
-    if base.get('driver') == 'kvstack':
-      for layer in base.get('layers', ()):
-        if 'prefix' not in layer and (
-            _get_backend_ocdbt_target_data_file_size(layer)
-            == _GCS_OCDBT_TARGET_DATA_FILE_SIZE
-        ):
-          return _GCS_OCDBT_TARGET_DATA_FILE_SIZE
+    if base.get('driver') == 'kvstack' and base.get('layers'):
+      return _get_backend_ocdbt_target_data_file_size(base['layers'][0])
     path_str = base.get('path')
     if path_str and gcs_utils.is_gcs_path(epath.Path(path_str)):
       return _GCS_OCDBT_TARGET_DATA_FILE_SIZE
@@ -897,16 +1038,10 @@ class ArrayWriteSpec:
 
     target_storage_dtype = target_dtype or dtype
 
-    if use_compression is not None and compression_spec is not None:
-      raise ValueError(
-          'Cannot specify both use_compression and compression_spec.'
-      )
-    if compression_spec is None:
-      compression_spec = (
-          ZstdCompression()
-          if (use_compression is None or use_compression)
-          else NoCompression()
-      )
+    compression_spec = types.resolve_compression_spec(
+        compression_spec=compression_spec,
+        use_compression=use_compression,
+    )
 
     # Choose target file and chunk byte sizes.
     if use_ocdbt:
@@ -1163,9 +1298,7 @@ def build_array_write_spec(
       target_dtype=(arg.dtype if arg is not None else None),
       chunk_byte_size=(arg.chunk_byte_size if arg is not None else None),
       shard_axes=(arg.shard_axes if arg is not None else tuple()),
-      compression_spec=(
-          ZstdCompression() if info.use_compression else NoCompression()
-      ),
+      compression_spec=info.compression_spec,
       use_zarr3=info.use_zarr3,  # pyrefly: ignore[bad-argument-type]
       use_ocdbt=use_ocdbt,
       process_id=process_index,
@@ -1211,6 +1344,29 @@ def get_cast_tspec_deserialize(
   return tspec
 
 
+def zarr_metadata_from_tensorstore(
+    store: ts.TensorStore,
+) -> value_metadata.ZarrMetadata | None:
+  """Extracts Zarr metadata from an open TensorStore spec without storage I/O.
+
+  Args:
+    store: Open TensorStore array to inspect.
+
+  Returns:
+    Parsed `ZarrMetadata`, or None if Zarr v2/v3 metadata is unavailable or
+    cannot be parsed.
+  """
+  try:
+    while store.base is not None:
+      store = store.base
+    return value_metadata.ZarrMetadata.from_json(
+        store.spec().to_json().get('metadata')
+    )
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    logging.debug('Zarr metadata unavailable (best-effort): %s', e)
+    return None
+
+
 def array_metadata_from_tensorstore(
     t: Any,
     info: types.ParamInfo,
@@ -1226,16 +1382,7 @@ def array_metadata_from_tensorstore(
   Returns:
     ArrayMetadata with shape, dtype and storage (incl. Zarr) metadata.
   """
-  base_t = t
-  while getattr(base_t, 'base', None) is not None:
-    base_t = base_t.base
-  try:
-    zarr_metadata = value_metadata.ZarrMetadata.from_json(
-        base_t.spec().to_json().get('metadata')
-    )
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logging.debug('Zarr metadata unavailable (best-effort): %s', e)
-    zarr_metadata = None
+  zarr_metadata = zarr_metadata_from_tensorstore(t)
   return value_metadata.ArrayMetadata(
       name=info.name,
       directory=info.parent_dir,
@@ -1280,13 +1427,24 @@ def get_tensorstore_raw_bytes(
 
 
 def resolve_compression_settings(
-    metadatas: Sequence[ArrayMetadata | SerializedArrayMetadata],
+    metadatas: Sequence[ArrayMetadata | SerializedArrayMetadata | Compression],
 ) -> tuple[str, str]:
-  """Extracts (algo, level) across array metadata."""
+  """Extracts (algorithm, level) strings across array or Zarr metadata.
+
+  Args:
+    metadatas: Sequence of array metadata or `Compression` objects.
+
+  Returns:
+    A `(algorithm, level)` tuple (`('none', 'None')` when empty, or
+    `('mixed', 'mixed')` when settings differ across items).
+  """
   if not metadatas:
     return ('none', 'None')
   compression_settings = {
-      (m.compression_algorithm, m.compression_level) for m in metadatas
+      (m.algorithm, m.level)
+      if isinstance(m, Compression)
+      else (m.compression_algorithm, m.compression_level)
+      for m in metadatas
   }
   if len(compression_settings) == 1:
     algo, level = next(iter(compression_settings))

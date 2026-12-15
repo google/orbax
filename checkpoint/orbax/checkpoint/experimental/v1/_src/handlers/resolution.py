@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from absl import logging
-from orbax.checkpoint._src.metadata import step_metadata_serialization
+from orbax.checkpoint.v0._src.metadata import step_metadata_serialization
 from orbax.checkpoint.experimental.v1._src.handlers import registration
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types
 import orbax.checkpoint.experimental.v1._src.handlers.global_registration  # pylint: disable=unused-import

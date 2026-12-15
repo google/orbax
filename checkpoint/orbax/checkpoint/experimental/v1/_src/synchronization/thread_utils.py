@@ -16,7 +16,7 @@
 
 from typing import Any, Callable, Coroutine, Generic, TypeVar
 
-from orbax.checkpoint._src import asyncio_utils
+from orbax.checkpoint.v0._src import asyncio_utils
 
 T = TypeVar('T')
 

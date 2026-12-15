@@ -14,6 +14,6 @@
 
 """Utilities for dealing with abstract arrays."""
 
-from orbax.checkpoint._src.arrays import abstract_arrays
+from orbax.checkpoint.v0._src.arrays import abstract_arrays
 
 to_shape_dtype_struct = abstract_arrays.to_shape_dtype_struct

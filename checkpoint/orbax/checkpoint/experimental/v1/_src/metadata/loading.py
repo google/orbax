@@ -14,7 +14,7 @@
 
 """Functions for loading metadata from a checkpoint."""
 
-from orbax.checkpoint._src import asyncio_utils
+from orbax.checkpoint.v0._src import asyncio_utils
 from orbax.checkpoint.experimental.v1 import errors
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types

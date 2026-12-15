@@ -41,22 +41,22 @@ import numpy as np
 import optax
 from orbax.checkpoint import test_utils
 from orbax.checkpoint import utils
-from orbax.checkpoint._src.arrays import abstract_arrays
-from orbax.checkpoint._src.handlers import pytree_checkpoint_handler
-from orbax.checkpoint._src.metadata import array_metadata
-from orbax.checkpoint._src.metadata import array_metadata_store as array_metadata_store_lib
-from orbax.checkpoint._src.metadata import empty_values
-from orbax.checkpoint._src.metadata import sharding as sharding_metadata
-from orbax.checkpoint._src.metadata import tree as tree_metadata
-from orbax.checkpoint._src.metadata import value as value_metadata
-from orbax.checkpoint._src.serialization import limits
-from orbax.checkpoint._src.serialization import memory_regulator as memory_regulator_lib
-from orbax.checkpoint._src.serialization import replica_slices
-from orbax.checkpoint._src.serialization import serialization
+from orbax.checkpoint.v0._src.arrays import abstract_arrays
+from orbax.checkpoint.v0._src.handlers import pytree_checkpoint_handler
+from orbax.checkpoint.v0._src.metadata import array_metadata
+from orbax.checkpoint.v0._src.metadata import array_metadata_store as array_metadata_store_lib
+from orbax.checkpoint.v0._src.metadata import empty_values
+from orbax.checkpoint.v0._src.metadata import sharding as sharding_metadata
+from orbax.checkpoint.v0._src.metadata import tree as tree_metadata
+from orbax.checkpoint.v0._src.metadata import value as value_metadata
+from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import memory_regulator as memory_regulator_lib
+from orbax.checkpoint.v0._src.serialization import replica_slices
+from orbax.checkpoint.v0._src.serialization import serialization
 from orbax.checkpoint._src.serialization import tensorstore_utils as ts_utils
-from orbax.checkpoint._src.serialization import type_handlers
-from orbax.checkpoint._src.testing import multiprocess_test
-from orbax.checkpoint._src.tree import utils as tree_utils
+from orbax.checkpoint.v0._src.serialization import type_handlers
+from orbax.checkpoint.v0._src.testing import multiprocess_test
+from orbax.checkpoint.v0._src.tree import utils as tree_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.handlers import pytree_handler

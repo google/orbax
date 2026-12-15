@@ -25,7 +25,7 @@ import jax.experimental.multihost_utils
 import jax.sharding
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.testing import multiprocess_test
+from orbax.checkpoint.v0._src.testing import multiprocess_test
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import safetensors_layout

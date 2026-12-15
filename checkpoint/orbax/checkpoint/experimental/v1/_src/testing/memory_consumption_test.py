@@ -50,7 +50,7 @@ class MemoryConsumptionTest(parameterized.TestCase):
 
       with ctx:
         tracemalloc.start()
-        response = ocp.save_async(path, pytree)  # pyrefly: ignore[bad-argument-type]
+        response = ocp.save_async(path, pytree)
         _, peak = tracemalloc.get_traced_memory()
         response.result()
         tracemalloc.stop()

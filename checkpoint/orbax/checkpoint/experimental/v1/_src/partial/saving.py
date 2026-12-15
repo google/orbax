@@ -22,15 +22,15 @@ import json
 from typing import Any, Awaitable, Callable
 from etils import epath
 
-from orbax.checkpoint._src import asyncio_utils
-from orbax.checkpoint._src.handlers import base_pytree_checkpoint_handler
-from orbax.checkpoint._src.metadata import tree as tree_metadata
-from orbax.checkpoint._src.path import async_path
-from orbax.checkpoint._src.path import atomicity_types
-from orbax.checkpoint._src.path import format_utils
-from orbax.checkpoint._src.path import utils as ocp_path_utils
-from orbax.checkpoint._src.path.snapshot import snapshot
-from orbax.checkpoint._src.tree import structure_utils as tree_structure_utils
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.handlers import base_pytree_checkpoint_handler
+from orbax.checkpoint.v0._src.metadata import tree as tree_metadata
+from orbax.checkpoint.v0._src.path import async_path
+from orbax.checkpoint.v0._src.path import atomicity_types
+from orbax.checkpoint.v0._src.path import format_utils
+from orbax.checkpoint.v0._src.path import utils as ocp_path_utils
+from orbax.checkpoint.v0._src.path.snapshot import snapshot
+from orbax.checkpoint.v0._src.tree import structure_utils as tree_structure_utils
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import global_registration  # pylint: disable=unused-import
 from orbax.checkpoint.experimental.v1._src.handlers import pytree_handler
@@ -85,7 +85,7 @@ class _PartialSavePyTree(handler_types.StatefulCheckpointable):
 
 def save(
     path: path_types.PathLike,
-    state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+    state: tree_types.PyTreeOf[tree_types.Leaf],
     *,
     custom_metadata: tree_types.JsonType | None = None,
 ):
@@ -157,7 +157,7 @@ def save(
 
 def save_async(
     path: path_types.PathLike,
-    state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+    state: tree_types.PyTreeOf[tree_types.Leaf],
     *,
     custom_metadata: tree_types.JsonType | None = None,
 ) -> async_types.AsyncResponse[None]:

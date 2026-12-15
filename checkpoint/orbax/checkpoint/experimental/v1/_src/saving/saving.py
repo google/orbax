@@ -14,9 +14,9 @@
 
 """Defines free-function interface for saving."""
 
-from orbax.checkpoint._src.checkpointers import async_checkpointer
-from orbax.checkpoint._src.handlers import composite_checkpoint_handler
-from orbax.checkpoint._src.handlers import handler_registration as legacy_handler_registration
+from orbax.checkpoint.v0._src.checkpointers import async_checkpointer
+from orbax.checkpoint.v0._src.handlers import composite_checkpoint_handler
+from orbax.checkpoint.v0._src.handlers import handler_registration as legacy_handler_registration
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.handlers import compatibility as handler_compatibility
 from orbax.checkpoint.experimental.v1._src.handlers import registration as handler_registration
@@ -36,7 +36,7 @@ Checkpointable = handler_types.Checkpointable
 
 def save(
     path: path_types.PathLike,
-    state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+    state: tree_types.PyTreeOf[tree_types.Leaf],
     *,
     checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
     overwrite: bool = False,
@@ -152,7 +152,7 @@ def save_checkpointables(
 # save operation is scheduled.
 def save_async(
     path: path_types.PathLike,
-    state: tree_types.PyTreeOf[tree_types.Leaf],  # pyrefly: ignore[bad-specialization]
+    state: tree_types.PyTreeOf[tree_types.Leaf],
     *,
     checkpointable_name: str = STATE_CHECKPOINTABLE_KEY,
     overwrite: bool = False,

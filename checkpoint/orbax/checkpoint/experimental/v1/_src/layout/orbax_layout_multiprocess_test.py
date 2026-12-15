@@ -22,11 +22,11 @@ from unittest import mock
 from absl.testing import parameterized
 from etils import epath
 from orbax.checkpoint import test_utils
-from orbax.checkpoint._src.metadata import step_metadata_serialization
-from orbax.checkpoint._src.path import atomicity_types
-from orbax.checkpoint._src.path.snapshot import snapshot
-from orbax.checkpoint._src.testing import multiprocess_test
-from orbax.checkpoint._src.tree import structure_utils as tree_structure_utils
+from orbax.checkpoint.v0._src.metadata import step_metadata_serialization
+from orbax.checkpoint.v0._src.path import atomicity_types
+from orbax.checkpoint.v0._src.path.snapshot import snapshot
+from orbax.checkpoint.v0._src.testing import multiprocess_test
+from orbax.checkpoint.v0._src.tree import structure_utils as tree_structure_utils
 from orbax.checkpoint.experimental.v1._src.handlers import pytree_handler
 from orbax.checkpoint.experimental.v1._src.handlers import registration
 from orbax.checkpoint.experimental.v1._src.handlers import stateful_checkpointable_handler
