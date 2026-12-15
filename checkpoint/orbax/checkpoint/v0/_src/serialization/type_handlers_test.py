@@ -16,6 +16,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import os
 import threading
 import tracemalloc
 from typing import Any, Optional, Sequence
@@ -458,6 +459,45 @@ class SerializationTest(
     test_utils.assert_tree_equal(self, arrays, restored)
     # Arrays are saved as whole shards either way, so the stored layout is the
     # same with and without balancing.
+    self.assertSequenceEqual(
+        [m.storage.chunk_shape for m in metadatas],
+        [(4, 8), (3, 8), (2, 8), (1, 8)],
+    )
+
+  async def test_default_handler_balances_small_replicated_arrays(self):
+    handler = type_handlers.ArrayHandler()
+    arrays, sharding = self._make_arrays_with_one_replica_per_process()
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    infos = [
+        get_param_info(
+            f'array_{i}',
+            self.directory,
+            is_ocdbt=True,
+            ts_context=ts_context,
+        )
+        for i in range(len(arrays))
+    ]
+    await _create_param_save_dirs(infos)
+
+    bytes_written = await self._serialize_and_record_bytes_written(
+        handler, arrays, infos
+    )
+    test_utils.sync_global_processes(
+        'test_default_handler_balances_small_replicated_arrays:serialized'
+    )
+    await self._merge_ocdbt_files(ts_context)
+    restored = await handler.deserialize(
+        infos, [ArrayRestoreArgs(sharding=sharding)] * len(arrays)
+    )
+    metadatas = await handler.metadata(infos)
+
+    # With default 1 MiB slice threshold and balanced whole-array assignment,
+    # each process saves 640 bytes as whole shards rather than slicing.
+    expected_bytes_by_process = ((512, 0, 0, 128), (0, 384, 256, 0))
+    self.assertSequenceEqual(
+        bytes_written, expected_bytes_by_process[multihost.process_index()]
+    )
+    test_utils.assert_tree_equal(self, arrays, restored)
     self.assertSequenceEqual(
         [m.storage.chunk_shape for m in metadatas],
         [(4, 8), (3, 8), (2, 8), (1, 8)],
@@ -1225,6 +1265,80 @@ class ArrayHandlerTest(parameterized.TestCase):
           balance_arrays_across_replicas=True,
       )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='default_tpu_cpu',
+          use_replica_parallel=None,
+          replica_id=0,
+          balance_arrays_across_replicas=None,
+          jax_platforms='',
+          expected_balance=True,
+      ),
+      dict(
+          testcase_name='use_replica_parallel_false',
+          use_replica_parallel=False,
+          replica_id=0,
+          balance_arrays_across_replicas=None,
+          jax_platforms='',
+          expected_balance=False,
+      ),
+      dict(
+          testcase_name='cuda_platform',
+          use_replica_parallel=None,
+          replica_id=0,
+          balance_arrays_across_replicas=None,
+          jax_platforms='cuda',
+          expected_balance=False,
+      ),
+      dict(
+          testcase_name='local_checkpointing_replica_id_none',
+          use_replica_parallel=None,
+          replica_id=None,
+          balance_arrays_across_replicas=None,
+          jax_platforms='',
+          expected_balance=False,
+      ),
+      dict(
+          testcase_name='explicit_true_with_rp_false',
+          use_replica_parallel=False,
+          replica_id=0,
+          balance_arrays_across_replicas=True,
+          jax_platforms='',
+          expected_balance=True,
+      ),
+      dict(
+          testcase_name='explicit_false_with_rp_true',
+          use_replica_parallel=True,
+          replica_id=0,
+          balance_arrays_across_replicas=False,
+          jax_platforms='',
+          expected_balance=False,
+      ),
+  )
+  def test_balance_arrays_across_replicas_default_resolution(
+      self,
+      use_replica_parallel,
+      replica_id,
+      balance_arrays_across_replicas,
+      jax_platforms,
+      expected_balance,
+  ):
+    with mock.patch.dict(
+        os.environ, {'JAX_PLATFORMS': jax_platforms}, clear=False
+    ):
+      handler = type_handlers.ArrayHandler(
+          use_replica_parallel=use_replica_parallel,
+          replica_id=replica_id,
+          balance_arrays_across_replicas=balance_arrays_across_replicas,
+      )
+    self.assertEqual(
+        handler._balance_arrays_across_replicas, expected_balance
+    )
+    self.assertEqual(
+        handler._min_slice_bytes_for_replica_parallel,
+        replica_slices.DEFAULT_MIN_SLICE_BYTES_FOR_REPLICA_PARALLEL,
+    )
+
 
 class ArrayHandlerCallbackTest(
     parameterized.TestCase, unittest.IsolatedAsyncioTestCase
@@ -1505,12 +1619,12 @@ class ArrayHandlerCallbackTest(
 
     # Balanced replica assignments before on-device restriction are
     # [0, 1, 2, 3]. a_0 and a_2 (device) are restricted to 1-replica sub-meshes
-    # (worker replica_ids [0]), while a_1 and a_3 (pinned_host) retain
-    # replica_ids [1] and [3] on the full mesh. Because a_0 (1-device sub-mesh)
-    # and a_1 (full mesh) have different device sets, the prioritized batch is
-    # dispatched in 2 groups ([0] and [1]), followed by the 2 deprioritized
-    # batches ([0] and [3]).
-    self.assertEqual(dispatched_replica_ids, [[0], [1], [0], [3]])
+    # (worker replica_id 0, so `replica_ids` is omitted as None), while a_1 and
+    # a_3 (pinned_host) retain non-default replica_ids [1] and [3] on the full
+    # mesh. Because a_0 (1-device sub-mesh) and a_1 (full mesh) have different
+    # device sets, the prioritized batch is dispatched in 2 groups (None and
+    # [1]), followed by the 2 deprioritized batches (None and [3]).
+    self.assertEqual(dispatched_replica_ids, [None, [1], None, [3]])
 
   async def test_balance_arrays_across_batches_replica_parallel(self):
     cb = self.TestCallback(types.TransferPriority.ASYNCHRONOUS_DEPRIORITIZED)
@@ -1995,7 +2109,7 @@ class CopyDeviceArraysForAsyncTransferTest(
 
     self.assertEqual(mock_dispatcher.dispatch.call_count, 1)
     func_kwargs = mock_dispatcher.dispatch.call_args.kwargs['func_kwargs']
-    self.assertEqual(func_kwargs['replica_ids'], [0])
+    self.assertNotIn('replica_ids', func_kwargs)
     self.assertEqual(func_kwargs['primary_host'], 1)
     self.assertIs(func_kwargs['array_metadata_store'], store)
 

@@ -41,6 +41,8 @@ OptionalAxisAndShapeAndReplicaCount = tuple[
 HashableIndex = types.HashableIndex
 HashableSlice = types.HashableSlice
 
+DEFAULT_MIN_SLICE_BYTES_FOR_REPLICA_PARALLEL = 1024 * 1024
+
 
 @dataclasses.dataclass(frozen=True)
 class SliceArgs:

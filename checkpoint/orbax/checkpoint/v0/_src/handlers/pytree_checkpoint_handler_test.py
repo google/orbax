@@ -2267,7 +2267,7 @@ class PyTreeCheckpointHandlerTest(
       checkpoint_handler.save(self.directory, args=PyTreeSaveArgs(self.pytree))
 
       expected_tree_with_write_shapes = {
-          'a': {'write_shape': (1,)},
+          'a': {'write_shape': (8,)},
           'b': {'write_shape': (2,)},
           'c': {
               'a': {'write_shape': (1, 1)},
@@ -2329,8 +2329,8 @@ class PyTreeCheckpointHandlerTest(
           0: [
               array_metadata.SerializedArrayMetadata(
                   param_name='new_key.a',
-                  write_shape=(1,),
-                  chunk_shape=(1,),
+                  write_shape=(8,),
+                  chunk_shape=(8,),
                   compression_algorithm='zstd',
                   compression_level=1,
               ),
@@ -2359,8 +2359,8 @@ class PyTreeCheckpointHandlerTest(
           1: [
               array_metadata.SerializedArrayMetadata(
                   param_name='new_key.a',
-                  write_shape=(1,),
-                  chunk_shape=(1,),
+                  write_shape=(8,),
+                  chunk_shape=(8,),
                   compression_algorithm='zstd',
                   compression_level=1,
               ),

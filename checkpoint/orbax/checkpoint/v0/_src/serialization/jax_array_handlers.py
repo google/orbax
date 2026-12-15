@@ -1269,11 +1269,14 @@ def _dispatch_serialize_batch(
         ),
         'ext_metadata': ext_metadata,
     }
-    # Per-array replica ids are only dispatched when balancing, keeping the
-    # kwargs unchanged otherwise for users who wrap the dispatcher to split
-    # these calls into smaller batches by slicing the per-array kwargs they
-    # know of. The worker defaults to saving every array with `replica_id`.
-    if balance_arrays_across_replicas:
+    # Per-array replica ids are only dispatched when balancing assigns at least
+    # one array in this group to a non-default replica, keeping kwargs unchanged
+    # otherwise for users who wrap the dispatcher to split calls into smaller
+    # batches or run against older worker sidecars. The worker defaults to
+    # saving every array with `replica_id`.
+    if balance_arrays_across_replicas and any(
+        r != replica_id for r in group_replica_ids
+    ):
       func_kwargs['replica_ids'] = group_replica_ids
     rets.append(
         dispatcher.dispatch(
@@ -2252,6 +2255,8 @@ def _get_default_use_replica_parallel():
   return True
 
 
+
+
 class ArrayHandler(types.TypeHandler):
   """An implementation of TypeHandler for jax.Array."""
 
@@ -2261,14 +2266,16 @@ class ArrayHandler(types.TypeHandler):
       primary_host: int | None = 0,
       replica_id: int | None = 0,
       use_replica_parallel: bool | None = None,
-      min_slice_bytes_for_replica_parallel: int | None = None,
+      min_slice_bytes_for_replica_parallel: int | None = (
+          replica_slices.DEFAULT_MIN_SLICE_BYTES_FOR_REPLICA_PARALLEL
+      ),
       max_replicas_for_replica_parallel: int | None = None,
       enable_write_sharding_file: bool = True,
       array_metadata_store: array_metadata_store_lib.Store | None = None,
       enable_replica_parallel_separate_folder: bool = False,
       dispatcher: dispatchers.Dispatcher | None = None,
       callback: types.SerializationStatusCallback | None = None,
-      balance_arrays_across_replicas: bool = False,
+      balance_arrays_across_replicas: bool | None = None,
       *,
       dispatcher_restore_concurrent_bytes: int | None = None,
   ):
@@ -2292,7 +2299,9 @@ class ArrayHandler(types.TypeHandler):
       use_replica_parallel: Whether to parallelize saving across replicas.
       min_slice_bytes_for_replica_parallel: Minimum number of bytes per replica
         slice. Only uses replica-parallel when the amount of data written per
-        replica is greater than or equal to this number.
+        replica is greater than or equal to this number. Defaults to 1 MiB to
+        avoid per-leaf slicing overhead and tiny OCDBT chunks on small tensors;
+        set to None to allow unconditional slicing.
       max_replicas_for_replica_parallel: Maximum number of replicas over which
         saving will be parallelized if `use_replica_parallel` is True, or
         across which whole-array saves will be balanced if
@@ -2308,7 +2317,8 @@ class ArrayHandler(types.TypeHandler):
       balance_arrays_across_replicas: If True, each array that is not saved
         replica-parallel is saved whole by one replica, chosen to balance the
         bytes saved per replica (e.g. per slice), instead of by `replica_id`,
-        which must not be None.
+        which must not be None. If None (default), enabled automatically when
+        `use_replica_parallel` is active and `replica_id` is not None.
       dispatcher_restore_concurrent_bytes: Max bytes of `jax.Array`s that a
         worker may materialize at once when restoring through `dispatcher` (e.g.
         Pathways colocated Python). Restores are split into consecutive
@@ -2339,7 +2349,11 @@ class ArrayHandler(types.TypeHandler):
         min_slice_bytes_for_replica_parallel
     )
     self._max_replicas_for_replica_parallel = max_replicas_for_replica_parallel
-    self._balance_arrays_across_replicas = balance_arrays_across_replicas
+    self._balance_arrays_across_replicas = (
+        self._use_replica_parallel and self._replica_id is not None
+        if balance_arrays_across_replicas is None
+        else balance_arrays_across_replicas
+    )
     if self._balance_arrays_across_replicas and self._replica_id is None:
       raise ValueError(
           '`balance_arrays_across_replicas` is incompatible with local'

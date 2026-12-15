@@ -61,6 +61,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `wait_until_finished()`) instead of from `save()`. Set it to `False` to
   restore the previous behavior. `emergency.CheckpointManager` keeps it
   disabled.
+- `min_slice_bytes_for_replica_parallel` now defaults to 1 MiB (`1024 * 1024`)
+  in both v0 `ArrayHandler` and v1 `ArrayOptions.Saving`, and
+  `ArrayHandler.balance_arrays_across_replicas` now defaults to `True` whenever
+  replica-parallel saving is enabled with a non-`None` `replica_id`. The 1 MiB
+  threshold applies to each device's post-split replica slice
+  (`shard_bytes // replica_count`) rather than total array size; replicated
+  arrays below this threshold are saved whole and balanced across replicas
+  instead of sliced across all replicas (changing chunk shapes for those
+  arrays). Pass `min_slice_bytes_for_replica_parallel=None` (v0/v1) and/or
+  `balance_arrays_across_replicas=False` (v0 `ArrayHandler` only; v1
+  `ArrayOptions.Saving` does not expose this field) to restore the previous
+  behavior. On Pathways, workloads with replicated arrays assigned to
+  non-default replicas should upgrade Orbax in the workload and
+  `colocated-python-sidecar` images together.
 
 ### Fixed
 
