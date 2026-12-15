@@ -30,6 +30,7 @@ from orbax.checkpoint.v0._src.metadata import array_metadata_store as array_meta
 from orbax.checkpoint.v0._src.metadata import tree as tree_metadata
 from orbax.checkpoint.v0._src.serialization import memory_regulator as memory_regulator_lib
 from orbax.checkpoint.v0._src.serialization import pathways_types
+from orbax.checkpoint.v0._src.serialization import replica_slices
 from orbax.checkpoint.experimental.v1._src.handlers import registration
 from orbax.checkpoint.experimental.v1._src.path import types as path_types
 from orbax.checkpoint.experimental.v1._src.serialization import types as serialization_types
@@ -414,7 +415,9 @@ class ArrayOptions(_ActiveContextGuard):
     enable_pinned_host_transfer: bool | None = None
     enable_post_merge_validation: bool = True
     use_replica_parallel: bool | None = None
-    min_slice_bytes_for_replica_parallel: int | None = None
+    min_slice_bytes_for_replica_parallel: int | None = (
+        replica_slices.DEFAULT_MIN_SLICE_BYTES_FOR_REPLICA_PARALLEL
+    )
     max_replicas_for_replica_parallel: int | None = None
     enable_replica_parallel_separate_folder: bool = False
     enable_write_sharding_file: bool = True

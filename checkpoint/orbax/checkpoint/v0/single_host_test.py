@@ -219,6 +219,7 @@ class SingleHostTest(parameterized.TestCase):
     array_handler = type_handlers.ArrayHandler(
         replica_id=0,
         use_replica_parallel=True,
+        min_slice_bytes_for_replica_parallel=None,
     )
     handler = PyTreeCheckpointHandler(
         type_handler_registry=type_handler_registry.create_type_handler_registry(

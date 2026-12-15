@@ -1407,6 +1407,7 @@ class ControllerArrayMetadataTest(
     handler = jax_array_handlers.ArrayHandler(
         dispatcher=dispatcher,
         use_replica_parallel=True,
+        min_slice_bytes_for_replica_parallel=None,
         balance_arrays_across_replicas=True,
         array_metadata_store=store,
     )
