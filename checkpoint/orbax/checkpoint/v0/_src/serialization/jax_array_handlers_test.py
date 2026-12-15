@@ -2018,5 +2018,305 @@ class PrngKeyRestoreFallbackTest(
     test_utils.assert_tree_equal(self, key, wrapped)
 
 
+class DispatcherArrayMetadataPrefetchTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _replicate_array_metadata(self, process_indices: Sequence[int]) -> None:
+    metadata_dir = self.directory / 'array_metadatas'
+    payload = (metadata_dir / 'process_0').read_text()
+    for idx in process_indices:
+      if idx != 0:
+        (metadata_dir / f'process_{idx}').write_text(payload)
+    if 0 not in process_indices:
+      (metadata_dir / 'process_0').unlink()
+
+  @parameterized.parameters(False, True)
+  async def test_dispatcher_restore_prefetches_primary_host_metadata_once(
+      self, provide_global_shape: bool
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    compressed = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32), sharded
+    )
+    uncompressed = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32) + 100.0, sharded
+    )
+    rbg_key = jax.device_put(jax.random.key(7, impl='rbg'), replicated)
+    arrays = [compressed, uncompressed, rbg_key]
+    infos = [
+        _param_info(
+            'compressed',
+            self.directory,
+            compression_spec=types.ZstdCompression(level=3),
+        ),
+        _param_info(
+            'uncompressed',
+            self.directory,
+            compression_spec=types.NoCompression(),
+        ),
+        _param_info('rng', self.directory),
+    ]
+    store = array_metadata_store_lib.Store()
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=store)
+    for save_future in await save_handler.serialize(arrays, infos):
+      save_future.result()
+    self._replicate_array_metadata(range(8))
+
+    dispatcher = _OutputRecordingLocalDispatcher()
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=store,
+        dispatcher=dispatcher,
+        dispatcher_restore_concurrent_bytes=1,
+    )
+    other_impl = 'unsafe_rbg' if provide_global_shape else 'threefry2x32'
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=sharded,
+            global_shape=compressed.shape if provide_global_shape else None,
+            dtype=compressed.dtype,
+        ),
+        ArrayRestoreArgs(
+            sharding=sharded,
+            global_shape=uncompressed.shape if provide_global_shape else None,
+            dtype=uncompressed.dtype,
+        ),
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape if provide_global_shape else None,
+            dtype=jax.random.key(0, impl=other_impl).dtype,
+        ),
+    ]
+
+    compression_tags: list[tuple[str | None, str | None]] = []
+
+    def _capture_scalar(name: str, value: Any, *_args: Any, **kwargs: Any):
+      del value
+      if name == '/jax/orbax/read/worker/io/raw/gbytes':
+        compression_tags.append((
+            kwargs.get('compression_algorithm'),
+            kwargs.get('compression_level'),
+        ))
+
+    with (
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            array_metadata_store_lib.async_path,
+            'read_text',
+            wraps=array_metadata_store_lib.async_path.read_text,
+        ) as spy_read_text,
+        mock.patch.object(
+            array_metadata_store_lib.async_path,
+            'glob',
+            wraps=array_metadata_store_lib.async_path.glob,
+        ) as spy_glob,
+        mock.patch.object(
+            jax.monitoring, 'record_scalar', side_effect=_capture_scalar
+        ),
+    ):
+      restored = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, arrays, list(restored))
+    self.assertEqual(restored[2].dtype, rbg_key.dtype)
+    spy_read.assert_awaited_once_with(
+        checkpoint_dir=self.directory,
+        process_index=0,
+    )
+    self.assertEqual(
+        [
+            c.args[0]
+            for c in spy_read_text.call_args_list
+            if c.args[0].parent == self.directory / 'array_metadatas'
+        ],
+        [self.directory / 'array_metadatas' / 'process_0'],
+    )
+    spy_glob.assert_not_awaited()
+    calls = dispatcher.calls_to('_sync_deserialize_arrays')
+    self.assertLen(calls, 3)
+    for call, info in zip(calls, infos, strict=True):
+      self.assertIsNone(call.func_kwargs['array_metadata_store'])
+      self.assertEqual(
+          [m.param_name for m in call.func_kwargs['array_metadatas']],
+          [info.name],
+      )
+    self.assertEqual(calls[2].result_specs[0].dtype, rbg_key.dtype)
+    self.assertEqual(calls[2].result_specs[0].shape, rbg_key.shape)
+    self.assertEqual(compression_tags[:2], [('zstd', '3'), ('none', 'None')])
+
+  @parameterized.parameters(2, None)
+  async def test_dispatcher_restore_uses_configured_primary_host(
+      self, primary_host: int | None
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rbg_key = jax.device_put(jax.random.key(11, impl='rbg'), replicated)
+    infos = [_param_info('rng', self.directory)]
+    save_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=array_metadata_store_lib.Store()
+    )
+    for save_future in await save_handler.serialize([rbg_key], infos):
+      save_future.result()
+    self._replicate_array_metadata([1, 2, 5])
+
+    store = array_metadata_store_lib.Store(primary_host=primary_host)
+    dispatcher = _OutputRecordingLocalDispatcher()
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=store,
+        dispatcher=dispatcher,
+        primary_host=primary_host,
+    )
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape,
+            dtype=jax.random.key(0, impl='unsafe_rbg').dtype,
+        )
+    ]
+    with (
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            array_metadata_store_lib.async_path,
+            'read_text',
+            wraps=array_metadata_store_lib.async_path.read_text,
+        ) as spy_read_text,
+        mock.patch.object(
+            array_metadata_store_lib.async_path,
+            'glob',
+            wraps=array_metadata_store_lib.async_path.glob,
+        ) as spy_glob,
+    ):
+      [restored] = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, rbg_key, restored)
+    self.assertEqual(restored.dtype, rbg_key.dtype)
+    spy_read.assert_awaited_once_with(
+        checkpoint_dir=self.directory,
+        process_index=primary_host,
+    )
+    read_metadata_paths = [
+        c.args[0]
+        for c in spy_read_text.call_args_list
+        if c.args[0].parent == self.directory / 'array_metadatas'
+    ]
+    if primary_host is not None:
+      self.assertEqual(
+          read_metadata_paths,
+          [self.directory / 'array_metadatas' / f'process_{primary_host}'],
+      )
+      spy_glob.assert_not_awaited()
+    else:
+      self.assertCountEqual(
+          read_metadata_paths,
+          [
+              self.directory / 'array_metadatas' / f'process_{idx}'
+              for idx in (1, 2, 5)
+          ],
+      )
+      spy_glob.assert_awaited_once()
+    [call] = dispatcher.calls_to('_sync_deserialize_arrays')
+    self.assertIsNone(call.func_kwargs['array_metadata_store'])
+    self.assertEqual(
+        [m.param_name for m in call.func_kwargs['array_metadatas']],
+        ['rng'],
+    )
+
+  @parameterized.parameters(False, True)
+  async def test_dispatcher_restore_when_primary_host_metadata_missing(
+      self, provide_global_shape: bool
+  ):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    arr = jax.device_put(np.arange(_ARRAY_SIZE, dtype=np.float32), sharded)
+    rbg_key = jax.device_put(jax.random.key(23, impl='rbg'), replicated)
+    infos = [
+        _param_info(
+            'arr',
+            self.directory,
+            compression_spec=types.ZstdCompression(level=3),
+        ),
+        _param_info('rng', self.directory),
+    ]
+    store = array_metadata_store_lib.Store(primary_host=0)
+    save_handler = jax_array_handlers.ArrayHandler(array_metadata_store=store)
+    for save_future in await save_handler.serialize([arr, rbg_key], infos):
+      save_future.result()
+    self._replicate_array_metadata([2, 5])
+
+    dispatcher = _OutputRecordingLocalDispatcher()
+    restore_handler = jax_array_handlers.ArrayHandler(
+        array_metadata_store=store,
+        dispatcher=dispatcher,
+        primary_host=0,
+    )
+    restore_args = [
+        ArrayRestoreArgs(
+            sharding=sharded,
+            global_shape=arr.shape if provide_global_shape else None,
+            dtype=arr.dtype if provide_global_shape else None,
+        ),
+        ArrayRestoreArgs(
+            sharding=replicated,
+            global_shape=rbg_key.shape if provide_global_shape else None,
+            dtype=(
+                jax.random.key(0, impl='unsafe_rbg').dtype
+                if provide_global_shape
+                else None
+            ),
+        ),
+    ]
+    compression_tags: list[tuple[str | None, str | None]] = []
+
+    def _capture_scalar(name: str, value: Any, *_args: Any, **kwargs: Any):
+      del value
+      if name == '/jax/orbax/read/worker/io/raw/gbytes':
+        compression_tags.append((
+            kwargs.get('compression_algorithm'),
+            kwargs.get('compression_level'),
+        ))
+
+    with (
+        mock.patch.object(store, 'read', wraps=store.read) as spy_read,
+        mock.patch.object(
+            array_metadata_store_lib.async_path,
+            'glob',
+            wraps=array_metadata_store_lib.async_path.glob,
+        ) as spy_glob,
+        mock.patch.object(
+            jax.monitoring, 'record_scalar', side_effect=_capture_scalar
+        ),
+    ):
+      restored = await restore_handler.deserialize(infos, restore_args)
+
+    test_utils.assert_tree_equal(self, [arr, rbg_key], list(restored))
+    self.assertEqual(restored[1].dtype, rbg_key.dtype)
+    self.assertEqual(
+        spy_read.await_args_list,
+        [
+            mock.call(checkpoint_dir=self.directory, process_index=0),
+            mock.call(checkpoint_dir=self.directory),
+        ],
+    )
+    spy_glob.assert_awaited_once()
+    [call] = dispatcher.calls_to('_sync_deserialize_arrays')
+    self.assertIsNone(call.func_kwargs['array_metadata_store'])
+    self.assertEqual(
+        [m.param_name for m in call.func_kwargs['array_metadatas']],
+        ['arr', 'rng'],
+    )
+    self.assertEqual(call.result_specs[1].dtype, rbg_key.dtype)
+    self.assertEqual(call.result_specs[1].shape, rbg_key.shape)
+    # One compressed (`arr`) and one uncompressed (`rng`) array in the batch;
+    # without prefetched metadata this would default to `('none', 'None')`.
+    self.assertEqual(compression_tags[0], ('mixed', 'mixed'))
+
+
 if __name__ == '__main__':
   absltest.main()
