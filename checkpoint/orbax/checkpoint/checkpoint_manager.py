@@ -20,7 +20,6 @@ from orbax.checkpoint.v0 import checkpoint_manager as _mod
 from orbax.checkpoint.v0.checkpoint_manager import *
 from orbax.checkpoint.v0.checkpoint_manager import _INIT_TIME
 from orbax.checkpoint.v0.checkpoint_manager import _metrics_file_exists
-from orbax.checkpoint.v0.checkpoint_manager import _FinalizeThread
 from orbax.checkpoint.v0.checkpoint_manager import _ShouldSaveFnPolicy
 from orbax.checkpoint.v0.checkpoint_manager import _get_default_save_decision_policy
 from orbax.checkpoint.v0.checkpoint_manager import _get_default_preservation_policy

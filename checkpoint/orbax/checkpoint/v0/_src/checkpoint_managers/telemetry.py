@@ -19,6 +19,8 @@ record the same metrics, with the same names and tags.
 """
 
 import datetime
+import threading
+import time
 
 from absl import logging
 import jax
@@ -174,4 +176,63 @@ def record_blocking_save_waits(
   jax.monitoring.record_event_duration_secs(
       '/jax/orbax/write/blocking_wait_prev_duration_secs',
       wait_prev_duration_secs,
+  )
+
+
+def record_wait_duration(start_time: float, *, manual: bool) -> float:
+  """Records the time spent waiting for a finalization since `start_time`.
+
+  Only waits on the main thread are recorded, as
+  `/jax/checkpoint/write/wait_for_prev_duration_secs`, and also as
+  `/jax/orbax/write/manual_wait_until_finished_duration_secs` if `manual`.
+
+  Args:
+    start_time: When the wait started.
+    manual: Whether the user asked to wait, as opposed to the automatic wait at
+      the start of a save or when closing.
+
+  Returns:
+    The recorded duration, or 0 if nothing was recorded.
+  """
+  duration = time.time() - start_time
+  if duration <= 0 or threading.current_thread() is not threading.main_thread():
+    return 0.0
+  jax.monitoring.record_event_duration_secs(
+      '/jax/checkpoint/write/wait_for_prev_duration_secs',
+      duration,
+  )
+  if manual:
+    jax.monitoring.record_event_duration_secs(
+        '/jax/orbax/write/manual_wait_until_finished_duration_secs',
+        duration,
+    )
+  return duration
+
+
+def record_get_old_steps(
+    step_stats: step_statistics.SaveStepStatistics,
+    *,
+    start_time: float,
+    examined_count: int,
+) -> None:
+  """Records telemetry for evaluating which old checkpoints to remove.
+
+  Sets `get_old_steps_start_time` and `get_old_steps_duration_secs` on
+  `step_stats`, and records `/jax/checkpoint/write/old_steps_examined_count`
+  and `/jax/checkpoint/write/get_old_steps_duration_secs`.
+
+  Args:
+    step_stats: The statistics of this save.
+    start_time: When preservation evaluation started (from `time.time()`).
+    examined_count: Number of checkpoints passed to the preservation policy.
+  """
+  step_stats.get_old_steps_start_time = start_time
+  step_stats.get_old_steps_duration_secs = time.time() - start_time
+  jax.monitoring.record_scalar(
+      '/jax/checkpoint/write/old_steps_examined_count',
+      examined_count,
+  )
+  jax.monitoring.record_event_duration_secs(
+      '/jax/checkpoint/write/get_old_steps_duration_secs',
+      step_stats.get_old_steps_duration_secs,
   )
