@@ -390,6 +390,13 @@ class PreservationPolicyTest(parameterized.TestCase):
           self.get_preserved_checkpoints(checkpoints, policy),
       )
 
+  def test_get_steps_to_remove(self):
+    checkpoints = self.get_checkpoints([0, 1, 2, 3])
+    steps = preservation_policy_lib.get_steps_to_remove(
+        preservation_policy_lib.LatestN(1), checkpoints
+    )
+    self.assertEqual(steps, [0, 1, 2])
+
 
 if __name__ == '__main__':
   absltest.main()
