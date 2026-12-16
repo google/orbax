@@ -52,6 +52,11 @@ Metadata
 .. autoclass:: PyTreeMetadata
 .. autoclass:: CheckpointMetadata
 
+Deletion
+~~~~~~~~
+.. autofunction:: delete
+.. autofunction:: delete_async
+
 Path Utilities
 ~~~~~~~~~~~~~~
 .. autofunction:: is_orbax_checkpoint
