@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
@@ -188,6 +190,54 @@ class BasePyTreeCheckpointHandlerCompressionTest(parameterized.TestCase):
         item, self.directory, compression_spec=override_spec
     )
     self.assertEqual(overridden['a'].compression_spec, override_spec)
+
+
+class BasePyTreeCheckpointHandlerArrayDevicesTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='without_array_metadata_store', has_store=False),
+      dict(testcase_name='with_array_metadata_store', has_store=True),
+  )
+  def test_save_collects_array_devices_only_with_metadata_store(
+      self, has_store: bool
+  ):
+    store = (
+        base_pytree_checkpoint_handler.array_metadata_store_lib.Store()
+        if has_store
+        else None
+    )
+    with (
+        mock.patch.object(
+            base_pytree_checkpoint_handler,
+            '_resolve_array_dispatcher',
+            return_value=object(),
+        ),
+        mock.patch.object(
+            base_pytree_checkpoint_handler.array_metadata_store_lib,
+            'resolve_array_metadata_store',
+            return_value=store,
+        ),
+    ):
+      handler = BasePyTreeCheckpointHandler(use_ocdbt=False)
+    self.addCleanup(handler.close)
+    item = {'a': np.arange(4, dtype=np.float32)}
+
+    with mock.patch.object(
+        base_pytree_checkpoint_handler,
+        '_array_devices',
+        wraps=base_pytree_checkpoint_handler._array_devices,
+    ) as mock_array_devices:
+      handler.save(self.directory, args=BasePyTreeSaveArgs(item))
+
+    if has_store:
+      mock_array_devices.assert_called_once_with(item)
+    else:
+      mock_array_devices.assert_not_called()
 
 
 if __name__ == '__main__':

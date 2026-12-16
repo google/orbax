@@ -43,19 +43,22 @@ def _get_dummy_input_array_from_result_specs(
     result_specs: PyTree,
 ) -> jax.Array:
   """Returns a dummy array with replicated sharding on a mesh found in specs."""
-  device_lists = set()
-  devices = set()
+  meshes: set[jax.sharding.Mesh | jax.sharding.AbstractMesh] = set()
+  shardings: set[jax.sharding.Sharding] = set()
 
   def _collect(x):
     if hasattr(x, 'sharding') and x.sharding is not None:
-      devices.update(x.sharding.device_set)
       if isinstance(x.sharding, jax.sharding.NamedSharding):
-        device_lists.add(tuple(x.sharding.mesh.devices.flatten()))
+        meshes.add(x.sharding.mesh)
+      else:
+        shardings.add(x.sharding)
 
   jax.tree.map(_collect, result_specs)
 
+  device_lists = {tuple(m.devices.flatten()) for m in meshes}
   if not device_lists:
     logging.warning('No mesh found in result_specs, using sorted device set.')
+    devices = set().union(*(s.device_set for s in shardings))
     if not devices:
       devices = set(jax.devices())
     device_list = sorted(list(devices), key=lambda d: d.id)

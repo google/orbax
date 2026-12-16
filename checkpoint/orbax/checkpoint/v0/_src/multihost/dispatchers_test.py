@@ -88,6 +88,140 @@ class DispatchersTest(parameterized.TestCase):
     self.assertCountEqual(list(dummy.devices()), [devices[0]])
     self.assertIn('No mesh found in result_specs', cm.output[0])
 
+  def test_get_dummy_input_array_from_result_specs_deduplicates_meshes(self):
+    devices = jax.devices()
+    mesh = jax.sharding.Mesh(np.array(devices), ('d',))
+    sharded = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('d'))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    single = jax.sharding.SingleDeviceSharding(devices[0])
+    result_specs = [
+        jax.ShapeDtypeStruct((len(devices),), jnp.float32, sharding=sharded),
+        jax.ShapeDtypeStruct((), jnp.float32, sharding=replicated),
+        jax.ShapeDtypeStruct((), jnp.float32, sharding=replicated),
+        jax.ShapeDtypeStruct((), jnp.float32, sharding=single),
+    ]
+
+    with (
+        mock.patch.object(
+            jax.sharding.Mesh,
+            'devices',
+            new_callable=mock.PropertyMock,
+            create=True,
+            return_value=np.array(devices),
+        ) as mock_mesh_devices,
+        mock.patch.object(
+            jax.sharding.NamedSharding,
+            'device_set',
+            new_callable=mock.PropertyMock,
+        ) as mock_named_device_set,
+        mock.patch.object(
+            jax.sharding.SingleDeviceSharding,
+            'device_set',
+            new_callable=mock.PropertyMock,
+        ) as mock_single_device_set,
+        mock.patch.object(
+            dispatchers,
+            'get_dummy_input_array',
+            autospec=True,
+            return_value=mock.sentinel.dummy,
+        ) as mock_get_dummy,
+    ):
+      dummy = dispatchers._get_dummy_input_array_from_result_specs(result_specs)
+
+    self.assertIs(dummy, mock.sentinel.dummy)
+    mock_mesh_devices.assert_called_once_with()
+    mock_named_device_set.assert_not_called()
+    mock_single_device_set.assert_not_called()
+    mock_get_dummy.assert_called_once_with(tuple(devices))
+
+  def test_get_dummy_input_array_from_result_specs_no_mesh_deduplicates(self):
+    device = jax.devices()[0]
+    sharding = jax.sharding.SingleDeviceSharding(device)
+    result_specs = [
+        jax.ShapeDtypeStruct((), jnp.float32, sharding=sharding),
+        jax.ShapeDtypeStruct(
+            (), jnp.float32, sharding=jax.sharding.SingleDeviceSharding(device)
+        ),
+    ]
+
+    with (
+        self.assertLogs(level='WARNING') as cm,
+        mock.patch.object(
+            jax.sharding.SingleDeviceSharding,
+            'device_set',
+            new_callable=mock.PropertyMock,
+            return_value={device},
+        ) as mock_device_set,
+        mock.patch.object(
+            dispatchers,
+            'get_dummy_input_array',
+            autospec=True,
+            return_value=mock.sentinel.dummy,
+        ) as mock_get_dummy,
+    ):
+      dummy = dispatchers._get_dummy_input_array_from_result_specs(result_specs)
+
+    self.assertIs(dummy, mock.sentinel.dummy)
+    mock_device_set.assert_called_once_with()
+    mock_get_dummy.assert_called_once_with([device])
+    self.assertIn('No mesh found in result_specs', cm.output[0])
+
+  def test_get_dummy_input_array_from_result_specs_no_shardings(self):
+    result_specs = [jax.ShapeDtypeStruct((), jnp.float32), 1]
+
+    with self.assertLogs(level='WARNING') as cm:
+      dummy = dispatchers._get_dummy_input_array_from_result_specs(result_specs)
+
+    self.assertCountEqual(list(dummy.devices()), jax.devices())
+    self.assertIn('No mesh found in result_specs', cm.output[0])
+
+  def test_get_dummy_input_array_from_result_specs_same_device_order(self):
+    devices = jax.devices()
+    mesh_a = jax.sharding.Mesh(np.array(devices), ('x',))
+    mesh_b = jax.sharding.Mesh(
+        np.array(devices).reshape(1, len(devices)), ('x', 'y')
+    )
+    self.assertNotEqual(mesh_a, mesh_b)
+    result_specs = [
+        jax.ShapeDtypeStruct(
+            (),
+            jnp.float32,
+            sharding=jax.sharding.NamedSharding(
+                mesh_a, jax.sharding.PartitionSpec()
+            ),
+        ),
+        jax.ShapeDtypeStruct(
+            (),
+            jnp.float32,
+            sharding=jax.sharding.NamedSharding(
+                mesh_b, jax.sharding.PartitionSpec()
+            ),
+        ),
+    ]
+
+    dummy = dispatchers._get_dummy_input_array_from_result_specs(result_specs)
+
+    self.assertCountEqual(list(dummy.devices()), devices)
+
+  def test_get_dummy_input_array_from_result_specs_multiple_meshes(self):
+    dev0 = mock.Mock(id=0)
+    dev1 = mock.Mock(id=1)
+    mesh_a = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    mesh_a.devices = np.array([dev0, dev1], dtype=object)
+    mesh_b = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    mesh_b.devices = np.array([dev1, dev0], dtype=object)
+    sharding_a = mock.create_autospec(jax.sharding.NamedSharding, instance=True)
+    sharding_a.mesh = mesh_a
+    sharding_b = mock.create_autospec(jax.sharding.NamedSharding, instance=True)
+    sharding_b.mesh = mesh_b
+    result_specs = [
+        mock.Mock(sharding=sharding_a),
+        mock.Mock(sharding=sharding_b),
+    ]
+
+    with self.assertRaisesRegex(ValueError, 'Multiple meshes found'):
+      dispatchers._get_dummy_input_array_from_result_specs(result_specs)
+
 
 class ColocatedPythonDispatcherTest(parameterized.TestCase):
 
