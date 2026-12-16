@@ -37,10 +37,12 @@ _STATUS = monitoring.OperationStatus
 _STORAGE = _LogProto.StorageType
 _LOCALITY = _LogProto.StorageLocality
 _SAVE = monitoring.OperationType.OPERATION_TYPE_SAVE
+_PARTIAL_SAVE = monitoring.OperationType.OPERATION_TYPE_PARTIAL_SAVE
 _LOAD = monitoring.OperationType.OPERATION_TYPE_LOAD
 _BEGIN = monitoring.OperationEvent.BEGIN
 _END = monitoring.OperationEvent.END
-_SPAN = "/jax/orbax/write/background_ts_duration_secs"  # Allowlisted duration.
+_SPAN = "/jax/orbax/write/background_ts_duration_secs"  # Allowlisted write.
+_READ_SPAN = "/jax/checkpoint/read/broadcast_duration_secs"  # Allowlisted read.
 
 
 def _raise_deep_os_error(depth: int = 7) -> None:
@@ -76,15 +78,15 @@ class OperationMetricRecorderTest(parameterized.TestCase):
     )
     self.enter_context(mock.patch.object(monitoring, "_recorders", []))
     monitoring.initialize(recorder)
-    jax_monitoring.record_event_duration_secs(_SPAN, 0.5)  # No open op.
+    jax_monitoring.record_event_duration_secs(_READ_SPAN, 0.5)  # No open op.
     monitoring.record_operation(
         _BEGIN, "op-lc", _LOAD, 100.0, step=10, directory="/tmp/ckpt"
     )
     jax_monitoring.record_event("/jax/orbax/write/start")
     jax_monitoring.record_scalar("/jax/orbax/write/gbytes", 1.0)
-    jax_monitoring.record_event_duration_secs(_SPAN, 1.0)
+    jax_monitoring.record_event_duration_secs(_READ_SPAN, 1.0)
     # Ignored: negative duration, and a duration that is not allowlisted.
-    recorder.record_duration(_SPAN, -1.0)
+    recorder.record_duration(_READ_SPAN, -1.0)
     recorder.record_duration("/jax/orbax/write/blocking_d2h_duration_secs", 1.0)
     monitoring.record_operation(_END, "op-lc", _LOAD, 105.0)
 
@@ -112,7 +114,7 @@ class OperationMetricRecorderTest(parameterized.TestCase):
     span = record.spans[0]
     self.assertEqual(
         (span.name, span.thread_id, span.status),
-        (_SPAN, threading.get_native_id(), _STATUS.STATUS_SUCCESS),
+        (_READ_SPAN, threading.get_native_id(), _STATUS.STATUS_SUCCESS),
     )
     self.assertEqual(
         span.end_time.ToNanoseconds() - span.start_time.ToNanoseconds(),
@@ -257,6 +259,47 @@ class OperationMetricRecorderTest(parameterized.TestCase):
     self.recorder.record_operation(_END, "op-2", _SAVE, 103.0)
     self.assertEqual([len(r.spans) for r in self.records], [1, 1024])
     self.assertEqual(self.records[1].step, 1)  # Duplicate BEGIN was ignored.
+
+  @parameterized.named_parameters(
+      dict(testcase_name="write_on_load", op_type=_LOAD, metric_name=_SPAN),
+      dict(testcase_name="read_on_save", op_type=_SAVE, metric_name=_READ_SPAN),
+      dict(
+          testcase_name="read_on_partial_save",
+          op_type=_PARTIAL_SAVE,
+          metric_name=_READ_SPAN,
+      ),
+  )
+  def test_duration_span_ignored_for_mismatched_operation_type(
+      self, op_type, metric_name
+  ):
+    self.recorder.record_operation(_BEGIN, "op-mismatch", op_type, 10.0)
+    # Ignored both via sole-open-op fallback and explicit operation_id.
+    self.recorder.record_duration(metric_name, 0.5)
+    self.recorder.record_duration(metric_name, 0.5, operation_id="op-mismatch")
+    self.recorder.record_operation(_END, "op-mismatch", op_type, 12.0)
+
+    self.assertLen(self.records, 1)
+    self.assertEmpty(self.records[0].spans)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="write_on_save", op_type=_SAVE, metric_name=_SPAN),
+      dict(
+          testcase_name="write_on_partial_save",
+          op_type=_PARTIAL_SAVE,
+          metric_name=_SPAN,
+      ),
+      dict(testcase_name="read_on_load", op_type=_LOAD, metric_name=_READ_SPAN),
+  )
+  def test_duration_span_attaches_to_matching_operation_type(
+      self, op_type, metric_name
+  ):
+    self.recorder.record_operation(_BEGIN, "op-match", op_type, 10.0)
+    self.recorder.record_duration(metric_name, 0.5)
+    self.recorder.record_duration(metric_name, 0.25, operation_id="op-match")
+    self.recorder.record_operation(_END, "op-match", op_type, 12.0)
+
+    self.assertLen(self.records, 1)
+    self.assertEqual([s.name for s in self.records[0].spans], [metric_name] * 2)
 
   def test_missing_or_failing_sink_is_tolerated(self):
     def _bad_sink(unused_proto: _LogProto) -> None:

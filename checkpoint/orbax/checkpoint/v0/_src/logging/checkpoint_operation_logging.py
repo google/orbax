@@ -33,27 +33,42 @@ _MAX_BACKTRACE_FRAMES = 5
 _MAX_SPANS = 1024  # Keeps serialized log record < 1 MiB.
 _NS_PER_SEC = 1_000_000_000
 _T = TypeVar("_T")
+_LogProto = checkpoint_operation_pb2.CheckpointOperation
+_SAVE_OPERATION_TYPES = frozenset({
+    _LogProto.OperationType.OPERATION_TYPE_SAVE,
+    _LogProto.OperationType.OPERATION_TYPE_PARTIAL_SAVE,
+})
+_LOAD_OPERATION_TYPES = frozenset({
+    _LogProto.OperationType.OPERATION_TYPE_LOAD,
+})
 # Verified real-time duration metrics emitted immediately at phase end, where
 # [now - duration, now] accurately reflects the span window. Excludes deferred,
-# summed, inter-checkpoint, and duplicate alias metrics.
+# summed, inter-checkpoint, and duplicate alias metrics. Each metric maps to
+# the OperationTypes it is allowed to attach to, preventing write spans from
+# attaching to LOAD ops and read spans from attaching to SAVE/PARTIAL_SAVE ops.
 # TODO(b/582858125): Add more spans (including cached metrics such as
 # blocking_tree_map and blocking_d2h once instrumented with explicit start/end).
-_ALLOWED_DURATION_SPANS = frozenset({
-    "/jax/orbax/write/blocking_prepare_destination_secs",
-    "/jax/orbax/write/blocking_directory_creation_secs",
-    "/jax/orbax/write/finalize_duration_secs",
-    "/jax/orbax/write/background_prepare_destination_secs",
-    "/jax/orbax/write/background_directory_creation_secs",
-    "/jax/orbax/write/background_ts_duration_secs",
-    "/jax/orbax/write/background_meta_write_secs",
-    "/jax/orbax/write/background_ocdbt_merge_secs",
-    "/jax/orbax/write/background_item_finalize_secs",
-    "/jax/orbax/write/background_finalize_secs",
-    "/jax/orbax/write/background_duration_secs",
-    "/jax/checkpoint/read/primary_replica_deserialization_duration_secs",
-    "/jax/checkpoint/read/broadcast_duration_secs",
+_ALLOWED_DURATION_SPANS = types.MappingProxyType({
+    "/jax/orbax/write/blocking_prepare_destination_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/blocking_directory_creation_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/finalize_duration_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/background_prepare_destination_secs": (
+        _SAVE_OPERATION_TYPES
+    ),
+    "/jax/orbax/write/background_directory_creation_secs": (
+        _SAVE_OPERATION_TYPES
+    ),
+    "/jax/orbax/write/background_ts_duration_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/background_meta_write_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/background_ocdbt_merge_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/background_item_finalize_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/background_finalize_secs": _SAVE_OPERATION_TYPES,
+    "/jax/orbax/write/background_duration_secs": _SAVE_OPERATION_TYPES,
+    "/jax/checkpoint/read/primary_replica_deserialization_duration_secs": (
+        _LOAD_OPERATION_TYPES
+    ),
+    "/jax/checkpoint/read/broadcast_duration_secs": _LOAD_OPERATION_TYPES,
 })
-_LogProto = checkpoint_operation_pb2.CheckpointOperation
 _PROTO_STORAGE_TYPES = types.MappingProxyType({
     "gcs": _LogProto.StorageType.STORAGE_TYPE_GCS,
     "other": _LogProto.StorageType.STORAGE_TYPE_OTHER,
@@ -217,7 +232,8 @@ class OperationMetricRecorder(monitoring.MetricRecorder):
       self, metric_name: str, duration: float | int, **kwargs: Any
   ) -> None:
     """Attaches an allowlisted duration metric as a span on an open op."""
-    if metric_name not in _ALLOWED_DURATION_SPANS or duration < 0:
+    allowed_op_types = _ALLOWED_DURATION_SPANS.get(metric_name)
+    if allowed_op_types is None or duration < 0:
       return
     now = time.time()
     start_time = now - float(duration)
@@ -230,7 +246,11 @@ class OperationMetricRecorder(monitoring.MetricRecorder):
           next(iter(self._operations)) if len(self._operations) == 1 else ""
       )
       op_proto = self._operations.get(op_id)
-      if op_proto is None or len(op_proto.spans) >= _MAX_SPANS:
+      if (
+          op_proto is None
+          or op_proto.operation_type not in allowed_op_types
+          or len(op_proto.spans) >= _MAX_SPANS
+      ):
         return
       span = op_proto.spans.add(
           name=metric_name,
