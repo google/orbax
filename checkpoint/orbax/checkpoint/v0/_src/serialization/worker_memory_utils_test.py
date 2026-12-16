@@ -372,7 +372,7 @@ class WorkerMemoryUtilsCachingTest(absltest.TestCase):
     )
     self.assertEqual(batches, [([0, 1], {0: 8 * _KIB, 1: 8 * _KIB})])
 
-  def test_vectorized_batching_matches_estimate_worker_memory_usage(self):
+  def test_vectorized_batching_with_non_contiguous_worker_ids(self):
     device_to_worker = {
         device.id: 10 if i < _DEVICES_PER_WORKER else 20
         for i, device in enumerate(jax.devices())
@@ -388,20 +388,24 @@ class WorkerMemoryUtilsCachingTest(absltest.TestCase):
         specs, [None] * len(specs), 13 * _KIB, device_to_worker
     )
 
-    self.assertEqual([indices for indices, _ in batches], [[0, 1, 2], [3]])
-    for indices, usage in batches:
-      expected = {10: 0, 20: 0}
-      for i in indices:
-        estimate = worker_memory_utils._estimate_worker_memory_usage(
-            specs[i],
-            replica_id=None,
-            device_to_worker_ids_map=device_to_worker,
-        )
-        for worker_id, num_bytes in estimate.items():
-          expected[worker_id] += num_bytes
-      self.assertEqual(usage, expected)
+    self.assertEqual(
+        batches,
+        [
+            ([0, 1, 2], {10: 12 * _KIB, 20: 12 * _KIB}),
+            ([3], {10: _KIB, 20: _KIB}),
+        ],
+    )
+    for _, usage in batches:
       for value in usage.values():
         self.assertIs(type(value), int)
+    self.assertEqual(
+        worker_memory_utils._estimate_worker_memory_usage(
+            specs[1],
+            replica_id=None,
+            device_to_worker_ids_map=device_to_worker,
+        ),
+        {10: 4 * _KIB, 20: 0},
+    )
 
   def test_batch_indices_filters_by_replica_id_and_rejects_specs(self):
     mesh = jax.sharding.Mesh(

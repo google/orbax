@@ -106,27 +106,8 @@ def _estimate_worker_memory_usage(
   Returns:
     A mapping from worker ID to estimated memory usage.
   """
-  worker_memory_usage = dict.fromkeys(device_to_worker_ids_map.values(), 0)
-  shard_memory_size = (
-      int(np.prod(arr.sharding.shard_shape(arr.shape))) * arr.dtype.itemsize
-  )
-  if replica_id is None:
-    devices = arr.sharding.device_set
-  else:
-    if not isinstance(arr, jax.Array):
-      raise ValueError(
-          'Filtering by `replica_id` requires a materialized `jax.Array`.'
-      )
-    devices = [
-        shard.device
-        for shard in arr.global_shards
-        if shard.replica_id == replica_id
-    ]
-  for device in devices:
-    worker_memory_usage[device_to_worker_ids_map[device.id]] += (
-        shard_memory_size
-    )
-  return worker_memory_usage
+  estimator = _WorkerMemoryEstimator(device_to_worker_ids_map)
+  return estimator.to_dict(estimator.estimate(arr, replica_id=replica_id))
 
 
 def _device_set_cache_key(sharding: jax.sharding.Sharding) -> object:
