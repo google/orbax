@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- #v1 Add opt-in striped host-pinned snapshotting (`fault_tolerance` and
+  `reuse_pinned_host_buffers`) to Pathways `Snapshotter`.
 - #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales
   stored with FP8 and FP4 weights.
 - `SerializationStatusCallback.key_priority` may now return `None` to abstain
