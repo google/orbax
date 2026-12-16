@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- #v1 Add peer-redundant striped mode (`fault_tolerance`, `storage_memory_kind`
+  supporting `"pinned_host"` and `"device"`, `max_in_flight`, `try_load`,
+  `cancel_pending`, and `estimate_memory`) to `v1.training.pathways.Snapshotter`
+  so slice-sharded state (such as ZeRO-1 optimizer state) recovers across up to
+  `k` slice losses, including bounded-memory chunked assembly on non-divisible
+  shrinks. Also raise `RuntimeError` in legacy `Snapshotter.load` when an
+  inactive replica loses part of a replica-partitioned array.
 - #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales
   stored with FP8 and FP4 weights.
 - `SerializationStatusCallback.key_priority` may now return `None` to abstain
