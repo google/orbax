@@ -14,13 +14,17 @@
 
 """Synchronization utilities for futures."""
 
+import collections
+from collections.abc import Callable, Iterator
+import contextlib
 import enum
 import itertools
 import threading
 import time
-from typing import Callable, Generic, TypeVar
+from typing import Generic, TypeVar
 from absl import logging
 from orbax.checkpoint.v0 import options as options_lib
+from orbax.checkpoint.v0._src.futures import signaling_client
 from orbax.checkpoint.v0._src.multihost import multihost
 
 _T = TypeVar("_T")
@@ -53,6 +57,9 @@ class OperationIdGenerator:
 
   _operation_id_counter = itertools.count()
   _operation_id = next(_operation_id_counter)
+  # Per barrier key, how many operation ids were shared through it.
+  _share_counters = collections.defaultdict(itertools.count)
+  _share_prefix = ""
 
   @classmethod
   def next_operation_id(cls) -> int:
@@ -64,6 +71,58 @@ class OperationIdGenerator:
   def get_current_operation_id(cls) -> str:
     """Returns the current operation id."""
     return str(cls._operation_id)
+
+  @classmethod
+  def reset_share_counters(cls, prefix: str = "") -> None:
+    """Resets per-key share counters and sets the sync id prefix."""
+    cls._share_counters.clear()
+    cls._share_prefix = prefix
+
+  @classmethod
+  @contextlib.contextmanager
+  def share_operation_id(
+      cls,
+      key: str,
+      *,
+      is_source: bool,
+      skip_sync: bool,
+  ) -> Iterator[str]:
+    """Adopts the source host's `time.time_ns()` as the next operation id.
+
+    The caller waits at its barrier inside the `with` block. Source hosts write
+    their clock before that barrier and every host reads it after, so the read
+    never waits.
+
+    Args:
+      key: Key of the barrier that the caller waits at.
+      is_source: Whether this host publishes its clock, i.e. is a primary host.
+      skip_sync: Whether the caller will skip its barrier, e.g. sole host.
+
+    Returns:
+      A context manager yielding the sync id to name the caller's barrier with:
+      how often `key` was shared through (with any reset prefix), or the
+      operation id when nothing is shared.
+    """
+    cls.next_operation_id()
+    if skip_sync:
+      # Sole host in the operation, e.g. the Pathways controller.
+      cls._operation_id = time.time_ns()
+      yield cls.get_current_operation_id()
+    elif not multihost.is_jax_distributed_client_initialized():
+      # No key-value store to share through: keep the counter id.
+      yield cls.get_current_operation_id()
+    else:
+      client = signaling_client.get_signaling_client()
+      # Hosts sharing a barrier key share through it equally often, unlike the
+      # global counter, which also counts operations run by a subset of hosts.
+      sync_id = f"{cls._share_prefix}{next(cls._share_counters[key])}"
+      key = f"{key}/operation_id/{sync_id}"
+      if is_source:
+        client.key_value_set(key, str(time.time_ns()), allow_overwrite=True)
+      yield sync_id
+      cls._operation_id = int(
+          client.blocking_key_value_get(key, multihost.coordination_timeout())
+      )
 
 
 class MultihostSynchronizedValue(Generic[_T]):

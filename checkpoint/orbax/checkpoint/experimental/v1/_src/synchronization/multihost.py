@@ -64,6 +64,11 @@ def _unique_barrier_key(key: str) -> str:
   return key
 
 
+def resolve_barrier_key(key: str) -> str:
+  """Returns the effective barrier key, including any test-scoped suffix."""
+  return _unique_barrier_key(key)
+
+
 def unique_barrier_key(
     key: str,
     *,
