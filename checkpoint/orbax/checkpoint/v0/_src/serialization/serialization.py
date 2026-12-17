@@ -337,8 +337,8 @@ async def _read_array_index_and_device_put(
 
 def _get_device_to_index_map(
     global_shape: Shape, sharding: jax.sharding.Sharding
-) -> Mapping[jax.Device, Index]:
-  return sharding.devices_indices_map(global_shape)
+) -> Mapping[jax.Device, Index | None]:
+  return sharding.addressable_devices_indices_map(global_shape)
 
 
 async def _read_and_create_array(
@@ -357,10 +357,13 @@ async def _read_and_create_array(
       collections.defaultdict(list)
   )
   for d, idx in _get_device_to_index_map(global_shape, sharding).items():
-    if d in sharding._addressable_device_assignment:  # pylint: disable=protected-access
-      local_indices_devices_map[
-          np_utils.to_hashable_index(idx, shape=global_shape)
-      ].append(d)
+    # JAX's `Index | None` annotation is stale: values are copied directly from
+    # devices_indices_map (`Index`), so valid built-in shardings never return
+    # None (and to_hashable_index still raises TypeError under `python -O`).
+    assert idx is not None
+    local_indices_devices_map[
+        np_utils.to_hashable_index(idx, shape=global_shape)
+    ].append(d)
 
   read_array_coros = [
       _read_array_index_and_device_put(

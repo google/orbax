@@ -927,15 +927,18 @@ class SerializationTest(
     )
     test_utils.assert_array_equal(self, arr, restored[0])
 
-    orig_get_device_to_index_map = serialization._get_device_to_index_map
-
     def shuffled_get_device_to_index_map(global_shape, sharding):
-      device_to_index_map = orig_get_device_to_index_map(global_shape, sharding)
+      device_to_index_map = sharding.devices_indices_map(global_shape)
       processes = [d.process_index for d in device_to_index_map.keys()]
       assert processes == sorted(processes)
       devices = list(device_to_index_map.keys())
       devices.reverse()
-      return dict(zip(devices, device_to_index_map.values()))
+      addressable_devices = sharding.addressable_devices
+      return {
+          d: idx
+          for d, idx in zip(devices, device_to_index_map.values())
+          if d in addressable_devices
+      }
 
     with mock.patch.object(
         serialization,

@@ -18,6 +18,7 @@ import os
 import tracemalloc as tm
 from typing import Any
 import unittest
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -768,6 +769,36 @@ class CheckpointTest(parameterized.TestCase):
 
     self.assertArraysEqual(restored_arr, data)
     self.assertEqual(io_read_byte_size, data.nbytes)
+
+  def test_async_deserialize_uses_addressable_devices_indices_map(self):
+    data = np.arange(8, dtype=np.int32)
+    local_device = jax.local_devices()[0]
+    sharding = mock.Mock(spec=jax.sharding.Sharding, memory_kind=None)
+    sharding.shard_shape.return_value = (4,)
+    sharding.addressable_devices_indices_map.return_value = {
+        local_device: (slice(4, 8),)
+    }
+    # Fail with AttributeError if the protected attribute is read.
+    del sharding._addressable_device_assignment
+
+    with mock.patch.object(
+        jax, 'make_array_from_single_device_arrays', autospec=True
+    ) as mock_make_array:
+      restored, bytes_read = asyncio_utils.run_sync(
+          serialization.async_deserialize(sharding, ts.array(data).spec())
+      )
+
+    self.assertIs(restored, mock_make_array.return_value)
+    self.assertEqual(bytes_read, 4 * data.dtype.itemsize)
+    sharding.addressable_devices_indices_map.assert_called_once_with((8,))
+    sharding.devices_indices_map.assert_not_called()
+    mock_make_array.assert_called_once_with(
+        (8,), sharding, mock.ANY, dtype=None
+    )
+    call_shards = mock_make_array.call_args.args[2]
+    self.assertLen(call_shards, 1)
+    self.assertEqual(call_shards[0].device, local_device)
+    self.assertArraysEqual(np.asarray(call_shards[0]), data[4:])
 
 
 if __name__ == '__main__':
