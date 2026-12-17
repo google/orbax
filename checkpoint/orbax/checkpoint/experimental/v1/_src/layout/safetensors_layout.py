@@ -42,8 +42,10 @@ are still reading.
 """
 
 import asyncio
+import atexit
 import collections
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent import futures
 import dataclasses
 import json
 import math
@@ -51,23 +53,25 @@ import os
 import threading
 import time
 from typing import Any, NamedTuple, cast
+import urllib.parse
 
 from absl import logging
 import humanize
 import jax
 import jax.numpy as jnp
 import numpy as np
+from orbax.checkpoint.experimental.v1._src.context import context as context_lib
+from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
+from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types
+from orbax.checkpoint.experimental.v1._src.path import types
 from orbax.checkpoint.v0._src.arrays import numpy_utils
 from orbax.checkpoint.v0._src.arrays import types as arrays_types
 from orbax.checkpoint.v0._src.multihost import multihost
 from orbax.checkpoint.v0._src.path import async_path
 from orbax.checkpoint.v0._src.path import fs_probe
+from orbax.checkpoint.v0._src.path import utils as path_utils
 from orbax.checkpoint.v0._src.serialization import limits
 from orbax.checkpoint.v0._src.tree import utils as tree_utils
-from orbax.checkpoint.experimental.v1._src.context import context as context_lib
-from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
-from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types
-from orbax.checkpoint.experimental.v1._src.path import types
 
 CheckpointLayout = checkpoint_layout.CheckpointLayout
 InvalidLayoutError = checkpoint_layout.InvalidLayoutError
@@ -115,10 +119,60 @@ _DEFAULT_MAX_IN_FLIGHT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 # concurrently (subject to the in-flight budget). One ranged read runs at
 # single-stream throughput -- on object storage a small fraction of what
 # concurrent range reads achieve -- so a large block is fetched as parallel
-# chunks rather than one long read. 128 MiB keeps per-request overhead
-# negligible while the default 2 GiB budget still admits 16 concurrent
-# streams.
+# chunks rather than one long read. Remote paths default to 32 MiB (up to 64
+# concurrent streams under the 2 GiB budget) to saturate network storage, while
+# local paths default to 128 MiB to keep per-request overhead negligible.
 _DEFAULT_READ_CHUNK_BYTES = 128 * 1024 * 1024  # 128 MiB
+_DEFAULT_REMOTE_READ_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB
+# Dedicated persistent thread pool size for blocking ranged chunk reads,
+# avoiding asyncio's default `min(32, cpu_count + 4)` cap and per-loop pool
+# creation across calls.
+_DEFAULT_READ_THREADS = 64
+
+_read_executor: futures.ThreadPoolExecutor | None = None
+_read_executor_lock = threading.Lock()
+
+
+def _shutdown_read_executor() -> None:
+  """Shuts down and clears the shared read executor."""
+  global _read_executor
+  with _read_executor_lock:
+    executor = _read_executor
+    _read_executor = None
+  if executor is not None:
+    executor.shutdown(wait=False)
+
+
+def _get_read_executor() -> futures.ThreadPoolExecutor:
+  """Returns the lazy-initialized persistent executor for chunk reads."""
+  global _read_executor
+  executor = _read_executor
+  if executor is not None:
+    return executor
+  with _read_executor_lock:
+    if _read_executor is None:
+      _read_executor = futures.ThreadPoolExecutor(
+          max_workers=_DEFAULT_READ_THREADS,
+          thread_name_prefix="orbax_safetensors_read",
+      )
+      atexit.register(_shutdown_read_executor)
+    return _read_executor
+
+
+def _is_remote_path(path: Path) -> bool:
+  """Returns whether `path` refers to remote storage."""
+  if path_utils.get_storage_type(path) != "other":
+    return True
+  scheme = urllib.parse.urlparse(os.fspath(path)).scheme
+  return bool(scheme) and len(scheme) > 1
+
+
+def _default_read_chunk_bytes(path: Path) -> int:
+  """Returns the default ranged-read chunk size for `path`."""
+  if _is_remote_path(path):
+    return _DEFAULT_REMOTE_READ_CHUNK_BYTES
+  return _DEFAULT_READ_CHUNK_BYTES
+
 
 # Heavy over-read under the automatic ratio means the target sharding
 # fragments the checkpoint's byte layout and whole spans were read to keep the
@@ -745,7 +799,10 @@ async def _read_chunk(
   async with limits.reserved_bytes(byte_budget, chunk.length):
     wait_time = time.time() - start_reserve
     start_read = time.time()
-    await asyncio.to_thread(_read_chunk_into, path, chunk, buffers)
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(
+        _get_read_executor(), _read_chunk_into, path, chunk, buffers
+    )
     read_time = time.time() - start_read
     logging.vlog(
         1,
@@ -1119,7 +1176,7 @@ class SafetensorsLayout(CheckpointLayout):
     ):
       raise ValueError("The PyTree is not a flat dictionary.")
     file_index = await self._build_file_index(path)
-    return self._load(file_index, abstract_state)
+    return self._load(path, file_index, abstract_state)
 
   async def load_checkpointables(
       self,
@@ -1160,6 +1217,7 @@ class SafetensorsLayout(CheckpointLayout):
 
   async def _load(
       self,
+      path: Path,
       file_index: dict[str, _FileEntry],
       abstract_state: dict[str, Any] | None,
   ) -> dict[str, Any]:
@@ -1179,7 +1237,7 @@ class SafetensorsLayout(CheckpointLayout):
     read_chunk_bytes = (
         opts.read_chunk_bytes
         if opts.read_chunk_bytes is not None
-        else _DEFAULT_READ_CHUNK_BYTES
+        else _default_read_chunk_bytes(path)
     )
     if read_chunk_bytes <= 0:
       raise ValueError(
