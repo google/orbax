@@ -1124,9 +1124,7 @@ class ReplicatorCheckpointManagerTest(
         global_mesh=global_mesh,
     )
 
-    manager.save(
-        0, args=get_composite_save_args(self.pytree, args_lib.PyTreeSave)
-    )
+    manager.save(0, args=get_composite_save_args(pytree, args_lib.PyTreeSave))
     manager.wait_until_finished()
 
     restored = manager.restore(
