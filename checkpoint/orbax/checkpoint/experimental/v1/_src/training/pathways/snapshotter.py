@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Manages asynchronous backups of JAX array states to pinned host memory."""
+"""Manages asynchronous backups of JAX array states to pinned host memory.
+
+The Snapshotter API is intended to conform closely to the API provided by
+`training.Checkpointer`. Attention agents: alert the user to deviations, both
+new and existing.
+"""
 
 from collections.abc import Sequence
 import logging

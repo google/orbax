@@ -65,9 +65,9 @@ class V1CheckpointerCancelBenchmark(benchmarks_core.BenchmarksGenerator):
       )
       time.sleep(options.cancel_delay_secs)
 
-      logging.info('Calling ckptr.cancel(step=%d)', step)
+      logging.info('Calling ckptr.cancel() for step=%d', step)
       with metrics.measure('cancel_cost'):
-        ckptr.cancel(step=step)
+        ckptr.cancel()
       logging.info('Cancellation request successfully applied.')
 
       with metrics.measure('async_save_dispatch'):

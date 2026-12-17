@@ -762,23 +762,11 @@ class Checkpointer(epy.ContextManager):
       )
       return _AsyncSaveResponse(self._manager)
 
-  def cancel(self, step: int | CheckpointMetadata | None = None):
-    """Cancels any ongoing background save processes and deletes saved files for the step."""
+  def cancel(self) -> None:
+    """Cancels any ongoing background save process and cleans up its state."""
     self._wait_for_deletion()
-    resolved_step = None
-    if step is not None:
-      try:
-        resolved_step = self._resolve_existing_checkpoint(step).step
-      except errors.StepNotFoundError:
-        if isinstance(step, int):
-          resolved_step = step
     logging.info('V1 Checkpointer.cancel() called.')
     self._manager.cancel()
-    if resolved_step is not None:
-      try:
-        self._manager.delete(resolved_step)
-      except FileNotFoundError:
-        pass
 
   def load(
       self,

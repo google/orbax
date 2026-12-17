@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- #v1 Remove the `step` argument from `training.Checkpointer.cancel()`; it
+  always cancels the single in-flight save and cleans up its state.
 - #v1 SafeTensors loads are faster. File headers are reused across loads of
   an unchanged file, read threads copy their own data, and each tensor goes to
   its devices as soon as its bytes have arrived.
