@@ -780,7 +780,8 @@ class SafetensorsOptions(_ActiveContextGuard):
       streams. The effective chunk never exceeds the in-flight budget
       (`MemoryOptions.read_concurrent_bytes`), which also caps concurrent
       requests at `budget / read_chunk_bytes` per host. `None` selects an
-      implementation default (currently 128 MiB).
+      implementation default (currently 32 MiB for remote paths, 128 MiB for
+      local paths).
   """
 
   max_over_read_ratio: float | None = None
