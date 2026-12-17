@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `CheckpointManager` no longer calls `reached_preemption()` from the async
+  finalize thread. That call could move JAX's preemption sync counter back to
+  an older step, so a process could miss the preemption save step.
+
 ### Added
 
 - #v1 `SafetensorsLayout` reads `F8_E8M0` tensors, such as the block scales

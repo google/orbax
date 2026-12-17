@@ -972,6 +972,10 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
     # TODO: b/359854428 - Move Finalize biz logic to a separate class/module.
     self._finalize_thread = threading_lib.OptionalRef[_FinalizeThread]()
+    # True while the current save is a preemption save. It is set after `save()`
+    # waits for the previous save to finish, so only one save is ever in flight
+    # and the flag always belongs to the current save.
+    self._saving_on_preemption_step = False
 
     self._checkpoint_deleter: deleter.CheckpointDeleter = (
         deleter.create_checkpoint_deleter(
@@ -1556,7 +1560,8 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         processes=self._multiprocessing_options.active_processes,
     )
     cm_start_sync_duration = time.time() - cm_start_sync_start_time
-    if self.reached_preemption(step):
+    is_preemption_save = self.reached_preemption(step)
+    if is_preemption_save:
       logging.info(
           '[process=%s] Saving checkpoint at step %d due to preemption.',
           process_index,
@@ -1580,6 +1585,10 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     if cancel_in_progress:
       self.cancel()
     self._wait_until_finished()
+    # The previous save has finished, so this flag now belongs to this save. If
+    # this save fails before its finalize starts, the flag may stay set, but
+    # nothing reads it until the next save sets it again after its own wait.
+    self._saving_on_preemption_step = is_preemption_save
     # Only the wait inside this call falls within the blocking save envelope.
     # `_wait_for_prev_save_duration` also accumulates `wait_until_finished()`
     # calls made outside of `save()` (e.g. before eval or restore), which are
@@ -2386,7 +2395,12 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       # This represents training time that would otherwise have been wasted.
       # If another checkpoint has not been previously saved, measures the time
       # since program start.
-      if self.reached_preemption(step):
+      # Read the flag instead of calling `reached_preemption()`. This runs on
+      # the finalize thread for an older step, and asking JAX about that step
+      # would move this process's preemption sync counter backwards. A later
+      # preemption notice could then pick a step this process has already
+      # passed.
+      if self._saving_on_preemption_step:
         assert not self._checkpoints.empty()
         telemetry.record_preemption_duration_saved(
             self._checkpoints[-1].time,
@@ -2426,6 +2440,8 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
           time.time() - remove_steps_start_time,
       )
     finally:
+      # Clear the flag on every path, including a cancelled or failed save.
+      self._saving_on_preemption_step = False
       logging.info(
           '[process=%s][thread=%s][step=%s] CheckpointManager Save Finalize is'
           ' syncing with other hosts...',
