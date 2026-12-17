@@ -19,11 +19,13 @@ limitations under the License.
 #include <map>
 #include <memory>
 
+#include "third_party/absl/container/flat_hash_set.h"
 #include "third_party/absl/status/status.h"
 #include "third_party/absl/status/statusor.h"
 #include "orbax/export/bfloat16_toolkit/converter_options.proto.h"
 #include "orbax/export/bfloat16_toolkit/converter_options_v2.proto.h"
 #include "orbax/export/bfloat16_toolkit/function_tree.h"
+#include "tensorflow/core/graph/graph.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/protobuf/meta_graph.proto.h"
 
@@ -60,6 +62,17 @@ absl::Status ApplyBfloat16OptimizationV2(
 // 
 absl::StatusOr<std::unique_ptr<FunctionInfo>> GetFunctionInfoFromGraphDef(
     GraphDef& graph_def);
+
+namespace internal {
+
+// Verifies that every converted DT_BFLOAT16 node in `bfloat16_func` (excluding
+// `preexisting_bfloat16_nodes`) has a valid kernel on its target execution
+// device. Returns FailedPreconditionError if any node fails validation.
+absl::Status ValidateConvertedBfloat16Kernels(
+    FunctionInfo* bfloat16_func,
+    const absl::flat_hash_set<const Node*>& preexisting_bfloat16_nodes = {});
+
+}  // namespace internal
 
 }  // namespace orbax
 }  // namespace tensorflow

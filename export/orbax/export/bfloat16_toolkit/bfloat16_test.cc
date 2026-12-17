@@ -31,6 +31,7 @@ limitations under the License.
 #include "third_party/absl/status/statusor.h"
 #include "third_party/absl/strings/match.h"
 #include "third_party/absl/strings/string_view.h"
+#include "orbax/export/bfloat16_toolkit/converter_options.proto.h"
 #include "orbax/export/bfloat16_toolkit/converter_options_v2.proto.h"
 #include "orbax/export/bfloat16_toolkit/function_tree.h"
 #include "orbax/export/bfloat16_toolkit/optim_utils.h"
@@ -70,9 +71,12 @@ namespace tensorflow::orbax {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::tensorflow::test::TensorEq;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::EndsWith;
+using ::testing::HasSubstr;
 using ::testing::Matcher;
 using ::testing::NotNull;
 using ::testing::Pair;
@@ -93,6 +97,10 @@ constexpr absl::string_view kTpuCallName = "tpu_call";
 constexpr absl::string_view kTpuFunction = "tpu_function";
 constexpr absl::string_view kDeviceOrdinalName = "device_ordinal";
 constexpr absl::string_view kAllScopeOptions = R"pb(scope: ALL)pb";
+constexpr absl::string_view kSkipSafetyChecksAllScopeOptions = R"pb(
+  scope: ALL
+  skip_safety_checks: true
+)pb";
 constexpr absl::string_view kPreserveSignatureAllScopeOptions = R"pb(
   scope: ALL
   preserve_signature: true
@@ -113,8 +121,10 @@ constexpr absl::string_view kInputName = "x";
 constexpr absl::string_view kOutputName = "y";
 constexpr absl::string_view kConditionName = "condition";
 constexpr absl::string_view kFloatInputArgDef = "x: float";
+constexpr absl::string_view kBfloat16InputArgDef = "x: bfloat16";
 constexpr absl::string_view kStringInputArgDef = "x: string";
 constexpr absl::string_view kFloatOutputRetDef = "y: float";
+constexpr absl::string_view kBfloat16OutputRetDef = "y: bfloat16";
 constexpr absl::string_view kVariableName = "weight_variable";
 constexpr absl::string_view kSharedInitName = "shared_init";
 constexpr absl::string_view kVariableArgDef = "weight_handle: resource";
@@ -129,6 +139,7 @@ constexpr absl::string_view kDstTypeAttr = "DstT";
 constexpr absl::string_view kDtypeAttr = "dtype";
 constexpr absl::string_view kShapeAttr = "shape";
 constexpr absl::string_view kOutTypeAttr = "out_type";
+constexpr absl::string_view kOutTypeListAttr = "OUT_TYPE";
 constexpr absl::string_view kTinAttr = "Tin";
 constexpr absl::string_view kToutAttr = "Tout";
 constexpr absl::string_view kFuncAttr = "f";
@@ -141,6 +152,7 @@ constexpr absl::string_view kIdentityOp = "Identity";
 constexpr absl::string_view kReadVariableOp = "ReadVariableOp";
 constexpr absl::string_view kAssignVariableOp = "AssignVariableOp";
 constexpr absl::string_view kBucketizeOp = "Bucketize";
+constexpr absl::string_view kDecodeCsvOp = "DecodeCSV";
 constexpr absl::string_view kTruncatedNormalOp = "TruncatedNormal";
 constexpr absl::string_view kAddV2Op = "AddV2";
 constexpr absl::string_view kMatMulOp = "MatMul";
@@ -150,10 +162,16 @@ constexpr absl::string_view kTestTpuFloatOnlyOp = "TestTpuFloatOnlyOp";
 constexpr absl::string_view kTestTpuBfloat16Op = "TestTpuBfloat16Op";
 constexpr absl::string_view kTestCpuFloatOnlyOp = "TestCpuFloatOnlyOp";
 constexpr absl::string_view kTestXlaCpuBfloat16Op = "TestXlaCpuBfloat16Op";
+constexpr absl::string_view kTestCustomFloatOnlyOp = "TestCustomFloatOnlyOp";
+constexpr absl::string_view kTestFixedFloatOutputOp = "TestFixedFloatOutputOp";
+constexpr absl::string_view kTestFixedFloatInputOp = "TestFixedFloatInputOp";
 constexpr absl::string_view kPostAddNodeName = "post_add";
 constexpr absl::string_view kPostAddOutputPort = "post_add:z:0";
 constexpr absl::string_view kDefaultValueNodeName = "default_value";
 constexpr absl::string_view kDefaultValueOutputPort = "default_value:output:0";
+constexpr absl::string_view kCpuFloatOnlyNodeName = "cpu_float_only";
+constexpr absl::string_view kDecodedNodeName = "decoded";
+constexpr absl::string_view kDecodedOutputPort = "decoded:output:0";
 
 template <typename T>
 FunctionDefHelper::Node MakeFunctionNode(
@@ -763,24 +781,22 @@ INSTANTIATE_TEST_SUITE_P(
 TEST(BFloat16Test,
      ApplyBfloat16OptimizationV2ProducesRunnableCpuGraphForFloatOnlyOps) {
   constexpr absl::string_view kStringToNumberOp = "StringToNumber";
-  constexpr absl::string_view kDecodeCsvOp = "DecodeCSV";
-  constexpr absl::string_view kOutTypesAttr = "OUT_TYPE";
   GraphDef graph_def;
   *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
       std::string(kInferFunction), {std::string(kStringInputArgDef)},
       {std::string(kFloatOutputRetDef)}, {},
       {MakeFunctionNode("parsed", kStringToNumberOp, {kInputName}, kOutTypeAttr,
                         DT_FLOAT),
-       MakeFunctionNode("cpu_float_only", kTestCpuFloatOnlyOp,
+       MakeFunctionNode(kCpuFloatOnlyNodeName, kTestCpuFloatOnlyOp,
                         {"parsed:output:0"}, kTypeAttr, DT_FLOAT),
        FunctionDefHelper::Const<float>(std::string(kDefaultValueNodeName),
                                        {0.0f}),
-       {{"decoded"},
+       {{std::string(kDecodedNodeName)},
         std::string(kDecodeCsvOp),
         {std::string(kInputName), std::string(kDefaultValueOutputPort)},
-        {{std::string(kOutTypesAttr), DataTypeSlice{DT_FLOAT}}}},
+        {{std::string(kOutTypeListAttr), DataTypeSlice{DT_FLOAT}}}},
        MakeFunctionNode("sum", kAddV2Op,
-                        {"cpu_float_only:y:0", "decoded:output:0"}, kTypeAttr,
+                        {"cpu_float_only:y:0", kDecodedOutputPort}, kTypeAttr,
                         DT_FLOAT)},
       {{std::string(kOutputName), "sum:z:0"}});
   AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_STRING, &graph_def);
@@ -799,7 +815,7 @@ TEST(BFloat16Test,
   ASSERT_THAT(infer_graph, NotNull());
   EXPECT_THAT(GetOpType(*infer_graph, kStringToNumberOp, kOutTypeAttr),
               IsOkAndHolds(DT_FLOAT));
-  EXPECT_THAT(GetOpTypeList(*infer_graph, kDecodeCsvOp, kOutTypesAttr),
+  EXPECT_THAT(GetOpTypeList(*infer_graph, kDecodeCsvOp, kOutTypeListAttr),
               IsOkAndHolds(ElementsAre(DT_FLOAT)));
   EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
 
@@ -1049,12 +1065,9 @@ TEST(BFloat16Test,
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
                        GetFunctionInfoFromGraphDef(graph_def));
   ASSERT_THAT(root, NotNull());
-  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(R"pb(
-                                          scope: ALL
-                                          skip_safety_checks: true
-                                        )pb"),
-                                        root.get(),
-                                        /*signature_def=*/nullptr));
+  ASSERT_OK(ApplyBfloat16OptimizationV2(
+      ParseTextProtoOrDie(kSkipSafetyChecksAllScopeOptions), root.get(),
+      /*signature_def=*/nullptr));
 
   ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
                        FindChildGraph(*root, kInferFunction));
@@ -1133,12 +1146,9 @@ TEST(BFloat16Test,
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
                        GetFunctionInfoFromGraphDef(graph_def));
   ASSERT_THAT(root, NotNull());
-  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(R"pb(
-                                          scope: ALL
-                                          skip_safety_checks: true
-                                        )pb"),
-                                        root.get(),
-                                        /*signature_def=*/nullptr));
+  ASSERT_OK(ApplyBfloat16OptimizationV2(
+      ParseTextProtoOrDie(kSkipSafetyChecksAllScopeOptions), root.get(),
+      /*signature_def=*/nullptr));
 
   ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
                        FindChildGraph(*root, kInferFunction));
@@ -1164,6 +1174,566 @@ TEST(BFloat16Test,
   ASSERT_OK(cast1->input_edge(0, &cast1_in));
   EXPECT_EQ(cast0_in->src_output(), 0);
   EXPECT_EQ(cast1_in->src_output(), 1);
+}
+
+REGISTER_OP("TestCustomFloatOnlyOp")
+    .Input("x: T")
+    .Output("y: T")
+    .Attr("T: {float, bfloat16}")
+    .SetShapeFn(shape_inference::UnchangedShape);
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2KeepsFloatHashTableOpsInFloatOnCpu) {
+  constexpr absl::string_view kHashTableV2Op = "HashTableV2";
+  constexpr absl::string_view kLookupTableImportV2Op = "LookupTableImportV2";
+  constexpr absl::string_view kLookupTableFindV2Op = "LookupTableFindV2";
+  constexpr absl::string_view kConstOp = "Const";
+  constexpr absl::string_view kValueAttr = "value";
+  constexpr absl::string_view kValueDtypeAttr = "value_dtype";
+  constexpr absl::string_view kTableNodeName = "float_table";
+  constexpr absl::string_view kTableKeysName = "table_keys";
+  constexpr absl::string_view kTableValuesName = "table_values";
+  constexpr absl::string_view kImportNodeName = "import_table";
+  constexpr absl::string_view kLookupOutputPort = "lookup:values:0";
+  constexpr absl::string_view kExistingKey = "a";
+
+  GraphDef graph_def;
+  NodeDef* table_node = graph_def.add_node();
+  table_node->set_name(std::string(kTableNodeName));
+  table_node->set_op(std::string(kHashTableV2Op));
+  AddNodeAttr("shared_name", "bfloat16_test_float_hash_table", table_node);
+  AddNodeAttr("key_dtype", DT_STRING, table_node);
+  AddNodeAttr(kValueDtypeAttr, DT_FLOAT, table_node);
+
+  Tensor keys_tensor(DT_STRING, TensorShape({2}));
+  keys_tensor.flat<tstring>()(0) = std::string(kExistingKey);
+  keys_tensor.flat<tstring>()(1) = "b";
+  AddNodeAttr(
+      kValueAttr, keys_tensor,
+      AddOp(kTableKeysName, kConstOp, {}, kDtypeAttr, DT_STRING, &graph_def));
+
+  Tensor values_tensor(DT_FLOAT, TensorShape({2}));
+  values_tensor.flat<float>()(0) = 10.0f;
+  values_tensor.flat<float>()(1) = 20.0f;
+  AddNodeAttr(
+      kValueAttr, values_tensor,
+      AddOp(kTableValuesName, kConstOp, {}, kDtypeAttr, DT_FLOAT, &graph_def));
+
+  AddNodeAttr(kToutAttr, DT_FLOAT,
+              AddOp(kImportNodeName, kLookupTableImportV2Op,
+                    {kTableNodeName, kTableKeysName, kTableValuesName},
+                    kTinAttr, DT_STRING, &graph_def));
+
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction),
+      {std::string(kStringInputArgDef), "table_handle: resource"},
+      {std::string(kFloatOutputRetDef)}, {},
+      {FunctionDefHelper::Const<float>(std::string(kDefaultValueNodeName),
+                                       {-1.0f}),
+       {{"lookup"},
+        std::string(kLookupTableFindV2Op),
+        {"table_handle", std::string(kInputName),
+         std::string(kDefaultValueOutputPort)},
+        {{std::string(kTinAttr), DT_STRING},
+         {std::string(kToutAttr), DT_FLOAT}}},
+       MakeFunctionNode(kPostAddNodeName, kAddV2Op,
+                        {kLookupOutputPort, kLookupOutputPort}, kTypeAttr,
+                        DT_FLOAT)},
+      {{std::string(kOutputName), std::string(kPostAddOutputPort)}});
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_STRING, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kInputName, kTableNodeName},
+          {DT_STRING, DT_RESOURCE}, {DT_FLOAT}, &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_THAT(root->get_graph(), NotNull());
+  EXPECT_THAT(GetOpType(*root->get_graph(), kHashTableV2Op, kValueDtypeAttr),
+              IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetOpType(*root->get_graph(), kLookupTableImportV2Op, kToutAttr),
+              IsOkAndHolds(DT_FLOAT));
+  ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
+                       FindChildGraph(*root, kInferFunction));
+  ASSERT_THAT(infer_graph, NotNull());
+  EXPECT_THAT(GetOpType(*infer_graph, kLookupTableFindV2Op, kToutAttr),
+              IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
+
+  FunctionDefLibrary updated_library;
+  ASSERT_OK(root->LazyUpdate(&updated_library));
+  ASSERT_OK(root->get_graph()->AddFunctionLibrary(updated_library));
+  GraphDef converted_graph_def;
+  root->get_graph()->ToGraphDef(&converted_graph_def);
+
+  std::unique_ptr<Session> session(NewSession(SessionOptions()));
+  ASSERT_THAT(session, NotNull());
+  ASSERT_OK(session->Create(converted_graph_def));
+  ASSERT_OK(session->Run({}, {}, {std::string(kImportNodeName)}, nullptr));
+
+  Tensor input(DT_STRING, TensorShape({2}));
+  input.flat<tstring>()(0) = std::string(kExistingKey);
+  input.flat<tstring>()(1) = "missing";
+  std::vector<Tensor> outputs;
+  ASSERT_OK(session->Run({{std::string(kInputName), input}},
+                         {std::string(kCallInferOutputPort)}, {}, &outputs));
+
+  Tensor expected(DT_BFLOAT16, TensorShape({2}));
+  expected.flat<bfloat16>()(0) = bfloat16(20.0f);
+  expected.flat<bfloat16>()(1) = bfloat16(-2.0f);
+  EXPECT_THAT(outputs, ElementsAre(TensorEq(expected)));
+  EXPECT_OK(session->Close());
+}
+
+TEST(BFloat16Test,
+     ValidateConvertedBfloat16KernelsFailsWhenBfloat16NodeLacksCpuKernel) {
+  constexpr absl::string_view kBrokenNodeName = "broken_bf16_op";
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction), {std::string(kBfloat16InputArgDef)},
+      {std::string(kBfloat16OutputRetDef)}, {},
+      {MakeFunctionNode(kBrokenNodeName, kTestCpuFloatOnlyOp, {kInputName},
+                        kTypeAttr, DT_BFLOAT16)},
+      {{std::string(kOutputName), "broken_bf16_op:y:0"}});
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_BFLOAT16, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kInputName}, {DT_BFLOAT16},
+          {DT_BFLOAT16}, &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  EXPECT_THAT(
+      internal::ValidateConvertedBfloat16Kernels(root.get()),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr(kBrokenNodeName), HasSubstr(kTestCpuFloatOnlyOp),
+                     HasSubstr(DEVICE_CPU),
+                     EndsWith("and would fail to load in serving"))));
+}
+
+TEST(BFloat16Test, ValidateConvertedBfloat16KernelsFailsWhenNodeDefInvalid) {
+  constexpr absl::string_view kDecodeCsvNodeName = "decode_csv";
+  constexpr absl::string_view kRecordsName = "records";
+
+  GraphDef graph_def;
+  AddOp(kRecordsName, kPlaceholderOp, {}, kDtypeAttr, DT_STRING, &graph_def);
+  AddOp(kDefaultValueNodeName, kPlaceholderOp, {}, kDtypeAttr, DT_FLOAT,
+        &graph_def);
+  NodeDef* decode_csv_def = graph_def.add_node();
+  decode_csv_def->set_name(std::string(kDecodeCsvNodeName));
+  decode_csv_def->set_op(std::string(kDecodeCsvOp));
+  decode_csv_def->add_input(std::string(kRecordsName));
+  decode_csv_def->add_input(std::string(kDefaultValueNodeName));
+  AddNodeAttr(kOutTypeListAttr, DataTypeSlice{DT_FLOAT}, decode_csv_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_THAT(root->get_graph(), NotNull());
+  Node* decode_csv_node = nullptr;
+  for (Node* node : root->get_graph()->nodes()) {
+    if (node->name() == kDecodeCsvNodeName) {
+      decode_csv_node = node;
+      break;
+    }
+  }
+  ASSERT_THAT(decode_csv_node, NotNull());
+  decode_csv_node->AddAttr(std::string(kOutTypeListAttr),
+                           DataTypeSlice{DT_BFLOAT16});
+
+  EXPECT_THAT(
+      internal::ValidateConvertedBfloat16Kernels(root.get()),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr(kDecodeCsvNodeName), HasSubstr(kDecodeCsvOp),
+                     HasSubstr(DEVICE_CPU), HasSubstr(kOutTypeListAttr))));
+}
+
+TEST(BFloat16Test,
+     ValidateConvertedBfloat16KernelsSkipsUnconvertedFloatCustomOp) {
+  GraphDef graph_def;
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_FLOAT, &graph_def);
+  AddOp("custom_float_op", kTestCustomFloatOnlyOp, {kInputName}, kTypeAttr,
+        DT_FLOAT, &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  EXPECT_OK(internal::ValidateConvertedBfloat16Kernels(root.get()));
+}
+
+TEST(BFloat16Test,
+     FuncFloatToBFloat16SkipsExportKernelValidationWhenAutoFilterlistDisabled) {
+  GraphDef graph_def;
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_FLOAT, &graph_def);
+  AddOp(kCpuFloatOnlyNodeName, kTestCpuFloatOnlyOp, {kInputName}, kTypeAttr,
+        DT_FLOAT, &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  EXPECT_OK(FuncFloatToBFloat16(root.get(), /*options=*/{},
+                                /*signature_def=*/nullptr,
+                                /*auto_generate_filterlist=*/false));
+  ASSERT_THAT(root->get_graph(), NotNull());
+  EXPECT_THAT(GetOpType(*root->get_graph(), kTestCpuFloatOnlyOp),
+              IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2SkipsPreexistingBfloat16CustomOpAtExportCheck) {
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction), {std::string(kBfloat16InputArgDef)},
+      {std::string(kBfloat16OutputRetDef)}, {},
+      {MakeFunctionNode("preexisting_custom_bf16", kTestCustomFloatOnlyOp,
+                        {kInputName}, kTypeAttr, DT_BFLOAT16)},
+      {{std::string(kOutputName), "preexisting_custom_bf16:y:0"}});
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_BFLOAT16, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kInputName}, {DT_BFLOAT16},
+          {DT_BFLOAT16}, &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  EXPECT_OK(ApplyBfloat16OptimizationV2(
+      ParseTextProtoOrDie(kSkipSafetyChecksAllScopeOptions), root.get(),
+      /*signature_def=*/nullptr));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2AllowsUnconvertedCustomFloatOpAtExportCheck) {
+  ASSERT_OK_AND_ASSIGN(OptimizedUnaryGraph result,
+                       OptimizeUnaryCallGraph(kTestCustomFloatOnlyOp,
+                                              UnaryCallTarget::kPlainCpu));
+  ASSERT_THAT(result.graph, NotNull());
+  EXPECT_THAT(GetOpType(*result.graph, kTestCustomFloatOnlyOp),
+              IsOkAndHolds(DT_FLOAT));
+  ASSERT_OK_AND_ASSIGN(const Node* post_add,
+                       FindNode(*result.graph, kPostAddNodeName));
+  ASSERT_THAT(post_add, NotNull());
+  EXPECT_THAT(GetAttrType(*post_add, kTypeAttr), IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2KeepsWireFormatOpsInFloat) {
+  constexpr absl::string_view kDecodeRawOp = "DecodeRaw";
+  constexpr absl::string_view kBitcastOp = "Bitcast";
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction), {std::string(kStringInputArgDef)},
+      {std::string(kFloatOutputRetDef)}, {},
+      {{{std::string(kDecodedNodeName)},
+        std::string(kDecodeRawOp),
+        {std::string(kInputName)},
+        {{std::string(kOutTypeAttr), DT_FLOAT}, {"little_endian", true}}},
+       {{"bits"},
+        std::string(kBitcastOp),
+        {std::string(kDecodedOutputPort)},
+        {{std::string(kTypeAttr), DT_FLOAT}, {"type", DT_INT32}}},
+       MakeFunctionNode(kPostAddNodeName, kAddV2Op,
+                        {kDecodedOutputPort, kDecodedOutputPort}, kTypeAttr,
+                        DT_FLOAT)},
+      {{std::string(kOutputName), std::string(kPostAddOutputPort)}});
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_STRING, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kInputName}, {DT_STRING}, {DT_FLOAT},
+          &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
+                       FindChildGraph(*root, kInferFunction));
+  ASSERT_THAT(infer_graph, NotNull());
+  EXPECT_THAT(GetOpType(*infer_graph, kDecodeRawOp, kOutTypeAttr),
+              IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetOpType(*infer_graph, kBitcastOp), IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2KeepsVariantDatasetOpsInFloat) {
+  constexpr absl::string_view kTensorSliceDatasetOp = "TensorSliceDataset";
+  constexpr absl::string_view kTakeDatasetOp = "TakeDataset";
+  constexpr absl::string_view kDatasetToSingleElementOp =
+      "DatasetToSingleElement";
+  constexpr absl::string_view kToutputTypesAttr = "Toutput_types";
+  constexpr absl::string_view kOutputTypesAttr = "output_types";
+  constexpr absl::string_view kOutputShapesAttr = "output_shapes";
+  constexpr absl::string_view kElementOutputPort = "element:components:0";
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction), {std::string(kFloatInputArgDef)},
+      {std::string(kFloatOutputRetDef)}, {},
+      {{{"dataset"},
+        std::string(kTensorSliceDatasetOp),
+        {std::string(kInputName)},
+        {{std::string(kToutputTypesAttr), DataTypeSlice{DT_FLOAT}},
+         {std::string(kOutputShapesAttr),
+          std::vector<PartialTensorShape>{{}}}}},
+       FunctionDefHelper::Const<int64_t>("take_count", 1),
+       {{"taken"},
+        std::string(kTakeDatasetOp),
+        {"dataset:handle:0", "take_count:output:0"},
+        {{std::string(kOutputTypesAttr), DataTypeSlice{DT_FLOAT}},
+         {std::string(kOutputShapesAttr),
+          std::vector<PartialTensorShape>{{}}}}},
+       {{"element"},
+        std::string(kDatasetToSingleElementOp),
+        {"taken:handle:0"},
+        {{std::string(kOutputTypesAttr), DataTypeSlice{DT_FLOAT}},
+         {std::string(kOutputShapesAttr),
+          std::vector<PartialTensorShape>{{}}}}},
+       MakeFunctionNode(kPostAddNodeName, kAddV2Op,
+                        {kElementOutputPort, kElementOutputPort}, kTypeAttr,
+                        DT_FLOAT)},
+      {{std::string(kOutputName), std::string(kPostAddOutputPort)}});
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_FLOAT, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kInputName}, {DT_FLOAT}, {DT_FLOAT},
+          &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
+                       FindChildGraph(*root, kInferFunction));
+  ASSERT_THAT(infer_graph, NotNull());
+  EXPECT_THAT(
+      GetOpTypeList(*infer_graph, kTensorSliceDatasetOp, kToutputTypesAttr),
+      IsOkAndHolds(ElementsAre(DT_FLOAT)));
+  EXPECT_THAT(GetOpTypeList(*infer_graph, kTakeDatasetOp, kOutputTypesAttr),
+              IsOkAndHolds(ElementsAre(DT_FLOAT)));
+  EXPECT_THAT(
+      GetOpTypeList(*infer_graph, kDatasetToSingleElementOp, kOutputTypesAttr),
+      IsOkAndHolds(ElementsAre(DT_FLOAT)));
+  EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2ConvertsVariantOpOnXlaCpu) {
+  constexpr absl::string_view kEmptyTensorListOp = "EmptyTensorList";
+  constexpr absl::string_view kElementDtypeAttr = "element_dtype";
+  constexpr absl::string_view kElementShapeName = "element_shape";
+  constexpr absl::string_view kMaxNumElementsName = "max_num_elements";
+
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction),
+      {"element_shape: int32", "max_num_elements: int32"}, {"y: variant"}, {},
+      {{{"empty_list"},
+        std::string(kEmptyTensorListOp),
+        {std::string(kElementShapeName), std::string(kMaxNumElementsName)},
+        {{std::string(kElementDtypeAttr), DT_FLOAT},
+         {"shape_type", DT_INT32}}}},
+      {{std::string(kOutputName), "empty_list:handle:0"}});
+  AddOp(kElementShapeName, kPlaceholderOp, {}, kDtypeAttr, DT_INT32,
+        &graph_def);
+  AddOp(kMaxNumElementsName, kPlaceholderOp, {}, kDtypeAttr, DT_INT32,
+        &graph_def);
+  AddNodeAttr(kXlaMustCompileAttr, true,
+              AddCall(kCallInferName, kInferFunction,
+                      {kElementShapeName, kMaxNumElementsName},
+                      {DT_INT32, DT_INT32}, {DT_VARIANT}, &graph_def));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
+                       FindChildGraph(*root, kInferFunction));
+  ASSERT_THAT(infer_graph, NotNull());
+  EXPECT_THAT(GetOpType(*infer_graph, kEmptyTensorListOp, kElementDtypeAttr),
+              IsOkAndHolds(DT_BFLOAT16));
+}
+
+REGISTER_OP("TestFixedFloatOutputOp")
+    .Input("x: T")
+    .Output("y: float")
+    .Attr("T: {float, bfloat16}")
+    .SetShapeFn(shape_inference::UnchangedShape);
+
+REGISTER_KERNEL_BUILDER(Name("TestFixedFloatOutputOp")
+                            .Device(DEVICE_CPU)
+                            .TypeConstraint<float>("T"),
+                        TestCpuIdentityOp);
+
+REGISTER_KERNEL_BUILDER(Name("TestFixedFloatOutputOp")
+                            .Device(DEVICE_CPU)
+                            .TypeConstraint<bfloat16>("T"),
+                        TestCpuIdentityOp);
+
+REGISTER_OP("TestFixedFloatInputOp")
+    .Input("x: float")
+    .Output("y: T")
+    .Attr("T: {float, bfloat16}")
+    .SetShapeFn(shape_inference::UnchangedShape);
+
+REGISTER_KERNEL_BUILDER(
+    Name("TestFixedFloatInputOp").Device(DEVICE_CPU).TypeConstraint<float>("T"),
+    TestCpuIdentityOp);
+
+REGISTER_KERNEL_BUILDER(Name("TestFixedFloatInputOp")
+                            .Device(DEVICE_CPU)
+                            .TypeConstraint<bfloat16>("T"),
+                        TestCpuIdentityOp);
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2KeepsFixedFloatOutputPortOpInFloat) {
+  ASSERT_OK_AND_ASSIGN(OptimizedUnaryGraph result,
+                       OptimizeUnaryCallGraph(kTestFixedFloatOutputOp,
+                                              UnaryCallTarget::kPlainCpu));
+  ASSERT_THAT(result.graph, NotNull());
+  EXPECT_THAT(GetOpType(*result.graph, kTestFixedFloatOutputOp),
+              IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetOpInput(*result.graph, kTestFixedFloatOutputOp, 0),
+              IsOkAndHolds(IsCastTo(DT_FLOAT)));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2KeepsFixedFloatInputPortOpInFloat) {
+  ASSERT_OK_AND_ASSIGN(OptimizedUnaryGraph result,
+                       OptimizeUnaryCallGraph(kTestFixedFloatInputOp,
+                                              UnaryCallTarget::kPlainCpu));
+  ASSERT_THAT(result.graph, NotNull());
+  EXPECT_THAT(GetOpType(*result.graph, kTestFixedFloatInputOp),
+              IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetOpInput(*result.graph, kTestFixedFloatInputOp, 0),
+              IsOkAndHolds(IsCastTo(DT_FLOAT)));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2ConvertsTensorArrayKeepingFlowInFloat) {
+  constexpr absl::string_view kTensorArrayV3Op = "TensorArrayV3";
+  constexpr absl::string_view kSizeName = "size";
+  GraphDef graph_def;
+  AddOp(kSizeName, kPlaceholderOp, {}, kDtypeAttr, DT_INT32, &graph_def);
+  AddOp("tensor_array", kTensorArrayV3Op, {kSizeName}, kDtypeAttr, DT_FLOAT,
+        &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_THAT(root->get_graph(), NotNull());
+  ASSERT_OK_AND_ASSIGN(const Node* tensor_array,
+                       FindOp(*root->get_graph(), kTensorArrayV3Op));
+  ASSERT_THAT(tensor_array, NotNull());
+  EXPECT_THAT(GetAttrType(*tensor_array, kDtypeAttr),
+              IsOkAndHolds(DT_BFLOAT16));
+  EXPECT_EQ(tensor_array->output_type(1), DT_FLOAT);
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2KeepsUnhandledFunctionAttrOpInFloat) {
+  constexpr absl::string_view kCaseBranchFunction = "case_branch";
+  constexpr absl::string_view kStatelessCaseOp = "StatelessCase";
+  constexpr absl::string_view kBranchIndexName = "branch_index";
+  constexpr absl::string_view kCaseOutputPort = "case_node:output:0";
+
+  AttrValue branches_attr;
+  branches_attr.mutable_list()->add_func()->set_name(
+      std::string(kCaseBranchFunction));
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kCaseBranchFunction), {std::string(kFloatInputArgDef)},
+      {std::string(kFloatOutputRetDef)}, {},
+      {MakeFunctionNode("branch_add", kAddV2Op, {kInputName, kInputName},
+                        kTypeAttr, DT_FLOAT)},
+      {{std::string(kOutputName), "branch_add:z:0"}});
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction),
+      {"branch_index: int32", std::string(kFloatInputArgDef)},
+      {std::string(kFloatOutputRetDef)}, {},
+      {{{"case_node"},
+        std::string(kStatelessCaseOp),
+        {std::string(kBranchIndexName), std::string(kInputName)},
+        {{std::string(kTinAttr), DataTypeSlice{DT_FLOAT}},
+         {std::string(kToutAttr), DataTypeSlice{DT_FLOAT}},
+         {"branches", branches_attr}}},
+       MakeFunctionNode(kPostAddNodeName, kAddV2Op,
+                        {kCaseOutputPort, kCaseOutputPort}, kTypeAttr,
+                        DT_FLOAT)},
+      {{std::string(kOutputName), std::string(kPostAddOutputPort)}});
+  AddOp(kBranchIndexName, kPlaceholderOp, {}, kDtypeAttr, DT_INT32, &graph_def);
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_FLOAT, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kBranchIndexName, kInputName},
+          {DT_INT32, DT_FLOAT}, {DT_FLOAT}, &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
+                       FindChildGraph(*root, kInferFunction));
+  ASSERT_THAT(infer_graph, NotNull());
+  EXPECT_THAT(GetOpTypeList(*infer_graph, kStatelessCaseOp, kToutAttr),
+              IsOkAndHolds(ElementsAre(DT_FLOAT)));
+  EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2KeepsScalarFunctionAttrOpInFloat) {
+  constexpr absl::string_view kForBodyFunction = "for_body";
+  constexpr absl::string_view kForOp = "For";
+  constexpr absl::string_view kForOutputPort = "for_node:output:0";
+
+  AttrValue body_attr;
+  body_attr.mutable_func()->set_name(std::string(kForBodyFunction));
+  GraphDef graph_def;
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kForBodyFunction),
+      {"i: int32", std::string(kFloatInputArgDef)},
+      {std::string(kFloatOutputRetDef)}, {},
+      {MakeFunctionNode("body_add", kAddV2Op, {kInputName, kInputName},
+                        kTypeAttr, DT_FLOAT)},
+      {{std::string(kOutputName), "body_add:z:0"}});
+  *graph_def.mutable_library()->add_function() = FunctionDefHelper::Create(
+      std::string(kInferFunction), {std::string(kFloatInputArgDef)},
+      {std::string(kFloatOutputRetDef)}, {},
+      {FunctionDefHelper::Const<int32_t>("start", 0),
+       FunctionDefHelper::Const<int32_t>("limit", 1),
+       FunctionDefHelper::Const<int32_t>("delta", 1),
+       {{"for_node"},
+        std::string(kForOp),
+        {"start:output:0", "limit:output:0", "delta:output:0",
+         std::string(kInputName)},
+        {{std::string(kTypeAttr), DataTypeSlice{DT_FLOAT}},
+         {"body", body_attr}}},
+       MakeFunctionNode(kPostAddNodeName, kAddV2Op,
+                        {kForOutputPort, kForOutputPort}, kTypeAttr, DT_FLOAT)},
+      {{std::string(kOutputName), std::string(kPostAddOutputPort)}});
+  AddOp(kInputName, kPlaceholderOp, {}, kDtypeAttr, DT_FLOAT, &graph_def);
+  AddCall(kCallInferName, kInferFunction, {kInputName}, {DT_FLOAT}, {DT_FLOAT},
+          &graph_def);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(graph_def));
+  ASSERT_THAT(root, NotNull());
+  ASSERT_OK(ApplyBfloat16OptimizationV2(ParseTextProtoOrDie(kAllScopeOptions),
+                                        root.get(),
+                                        /*signature_def=*/nullptr));
+
+  ASSERT_OK_AND_ASSIGN(const Graph* infer_graph,
+                       FindChildGraph(*root, kInferFunction));
+  ASSERT_THAT(infer_graph, NotNull());
+  EXPECT_THAT(GetOpTypeList(*infer_graph, kForOp, kTypeAttr),
+              IsOkAndHolds(ElementsAre(DT_FLOAT)));
+  EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
 }
 
 }  // namespace

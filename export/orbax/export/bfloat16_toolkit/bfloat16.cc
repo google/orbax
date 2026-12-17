@@ -29,6 +29,7 @@ limitations under the License.
 #include "base/logging.h"
 #include "third_party/absl/algorithm/container.h"
 #include "third_party/absl/container/flat_hash_map.h"
+#include "third_party/absl/container/flat_hash_set.h"
 #include "third_party/absl/container/linked_hash_set.h"
 #include "third_party/absl/flags/flag.h"
 #include "third_party/absl/log/check.h"
@@ -53,6 +54,7 @@ limitations under the License.
 #include "tensorflow/core/framework/node_def.proto.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
+#include "tensorflow/core/framework/op_def.proto.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor.proto.h"
@@ -78,6 +80,8 @@ ABSL_FLAG(bool, experimental_remove_all_chained_casts_for_obm, false,
 namespace tensorflow {
 namespace orbax {
 namespace {
+
+constexpr absl::string_view kTensorArrayOpPrefix = "TensorArray";
 
 enum class Bfloat16Target { kTfCpu, kXlaCpu, kXlaTpu };
 
@@ -179,7 +183,51 @@ bool ShouldSkipKernelCheck(Node* node) {
   return absl::c_linear_search(kSkippedOpTypes, node->type_string());
 }
 
+bool HasFixedFloatPort(const Node& node) {
+  // TensorArray* ops have fixed float flow control ports; their tensor data
+  // still converts cleanly to bfloat16.
+  if (absl::StartsWith(node.type_string(), kTensorArrayOpPrefix)) {
+    return false;
+  }
+  auto is_fixed_float = [](const OpDef::ArgDef& arg) {
+    return arg.type() == DT_FLOAT;
+  };
+  return absl::c_any_of(node.op_def().input_arg(), is_fixed_float) ||
+         absl::c_any_of(node.op_def().output_arg(), is_fixed_float);
+}
+
+bool HasVariantPort(const Node& node) {
+  auto is_variant = [](const OpDef::ArgDef& arg) {
+    return arg.type() == DT_VARIANT;
+  };
+  return absl::c_any_of(node.op_def().input_arg(), is_variant) ||
+         absl::c_any_of(node.op_def().output_arg(), is_variant);
+}
+
+bool HasBfloat16TypeAttr(const NodeDef& node_def) {
+  for (const auto& [unused_name, attr] : node_def.attr()) {
+    if (attr.type() == DT_BFLOAT16 ||
+        absl::c_linear_search(attr.list().type(), DT_BFLOAT16)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool IsBfloat16Supported(const Node& node, Bfloat16Target target) {
+  // Keep ops with unhandled function attributes (e.g. Case, For), fixed
+  // DT_FLOAT ports (e.g. ResizeArea, QuantizeV2), or CPU DT_VARIANT ports
+  // (e.g. tf.data datasets, Optional, TensorList) in float32 so Step 9 wraps
+  // them rather than leaving edge or variant type mismatches.
+  if (absl::c_any_of(node.op_def().attr(), [](const OpDef::AttrDef& attr) {
+        return attr.type() == "func" || attr.type() == "list(func)";
+      })) {
+    return false;
+  }
+  if (HasFixedFloatPort(node) ||
+      (target == Bfloat16Target::kTfCpu && HasVariantPort(node))) {
+    return false;
+  }
   NodeDef bfloat16_def = node.def();
   // Skip nodes with no DT_FLOAT attributes so a non-float instance (e.g.
   // Add(DT_STRING) on XLA) cannot poison DT_FLOAT instances of the same op.
@@ -193,6 +241,48 @@ bool IsBfloat16Supported(const Node& node, Bfloat16Target target) {
 }
 
 }  // namespace
+
+namespace internal {
+
+absl::Status ValidateConvertedBfloat16Kernels(
+    FunctionInfo* bfloat16_func,
+    const absl::flat_hash_set<const Node*>& preexisting_bfloat16_nodes) {
+  std::queue<FunctionInfo*> func_queue;
+  func_queue.push(bfloat16_func);
+  while (!func_queue.empty()) {
+    FunctionInfo* func = func_queue.front();
+    func_queue.pop();
+    const absl::string_view device_name = ToDeviceName(GetBfloat16Target(func));
+    const DeviceType device_type(device_name);
+    for (Node* node : func->get_graph()->nodes()) {
+      if (preexisting_bfloat16_nodes.contains(node) ||
+          ShouldSkipKernelCheck(node) || !HasBfloat16TypeAttr(node->def())) {
+        continue;
+      }
+      const absl::Status validate_status =
+          ValidateNodeDef(node->def(), node->op_def());
+      if (!validate_status.ok() ||
+          !KernelDefAvailable(device_type, node->def())) {
+        std::string error_message = absl::StrCat(
+            "Converted node '", node->name(), "' (op '", node->type_string(),
+            "') has no valid bfloat16 kernel on ", device_name,
+            " and would fail to load in serving");
+        if (!validate_status.ok()) {
+          absl::StrAppend(&error_message, ": ", validate_status.message());
+        }
+        return absl::FailedPreconditionError(error_message);
+      }
+    }
+    std::vector<FunctionInfo*> children;
+    TF_RETURN_IF_ERROR(func->get_children_ptrs(&children));
+    for (FunctionInfo* child : children) {
+      func_queue.push(child);
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace internal
 
 constexpr absl::string_view kXlaOutsideCompilationAttr =
     "_xla_outside_compilation";
@@ -848,7 +938,7 @@ void ConvertWhileNodeToBfloat16(Node* node,
       // TensorArray* op's flow output has unchangeable dtype float.
       // TensorArray* op's handle output doesn't need taken care of
       // because they are of dtype resource.
-      if (absl::StrContains(input_node->type_string(), "TensorArray")) {
+      if (absl::StrContains(input_node->type_string(), kTensorArrayOpPrefix)) {
         bool is_flow_input = false;
         for (const Edge* edge : GetOutEdges(input_node))
           if (edge->dst() == node && edge->dst_input() == i &&
@@ -1379,14 +1469,65 @@ absl::StatusOr<FilterlistByTarget> GenerateFilterlists(
   FilterlistByTarget filterlists;
   ::gtl::linked_hash_set<std::string> general_filterlist({
       // clang-format off
+    // Resource-based tf.data iterators register unconstrained CPU kernels (no
+    // DT_VARIANT port); rewriting output_types mismatches float32 elements.
+    "AnonymousIterator",
+    "AnonymousIteratorV3",
+    "AnonymousMultiDeviceIteratorV3",
     "Assert",  // Unexpected behaviour if try to modify Assert.
+    "AssignVariableOp",  // Handled in Step 1.
+    // Byte-width sensitive: changing 32-bit float to 16-bit bfloat16 corrupts
+    // reinterpreted bit layouts or fails shape checks.
+    "Bitcast",
     "Bucketize",
     "Const",
+    "DecodePaddedRaw",  // Raw-byte decoding expects 4-byte float payloads.
+    "DecodeProtoV2",  // Protobuf wire format expects 32-bit float fields.
+    "DecodeRaw",  // Raw-byte decoding expects 4-byte float payloads.
     "Dequantize",
+    // Serialized SparseTensor wire format expects float32 payloads.
+    "DeserializeManySparse",
+    "DeserializeSparse",
+    "EncodeProto",  // Protobuf wire format expects 32-bit float fields.
     "FakeQuantWithMinMaxVars",
+    // Hashes raw tensor bytes; changing dtype silently alters fingerprints.
+    "Fingerprint",
     "FusedBatchNorm",
     "FusedBatchNormV3",
+    // Raw float32 constant payload (like Const) is not converted in Step 5.
+    "HostConst",
+    "If",  // If is handled in Step 7; keep Tcond in float32.
+    // Memory-mapped float32 constant payload is not converted in Step 5.
+    "ImmutableConst",
+    // Resource lookup tables register unconstrained CPU kernels; rewriting
+    // key/value dtypes mismatches the underlying table or fails at runtime.
+    "InitializeTable",
+    "InitializeTableV2",
+    // Resource-based tf.data iterators register unconstrained CPU kernels;
+    // rewriting output_types mismatches float32 dataset elements.
+    "Iterator",
+    "IteratorFromStringHandle",
+    "IteratorFromStringHandleV2",
+    "IteratorGetNext",
+    "IteratorGetNextSync",
+    "IteratorV2",
+    // Resource lookup tables register unconstrained CPU kernels; rewriting
+    // key/value dtypes mismatches the underlying table or fails at runtime.
+    "LookupTableExport",
+    "LookupTableExportV2",
+    "LookupTableFind",
+    "LookupTableFindV2",
+    "LookupTableImport",
+    "LookupTableImportV2",
+    "LookupTableInsert",
+    "LookupTableInsertV2",
+    "LookupTableRemoveV2",
     "MatrixSolve",
+    // Resource-based tf.data iterators register unconstrained CPU kernels;
+    // rewriting output_types mismatches float32 dataset elements.
+    "MultiDeviceIterator",
+    "MultiDeviceIteratorFromStringHandle",
+    "MultiDeviceIteratorGetNextFromShard",
     "NonMaxSuppressionV5",
     // Parse example related ops: "Tdense" does not support bfloat16.
     "ParseExample",
@@ -1395,6 +1536,7 @@ absl::StatusOr<FilterlistByTarget> GenerateFilterlists(
     "ParseSequenceExample",
     "ParseSingleExample",
     "ParseSingleSequenceExample",
+    "ParseTensor",  // TensorProto wire format expects float32 payloads.
     "Qr",
     "RFFT",
     "Range",
@@ -1404,10 +1546,17 @@ absl::StatusOr<FilterlistByTarget> GenerateFilterlists(
     // Resource-related ops are handled together with VarHandleOp.
     "ResourceGather",
     "ResourceGatherNd",
+    // Serialized SparseTensor wire format expects float32 payloads.
+    "SerializeManySparse",
+    "SerializeSparse",
+    "SerializeTensor",  // TensorProto wire format expects float32 payloads.
     "SparseMatMul",
     "SparseSegmentSqrtN",
+    "StatelessIf",  // StatelessIf is handled in Step 7; keep Tcond in float32.
     "StatelessWhile",  // StatelessWhile is handled with some special logic.
+    "ToBool",  // Unconstrained CPU kernel fails at runtime on bfloat16.
     "TopKWithUnique",
+    "VarHandleOp",  // Handled in Step 1.
     // The following Xla ops have functions in their attributes. Rewriting the
     // dtypes will cause mismatch between the op and the function.
     "XlaIf",
@@ -1520,6 +1669,28 @@ absl::Status FuncFloatToBFloat16(
     std::map<std::string, tensorflow::SignatureDef>* signature_def,
     bool auto_generate_filterlist) {
   LOG(INFO) << "BFloat16 scope function: " << bfloat16_func->name();
+  // Snapshot pre-existing DT_BFLOAT16 nodes (e.g. custom serving ops under
+  // skip_safety_checks) so Step 10.5 validates only nodes converted here.
+  absl::flat_hash_set<const Node*> preexisting_bfloat16_nodes;
+  if (auto_generate_filterlist) {
+    std::queue<FunctionInfo*> func_queue;
+    func_queue.push(bfloat16_func);
+    while (!func_queue.empty()) {
+      FunctionInfo* func = func_queue.front();
+      func_queue.pop();
+      for (const Node* node : func->get_graph()->nodes()) {
+        if (HasBfloat16TypeAttr(node->def())) {
+          preexisting_bfloat16_nodes.insert(node);
+        }
+      }
+      std::vector<FunctionInfo*> children;
+      TF_RETURN_IF_ERROR(func->get_children_ptrs(&children));
+      for (FunctionInfo* child : children) {
+        func_queue.push(child);
+      }
+    }
+  }
+
   // 0. Generate filterlist.
   TF_ASSIGN_OR_RETURN(
       FilterlistByTarget filterlists,
@@ -1655,6 +1826,12 @@ absl::Status FuncFloatToBFloat16(
       [](FunctionInfo* func) {
         return RemoveDuplicateCastNodes(func->get_graph());
       }));
+
+  // 10.5 Validate converted DT_BFLOAT16 nodes have runtime-matching kernels.
+  if (auto_generate_filterlist) {
+    TF_RETURN_IF_ERROR(internal::ValidateConvertedBfloat16Kernels(
+        bfloat16_func, preexisting_bfloat16_nodes));
+  }
 
   // 11. Convert Checkpoint to BFloat16.
   if (options.convert_checkpoint_bfloat16()) {
