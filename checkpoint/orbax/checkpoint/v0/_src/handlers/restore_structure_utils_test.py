@@ -15,6 +15,7 @@
 from absl.testing import absltest
 import numpy as np
 from orbax.checkpoint.v0._src.handlers import restore_structure_utils
+from orbax.checkpoint.v0._src.metadata import empty_values
 from orbax.checkpoint.v0._src.metadata import tree as tree_metadata
 from orbax.checkpoint.v0._src.serialization import type_handlers
 
@@ -26,14 +27,24 @@ def _entry() -> tree_metadata.ValueMetadataEntry:
   return tree_metadata.ValueMetadataEntry(value_type='np.ndarray')
 
 
-def _align(item, value_metadata_tree, restore_args=None, **kwargs):
+def _align(
+    item,
+    value_metadata_tree,
+    restore_args=None,
+    *,
+    partial_restore=False,
+    support_rich_types=_OPTIONS.support_rich_types,
+):
+  options = tree_metadata.PyTreeMetadataOptions(
+      support_rich_types=support_rich_types
+  )
   return restore_structure_utils.validate_and_align_restore_structures(
       item=item,
-      serialized_item=tree_metadata.serialize_tree(item, _OPTIONS),
+      serialized_item=tree_metadata.serialize_tree(item, options),
       value_metadata_tree=value_metadata_tree,
       restore_args=restore_args,
-      partial_restore=kwargs.get('partial_restore', False),
-      support_rich_types=_OPTIONS.support_rich_types,
+      partial_restore=partial_restore,
+      support_rich_types=support_rich_types,
   )
 
 
@@ -121,6 +132,115 @@ class ValidateAndAlignRestoreStructuresTest(absltest.TestCase):
     self.assertIs(aligned_item, item)
     self.assertEqual(aligned_metadata['a'], _entry())
     self.assertNotIn('b', aligned_metadata)
+
+  def test_partial_restore_with_placeholders(self):
+    arg = type_handlers.RestoreArgs()
+    item = {
+        'a': np.zeros(2),
+        'b': PLACEHOLDER,
+        'c': {'p': PLACEHOLDER},
+        'z': PLACEHOLDER,
+        'u': np.zeros(2),
+        'nested': {'q': PLACEHOLDER},
+    }
+    metadata = {
+        'a': _entry(),
+        'b': _entry(),
+        'dropped': _entry(),
+        'c': {'p': _entry(), 'dropped': _entry()},
+    }
+    restore_args = {
+        'a': arg,
+        'b': arg,
+        'dropped': arg,
+        'c': {'p': arg, 'dropped': arg},
+        'z': arg,
+        'u': arg,
+        'nested': {'q': arg},
+    }
+
+    aligned_item, aligned_metadata, aligned_restore_args = _align(
+        item, metadata, restore_args, partial_restore=True
+    )
+
+    self.assertIs(aligned_item, item)
+    self.assertEqual(
+        aligned_metadata,
+        {
+            'a': _entry(),
+            'b': PLACEHOLDER,
+            'c': {'p': PLACEHOLDER},
+            'z': PLACEHOLDER,
+            'u': PLACEHOLDER,
+            'nested': {'q': PLACEHOLDER},
+        },
+    )
+    self.assertEqual(
+        aligned_restore_args,
+        {
+            'a': arg,
+            'b': arg,
+            'c': {'p': arg},
+            'z': arg,
+            'u': arg,
+            'nested': {'q': arg},
+        },
+    )
+
+  def test_placeholder_with_empty_containers(self):
+    empty_entry = tree_metadata.ValueMetadataEntry(
+        value_type=empty_values.RESTORE_TYPE_DICT, skip_deserialize=True
+    )
+    with self.subTest('partial_restore_legacy_empty'):
+      _, aligned_metadata, _ = _align(
+          {
+              'a': np.zeros(2),
+              'b': PLACEHOLDER,
+              'empty': {},
+              'new_empty': {},
+          },
+          {
+              'a': _entry(),
+              'b': _entry(),
+              'c': _entry(),
+              'empty': empty_entry,
+          },
+          partial_restore=True,
+          support_rich_types=False,
+      )
+      self.assertEqual(
+          aligned_metadata,
+          {
+              'a': _entry(),
+              'b': PLACEHOLDER,
+              'empty': empty_entry,
+              'new_empty': PLACEHOLDER,
+          },
+      )
+
+    with self.subTest('placeholder_with_empty_rich_type'):
+      _, aligned_metadata, _ = _align(
+          {
+              'a': np.zeros(2),
+              'b': PLACEHOLDER,
+              'empty': {},
+          },
+          {
+              'a': _entry(),
+              'b': _entry(),
+              'empty': empty_entry,
+          },
+          partial_restore=False,
+          support_rich_types=True,
+      )
+      self.assertEqual(
+          aligned_metadata,
+          {
+              'a': _entry(),
+              'b': PLACEHOLDER,
+              'empty': empty_entry,
+          },
+      )
 
 if __name__ == '__main__':
   absltest.main()
