@@ -25,15 +25,14 @@ from jax import sharding
 import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint.v0._src.logging import monitoring
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.loading import loading
 from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types
 from orbax.checkpoint.experimental.v1._src.saving import saving
+from orbax.checkpoint.v0._src.logging import monitoring
 import safetensors.numpy
-
 
 STATE_CHECKPOINTABLE_KEY = checkpoint_layout.STATE_CHECKPOINTABLE_KEY
 NamedSharding = sharding.NamedSharding
@@ -334,7 +333,14 @@ class LayoutLoadingTest(parameterized.TestCase):
     np.testing.assert_array_equal(restored.weights, state.weights)
     self.assertEqual(restored.step, 3)
 
-  def test_load_with_abstract_mesh(self):
+  @parameterized.named_parameters(
+      ('raw_pytree', False, False),
+      ('checkpoint_metadata', True, False),
+      ('checkpointables_metadata', True, True),
+  )
+  def test_load_with_abstract_mesh(
+      self, wrap_in_metadata: bool, checkpointables: bool
+  ):
     # Tests that load works with abstract_state containing an
     # AbstractMesh, similar to the pattern used whent loading NNX models.
     # See:
@@ -348,7 +354,10 @@ class LayoutLoadingTest(parameterized.TestCase):
 
     data = {'w': np.ones((8, 8), dtype=np.float32)}
     save_path = epath.Path(self.test_dir.full_path) / 'abstract_mesh_checkpoint'
-    saving.save(save_path, data)
+    if checkpointables:
+      saving.save_checkpointables(save_path, {'pytree': data})
+    else:
+      saving.save(save_path, data)
 
     # Construct an AbstractMesh and NamedSharding and an abstract_pytree that
     # uses it, simulating the output of nnx.eval_shape().
@@ -361,17 +370,36 @@ class LayoutLoadingTest(parameterized.TestCase):
             (8, 8), jnp.float32, sharding=abstract_mesh_sharding
         )
     }
+    abstract = (
+        {'pytree': abstract_pytree} if checkpointables else abstract_pytree
+    )
+    if wrap_in_metadata:
+      abstract = metadata_types.CheckpointMetadata(
+          path=save_path, metadata=abstract
+      )
 
     # Load with a concrete mesh context and validate.
     concrete_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('x', 'y'))
     with jax.set_mesh(concrete_mesh):
-      loaded = loading.load(save_path, abstract_state=abstract_pytree)
+      if checkpointables:
+        loaded = loading.load_checkpointables(
+            save_path, abstract_checkpointables=abstract
+        )['pytree']
+      else:
+        loaded = loading.load(save_path, abstract_state=abstract)
 
     # Convert to numpy for comparison with the original numpy 'data'
     loaded_np = jax.tree.map(np.array, loaded)
     test_utils.assert_tree_equal(self, data, loaded_np)
     # Verify the loaded array has the concrete sharding/devices
     self.assertEqual(loaded['w'].sharding.mesh, concrete_mesh)
+
+  def test_load_with_checkpoint_metadata_none(self):
+    metadata = metadata_types.CheckpointMetadata(
+        path=self.orbax_pytree_path, metadata=None
+    )
+    loaded = loading.load(self.orbax_pytree_path, abstract_state=metadata)
+    test_utils.assert_tree_equal(self, self.object_to_save, loaded)
 
 
 if __name__ == '__main__':

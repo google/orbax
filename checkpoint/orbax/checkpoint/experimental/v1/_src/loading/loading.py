@@ -23,9 +23,6 @@ from typing import Any, Protocol, TypeVar
 
 from absl import logging
 import jax
-
-from orbax.checkpoint.v0._src import asyncio_utils
-from orbax.checkpoint.v0._src.logging import event_tracking
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.handlers import types as handler_types
@@ -40,8 +37,9 @@ from orbax.checkpoint.experimental.v1._src.synchronization import synchronizatio
 from orbax.checkpoint.experimental.v1._src.synchronization import thread_utils
 from orbax.checkpoint.experimental.v1._src.synchronization import types as async_types
 from orbax.checkpoint.experimental.v1._src.tree import types as tree_types
+from orbax.checkpoint.v0._src import asyncio_utils
+from orbax.checkpoint.v0._src.logging import event_tracking
 from typing_extensions import deprecated
-
 
 STATE_CHECKPOINTABLE_KEY = checkpoint_layout.STATE_CHECKPOINTABLE_KEY
 AUTO_CHECKPOINTABLE_KEY = checkpoint_layout.AUTO_CHECKPOINTABLE_KEY
@@ -87,20 +85,19 @@ def _standardize_abstract_checkpointables(
   """
 
   def _resolve_abstract_mesh(leaf):
-    if (
-        hasattr(leaf, 'sharding')
-        and isinstance(leaf.sharding, jax.sharding.NamedSharding)
-        and isinstance(leaf.sharding.mesh, jax.sharding.AbstractMesh)
+    sharding = getattr(leaf, 'sharding', None)
+    if isinstance(sharding, jax.sharding.NamedSharding) and isinstance(
+        sharding.mesh, jax.sharding.AbstractMesh
     ):
       new_sharding = jax.sharding.NamedSharding(
-          jax.sharding.get_mesh(), leaf.sharding.spec
+          jax.sharding.get_mesh(), sharding.spec
       )
       return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=new_sharding)
     return leaf
 
   if isinstance(abstract_checkpointables, CheckpointMetadata):
     abstract_checkpointables = abstract_checkpointables.metadata
-  elif abstract_checkpointables is not None and hasattr(
+  if abstract_checkpointables is not None and hasattr(
       jax.sharding, 'get_mesh'
   ):
     # jax.sharding.get_mesh() was recently added so check to ensure that we
