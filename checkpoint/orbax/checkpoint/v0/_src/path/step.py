@@ -377,7 +377,10 @@ class _StandardNameFormat(NameFormat[Metadata]):
       zero_padded_step_group = rf'({zero_present}|{zero_not_present})'
     else:
       zero_padded_step_group = r'(0|[1-9]\d*)'
-    name_regex = f'^{step_prefix_with_underscore(self.step_prefix)}{zero_padded_step_group}$'
+    name_regex = (
+        f'^{re.escape(step_prefix_with_underscore(self.step_prefix))}'
+        f'{zero_padded_step_group}$'
+    )
 
     match = re.search(name_regex, step_path.name)
     if match is None:
