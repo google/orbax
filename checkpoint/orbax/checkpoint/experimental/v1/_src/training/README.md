@@ -1,7 +1,13 @@
-# Orbax v1 Checkpoint Configuration & Migration Guide
+# Orbax v0 to v1 Checkpointer (Managed) Migration
 
-This guide provides a thorough overview of the Orbax v1 configuration model and
-a detailed mapping from v0 `CheckpointManagerOptions`.
+This guide provides an overview of the Orbax v1 configuration model for
+`ocp.training.Checkpointer` and a detailed mapping from v0 `CheckpointManager`
+and `CheckpointManagerOptions`.
+
+For standalone save, load, metadata, and deletion functions, checkpoint
+layouts, and storage options, see
+[Orbax v0 to v1 Free-Function Migration][free-migration]. For `Context`
+scoping and inheritance, see the [Context Guide][context-guide].
 
 ---
 
@@ -14,10 +20,10 @@ away from the `CheckpointManagerOptions` dataclass.
 
 ```python
 from orbax.checkpoint import (
+    AsyncOptions,
     CheckpointManager,
     CheckpointManagerOptions,
     PyTreeCheckpointer,
-    AsyncOptions
 )
 
 options = CheckpointManagerOptions(
@@ -32,7 +38,7 @@ options = CheckpointManagerOptions(
 manager = CheckpointManager(
     directory,
     {'params': PyTreeCheckpointer(), 'state': PyTreeCheckpointer()},
-    options=options
+    options=options,
 )
 
 # Save & Restore
@@ -44,42 +50,49 @@ params, state = restored['params'], restored['state']
 ### After: Checkpointer (v1)
 
 ```python
-import orbax.checkpoint.v1 as ocp
+from orbax.checkpoint import v1 as ocp
 
 # 1. Environment/IO settings go in Context.
 context = ocp.Context()
 context.asynchronous.timeout_secs = 60
 
-# 2. Logic & Lifecycle settings passed to Checkpointer constructor.
-with context:
-  with ocp.training.Checkpointer(
-      directory,
-      save_decision_policy=ocp.training.save_decision_policies.FixedIntervalPolicy(
-          interval=10
-      ),
-      preservation_policy=ocp.training.preservation_policies.LatestN(n=5),
-      step_name_format=ocp.path.step.standard_name_format(step_prefix='test_run'),
-      lightweight_initialize=True,
-      cleanup_tmp_directories=True,
-  ) as ckptr:
-    # Save
-    ckptr.save_checkpointables(step, {'params': params, 'state': state})
+save_policies = ocp.training.save_decision_policies
+# 2. Logic & Lifecycle settings are passed to the Checkpointer constructor.
+# v0 CheckpointManagerOptions(save_interval_steps=10) implicitly enabled
+# PreemptionCheckpointingPolicy() and InitialSavePolicy() alongside the interval.
+with ocp.training.Checkpointer(
+    directory,
+    context=context,
+    save_decision_policy=save_policies.AnySavePolicy([
+        save_policies.FixedIntervalPolicy(interval=10),
+        save_policies.PreemptionCheckpointingPolicy(),
+        save_policies.InitialSavePolicy(),
+    ]),
+    preservation_policy=ocp.training.preservation_policies.LatestN(n=5),
+    step_name_format=ocp.path.step.standard_name_format(
+        step_prefix='test_run'
+    ),
+    lightweight_initialize=True,
+    cleanup_tmp_directories=True,
+) as ckptr:
+  # Save
+  ckptr.save_checkpointables(step, {'params': params, 'state': state})
 
-    # Restore (using 'abstract_checkpointables' to define structure/sharding)
-    restored = ckptr.load_checkpointables(
-        step,
-        abstract_checkpointables={'params': params, 'state': state}
-    )
-    params, state = restored['params'], restored['state']
+  # Restore (using 'abstract_checkpointables' to define structure/sharding)
+  restored = ckptr.load_checkpointables(
+      step,
+      abstract_checkpointables={'params': params, 'state': state},
+  )
+  params, state = restored['params'], restored['state']
 ```
 
 ---
 
 ## 2. Orbax v1 Configuration Overview
 
-Orbax v1 moves away from the monolithic `CheckpointManagerOptions` in favor of a
-modular approach where configuration is split between the `Checkpointer`
-constructor and a global `Context`.
+Orbax v1 moves away from the monolithic `CheckpointManagerOptions` in favor of
+a modular approach where configuration is split between the `Checkpointer`
+constructor and `ocp.Context`.
 
 ### Why the Change?
 
@@ -101,126 +114,150 @@ high-level behavior policies and basic training session settings:
   at fixed intervals, during preemption). Use policies from
   `ocp.training.save_decision_policies`.
 - **preservation_policy**: Determines which historical checkpoints to keep
-  (e.g.,
-  latest N, every N steps). Use policies from
+  (e.g., latest N, every N steps). Use policies from
   `ocp.training.preservation_policies`.
 - **step_name_format**: Defines the naming convention for step directories
-  (e.g.,
-  simple integer, prefixed). Use Name Format from
-  `ocp.path.step`.
+  (e.g., simple integer, prefixed). Use Name Format from `ocp.path.step`.
 - **custom_metadata**: A JSON dictionary for root-level metadata relevant to
   the entire sequence.
 
 ### 2.2 The Orbax Context
 
-Environment-specific and detailed I/O settings are managed via
-`ocp.Context`. This allows you to set configuration once for a
-training task without passing it through every call.
+Environment-specific and detailed I/O settings are managed via `ocp.Context`.
+This allows you to set configuration once for a training task without passing
+it through every call.
 
-The `Context` is composed of several specialized options classes:
+The `Context` is composed of several specialized option namespaces:
 
-- **FileOptions**: Configures parameters for creating and managing checkpoint
-  directories and files on disk (e.g., permissions, atomicity protocols, and
-  custom path implementations).
-- **DeletionOptions**: Configures checkpoint deletion behavior.
-- **AsyncOptions**: Configures asynchronous checkpoint saving operations,
-  including timeouts and post-finalization callbacks.
-- **MultiprocessingOptions**: Configures multiprocessing behavior, such as
-  designating the primary host and identifying active process subsets.
-- **Component-Specific Options**: Provides granular control for specialized
-  handlers like `PyTreeOptions` and `ArrayOptions` (e.g., storage formats,
-  dtypes, and concurrent I/O limits).
-- **PathwaysOptions**: Configures Pathways-specific saving and loading
-  implementations.
+- **`ctx.file`**: Parameters for creating and managing checkpoint directories
+  and files (e.g., permissions and custom path implementations).
+- **`ctx.atomicity`**: Atomic commit behavior for saves.
+- **`ctx.deletion`**: Checkpoint deletion behavior.
+- **`ctx.asynchronous`**: Asynchronous saving, including timeouts and
+  post-finalization callbacks.
+- **`ctx.multiprocessing`**: Multiprocessing behavior, such as designating the
+  primary host and identifying active process subsets.
+- **Component-specific options** (`ctx.pytree`, `ctx.array`, `ctx.memory`):
+  Storage formats, dtypes, and concurrent I/O limits. See
+  [Free-Function Migration][free-migration].
+- **`ctx.pathways`**: Pathways-specific saving and loading implementations.
 
 ---
 
-## 3. v0 to v1 Mapping Guide
+## 3. CheckpointManager to Checkpointer Method Mapping
+
+Single-tree `ckptr.save` and `ckptr.load` default `checkpointable_name` to
+`'state'` (unlike free `ocp.load`, `ckptr.load` does not use `AUTO` discovery).
+In v0, single-item `CheckpointManager` (using non-`Composite` args or a single
+`Checkpointer`/`CheckpointHandler`) wrote under `<step>/default/`, whereas
+standalone `PyTreeCheckpointer` wrote flat without an item subdirectory. To
+resume existing v0 single-item `CheckpointManager` checkpoints—or checkpoints
+written with other item names such as `'pytree'` or `'items'`—pass
+`checkpointable_name` explicitly (for example, `checkpointable_name='default'`)
+or use `save_checkpointables` / `load_checkpointables`.
+
+| v0 `CheckpointManager` | v1 `Checkpointer` | Notes |
+| :--- | :--- | :--- |
+| `save(step, args=Composite(...), metrics=...)` | `save_checkpointables(step, {name: value}, metrics=...)` | Pass values directly, not v0 `CheckpointArgs`. Returns `bool`. Sync (v0 `CheckpointManager.save` defaulted to async). |
+| Async `save(...)` | `save_checkpointables_async(...)` | Returns `AsyncResponse[bool]`, or `None` if the policy declines the step. Matches v0 default async saving. |
+| `restore(step, args=Composite(...))` | `load_checkpointables(step, {name: abstract})` | Returns a dict keyed by item name. |
+| Single-item save / restore | `save(step, tree, checkpointable_name=...)` / `load(step, abstract, checkpointable_name=...)` | `load` returns the tree directly. |
+| `latest_step()` | `latest` | `CheckpointMetadata` or `None`; step `0` is valid. |
+| `all_steps()` | `[c.step for c in checkpoints]` | |
+| `directory`, `reload()`, `should_save(step)`, `close()`, `is_saving_in_progress()` | Same names | |
+| `wait_until_finished()` | `wait()` | Also waits for pending managed deletions. |
+| `check_for_errors()` | `AsyncResponse.result()` | Call on the response returned by `save_*_async`. |
+| `item_metadata(step)`, `metadata(step)` | `metadata(step)`, `checkpointables_metadata(step)` | |
+| `metrics(step)` | `checkpointables_metadata(step).metrics` | |
+| `metadata(None)` or `metadata()` | `root_metadata()` | |
+| `delete(step)` | `delete(step)`, `delete_async(step)` | See section 5.4. |
+| `best_step()` | Not available | Compute from `checkpoints[i].metrics` if needed. |
+| `reached_preemption(step)` | Not available | See section 5.3. |
+| `read_only=True` | Not available | `Checkpointer` creates its directory. Use `ocp.path.step.find_latest(dir)` (or `standard_name_format().find_all(dir)`) with free `ocp.load` for read-only access. |
+
+`Checkpointer` is `@typing.final`; wrap it rather than subclassing.
+`Checkpointer.load_async` and `load_checkpointables_async` currently raise
+`NotImplementedError`.
+
+---
+
+## 4. v0 to v1 Option & Policy Mapping Guide
 
 ### Shift in Philosophy: Configuration vs. Composition
+
 The most significant change in v1 is the move from **flat configuration
 flags** to **structured policy composition**.
 
-*   **v0 (Configuration Flags)**: You passed many independent, flat arguments
-    (like `save_interval_steps`, `max_to_keep`, `should_save_fn`) to the
-    `CheckpointManager`. The manager used internal "builder" logic to decide
-    which flags took priority and how to combine them. This often led to
-    behavior where one flag would silently disable another.
-*   **v1 (Composition)**: You construct the exact logic tree you want using
-    **Policy Objects** and pass those to the `Checkpointer`. The checkpointer
-    has no hidden priority logic; it executes exactly what you compose. If you
-    want multiple rules (e.g., "save every 10 steps" AND "save on
-    preemption"), you **must** explicitly combine them using an `AnyPolicy`
-    wrapper.
+- **v0 (Configuration Flags)**: You passed many independent, flat arguments
+  (like `save_interval_steps`, `max_to_keep`, `should_save_fn`) to the
+  `CheckpointManager`. The manager used internal "builder" logic to decide
+  which flags took priority and how to combine them. This often led to behavior
+  where one flag would silently disable another.
+- **v1 (Composition)**: You construct the exact logic tree you want using
+  **Policy Objects** and pass those to the `Checkpointer`. The checkpointer has
+  no hidden priority logic; it executes exactly what you compose. If you want
+  multiple rules (e.g., "save every 10 steps" AND "save on preemption"), you
+  **must** explicitly combine them using an `Any*Policy` wrapper.
 
-This shift ensures that your checkpointing logic is explicit and readable.
+### 4.1 Explicitly Managed in v1 (Checkpointer Args)
 
-### 3.1 Explicitly Managed in v1 (Checkpointer Args)
 These options are passed directly to the `Checkpointer` constructor.
 
 | v0 Option | v1 Equivalent | Description |
 | :--- | :--- | :--- |
-| `save_decision_policy` | `save_decision_policy` | An object used to <br> determine when a checkpoint should be saved. |
-| `preservation_policy` | `preservation_policy` | An object used to <br> determine which checkpoints to preserve. |
-| `step_name_format` | `step_name_format` | NameFormat to build or <br> find steps under input root directory. |
-| `custom_metadata` | `custom_metadata` | A JSON dictionary representing user-specified <br> custom metadata for the entire sequence. |
+| `save_decision_policy` | `save_decision_policy` | Determines when a checkpoint should be saved. |
+| `preservation_policy` | `preservation_policy` | Determines which checkpoints to preserve. |
+| `step_name_format` | `step_name_format` | NameFormat to build or find steps under the root directory. |
+| `metadata` (`CheckpointManager` arg) | `custom_metadata` | User-specified JSON metadata for the entire sequence. |
+| `cleanup_tmp_directories` | `cleanup_tmp_directories` | Removes leftover temporary directories on initialization. |
+| `lightweight_initialize` | `lightweight_initialize` | Skips reading per-step metadata on initialization. |
+| `logger` | `logger` | `AbstractLogger` for checkpoint events. |
 
 ---
 
-### 3.2 Mapped to SaveDecisionPolicy
-This section maps v0 options related to save decisions to their v1 equivalents.
+### 4.2 Mapped to SaveDecisionPolicy
+
 In v0, these options were used when a `save_decision_policy` was not directly
-provided. In v1, these concepts are now encapsulated within specific policies
-from `ocp.training.save_decision_policies`. These policies are passed directly
-via the `save_decision_policy` option during `Checkpointer` initialization.
-Multiple save conditions, which in v0 were configured through various separate
-options, can now be combined into a single `save_decision_policy` using
-`ocp.training.save_decision_policies.AnySavePolicy`.
+provided. In v1, they are policies from `ocp.training.save_decision_policies`,
+passed via `save_decision_policy`. Combine several conditions with
+`AnySavePolicy`.
 
 | v0 Option | v1 Migration Logic | Description |
 | :--- | :--- | :--- |
-| `save_interval_steps` | `FixedIntervalPolicy(interval=int)` | The frequency at <br> which checkpoints should be saved <br> (default=1). Evaluates `step.step % interval == 0`. |
-| `should_save_fn` | Implement `SaveDecisionPolicy` protocol. | Callable to check <br> if a given step can be saved. In v1, <br> this must be implemented as a class <br> obeying the protocol. |
-| `save_on_steps` | `SpecificStepsPolicy(steps=Container[int])` | Optional set of specific steps at which <br> checkpoints should be saved.|
-| `Multiple Save Conditions` | `AnySavePolicy([policy1, policy2])` | Evaluates a sequence of policies and saves <br> if any child policy returns `True`. |
+| `save_interval_steps` | `FixedIntervalPolicy(interval=int)` | Saves when `step % interval == 0`. |
+| `should_save_fn` | Implement `SaveDecisionPolicy` protocol | Must be a class implementing `should_save`. |
+| `save_on_steps` | `SpecificStepsPolicy(steps=Container[int])` | Saves at the given steps. |
+| Multiple save conditions | `AnySavePolicy([policy1, policy2])` | Saves if any child policy returns `True`. |
 
-**Notes:**
+**Implicit `v0` Preemption & Initial Saves**: In `v0`, when `should_save_fn`
+was provided, `save_interval_steps` and `save_on_steps` were silently ignored,
+and `v0` always appended `PreemptionCheckpointingPolicy()` (plus
+`InitialSavePolicy()` for interval/step configs) via `AnySavePolicy`. Include
+them explicitly in `v1` when preserving preemption/first-step behavior.
 
-**Removal of Implicit Priority & Logic Builder**
+**Default Behavior**: If no `save_decision_policy` is provided, Orbax v1
+defaults to `ContinuousCheckpointingPolicy()`, which saves on the first step
+and then as frequently as possible whenever no save is currently in progress.
 
-In v0, Orbax used internal "builder" logic to prioritize certain flags. For
-example, if `should_save_fn` was present, `save_interval_steps` and
-`save_on_steps` were **silently ignored**.
-
-In v1, this implicit prioritizing is **removed**. The `Checkpointer` only
-executes the exact `save_decision_policy` you provide. If you want multiple
-rules to apply, you **must** explicitly combine them using `AnySavePolicy`.
-There are no hidden overrides or priority tiers in v1.
-
-**v1 Migration**:
-
-In v1, you must provide a `SaveDecisionPolicy` directly to the `Checkpointer`
-constructor for custom behavior. Legacy v0 options like `save_interval_steps` or
-`should_save_fn` are no longer supported as constructor arguments and must be
-translated into a policy as shown above.
-
-**Default Behavior**:
-
-If no `save_decision_policy` is provided, Orbax v1 defaults to
-`ContinuousCheckpointingPolicy()`, which saves on the first step and then as
-frequently as possible whenever no save is currently in progress.
+This differs from `v0`, which defaulted to saving every step
+(`save_interval_steps=1`) plus preemption and initial saves.
 
 #### Custom SaveDecisionPolicy Example
+
 If you have a custom saving rule, you can implement the `SaveDecisionPolicy`
 protocol:
 
 ```python
 import math
-import orbax.checkpoint.v1 as ocp
-from typing import Sequence
+from collections.abc import Sequence
+from orbax.checkpoint import v1 as ocp
 
-class PrimeStepSavePolicy(ocp.training.save_decision_policies.SaveDecisionPolicy):
-  def _is_prime(self, n):
+
+class PrimeStepSavePolicy(
+    ocp.training.save_decision_policies.SaveDecisionPolicy
+):
+
+  def _is_prime(self, n: int) -> bool:
     if n <= 1:
       return False
     for i in range(2, int(math.sqrt(n)) + 1):
@@ -230,20 +267,21 @@ class PrimeStepSavePolicy(ocp.training.save_decision_policies.SaveDecisionPolicy
 
   def should_save(
       self,
-      step: ocp.CheckpointMetadata,
-      previous_steps: Sequence[ocp.CheckpointMetadata],
+      step: ocp.training.CheckpointMetadata,
+      previous_steps: Sequence[ocp.training.CheckpointMetadata],
       *,
-      context: ocp.training.save_decision_policies.DecisionContext
+      context: ocp.training.save_decision_policies.DecisionContext,
   ) -> bool:
     # Save checkpoint if step number is prime.
     return self._is_prime(step.step)
 
-# Usage
+
 policy = PrimeStepSavePolicy()
 ckptr = ocp.training.Checkpointer(directory, save_decision_policy=policy)
 ```
 
 #### Aggregating Multiple Save Policies
+
 Use `AnySavePolicy` to trigger a save if **any** of the underlying policies
 evaluate to `True`.
 
@@ -259,63 +297,49 @@ ckptr = ocp.training.Checkpointer(directory, save_decision_policy=save_policy)
 
 ---
 
-### 3.3 Mapped to PreservationPolicy
-This section maps v0 options related to preservation decisions to their v1
-equivalents. In v0, these options were used to determine which checkpoints to
-keep. In v1, these concepts are now encapsulated within specific policies from
-`ocp.training.preservation_policies`. These policies are passed directly via the
-`preservation_policy` option during `Checkpointer` initialization. Multiple
-preservation conditions, which in v0 were configured through various separate
-options, can now be combined into a single `preservation_policy` using
-`ocp.training.preservation_policies.AnyPreservationPolicy`.
+### 4.3 Mapped to PreservationPolicy
+
+In v0, these options determined which checkpoints to keep. In v1, they are
+policies from `ocp.training.preservation_policies`, passed via
+`preservation_policy`. Combine several conditions with `AnyPreservationPolicy`.
 
 | v0 Option | v1 Migration Logic | Description |
 | :--- | :--- | :--- |
-| `max_to_keep` | `LatestN(n=int)` | The number of most recent checkpoints to keep. <br> If `None`, all are preserved. |
-| `keep_period` | `EveryNSteps(interval_steps=int)` | Ensures checkpoints are preserved every n steps. |
-| `keep_time_interval` | `EveryNSeconds(interval_secs=int)` | Ensures checkpoints are preserved at least <br> after the specified time interval. |
-| `should_keep_fn` | Implement a custom `PreservationPolicy`. | Predicate callable to determine survival of <br> a checkpoint. |
-| `best_fn`, <br> `best_mode`, <br> `keep_checkpoints_without_metrics` | **BestN Configuration**: <br> `BestN(` <br> &nbsp;&nbsp;`get_metric_fn=Callable,` <br> &nbsp;&nbsp;`n=int,` <br> &nbsp;&nbsp;`reverse=bool,` <br> &nbsp;&nbsp;`keep_checkpoints_without_metrics=bool` <br> `)` | Maintains checkpoints based on quality metric <br> scores (higher/lower) rather than recency. <br> - `get_metric_fn`: Returns a scalar quality score. <br> - `n`: Map from `max_to_keep`. <br> - `reverse`: `True` for `min`, `False` for `max`. <br> - `keep_checkpoints_without_metrics`: If `False`, <br> checkpoints without metrics are eligible for cleanup. |
-| `Multiple Preservation Rules` | `AnyPreservationPolicy([policy1, policy2])` | Preserves a checkpoint if any underlying <br> child policy suggests preservation. |
-| N/A (New in v1) | `LatestDuration(duration=datetime.timedelta)` | Deletes checkpoints older than the specified duration. |
-| N/A (New in v1) | `EveryNStepsClosest(interval_steps=int)` | Preserves checkpoints at steps closest to multiples <br> of `interval_steps`. |
+| `max_to_keep` | `LatestN(n=int)` | Number of most recent checkpoints to keep. If `None`, all are preserved. |
+| `keep_period` | `EveryNSteps(interval_steps=int)` | Preserves checkpoints every n steps. |
+| `keep_time_interval` | `EveryNSeconds(interval_secs=int)` | Preserves checkpoints at least the given interval apart. |
+| `should_keep_fn` | Implement a custom `PreservationPolicy` | Must be a class implementing `should_preserve`. |
+| `best_fn`, `best_mode`, `keep_checkpoints_without_metrics` | `BestN(get_metric_fn=..., n=..., reverse=..., keep_checkpoints_without_metrics=...)` | Keeps the best `n` by metric. Map `n` from `max_to_keep`; `reverse=True` for `best_mode='min'`. |
+| Multiple preservation rules | `AnyPreservationPolicy([policy1, policy2])` | Preserves a checkpoint if any child policy does. |
+| N/A (new in v1) | `LatestDuration(duration=datetime.timedelta)` | Deletes checkpoints older than the given duration. |
+| N/A (new in v1) | `EveryNStepsClosest(interval_steps=int)` | Preserves checkpoints closest to multiples of `interval_steps`. |
 
-**Notes:**
+**Shift to Explicit Global Preservation**: In v0, flags like `max_to_keep`,
+`keep_period`, and `best_fn` were often **combined automatically**. In v1,
+providing a single policy (e.g., `LatestN(5)`) means **that is the only
+preservation logic active**. To keep the latest 5 AND every 1000 steps, use
+`AnyPreservationPolicy`.
 
-**Shift to Explicit Global Preservation**:
-
-In v0, configuration flags like `max_to_keep`, `keep_period`, and `best_fn` were
-often **automatically combined** by the manager into a single composite logic.
-
-In v1, providing a single policy (e.g., `LatestN(5)`) means **that is the only
-preservation logic active**. If you want to keep the "latest 5" AND "every 1000
-steps", you **must** explicitly use `AnyPreservationPolicy`. Providing
-independent flags is no longer a supported pattern.
-
-**v1 Migration**:
-
-In v1, you must provide a `PreservationPolicy` directly to the `Checkpointer`
-constructor. Legacy v0 options like `max_to_keep` or `keep_period` are no longer
-supported as constructor arguments.
-
-**Default Behavior**:
-
-If no `preservation_policy` is provided, Orbax v1 defaults to
-`ocp.training.preservation_policies.PreserveAll()`, which keeps every
-checkpoint saved.
+**Default Behavior**: If no `preservation_policy` is provided, Orbax v1 defaults
+to `PreserveAll()`—except when `save_decision_policy` includes a
+`ContinuousCheckpointingPolicy` with `target_interval_steps`, in which case it
+preserves all `target_interval_steps` checkpoints plus the latest 2 checkpoints.
 
 #### Custom PreservationPolicy Example
+
 Implementing a custom preservation rule:
 
 ```python
 import math
-import orbax.checkpoint.v1 as ocp
-from typing import Sequence
+from collections.abc import Sequence
+from orbax.checkpoint import v1 as ocp
+
 
 class PrimeStepPreservationPolicy(
     ocp.training.preservation_policies.PreservationPolicy
 ):
-  def _is_prime(self, n):
+
+  def _is_prime(self, n: int) -> bool:
     if n <= 1:
       return False
     for i in range(2, int(math.sqrt(n)) + 1):
@@ -325,20 +349,20 @@ class PrimeStepPreservationPolicy(
 
   def should_preserve(
       self,
-      checkpoints: Sequence[ocp.CheckpointMetadata],
+      checkpoints: Sequence[ocp.training.CheckpointMetadata],
       *,
-      context: ocp.training.preservation_policies.PreservationContext
+      context: ocp.training.preservation_policies.PreservationContext,
   ) -> Sequence[bool]:
     # Return a boolean for each checkpoint indicating survival.
-    # We preserve checkpoints where step number is prime.
     return [self._is_prime(ckpt.step) for ckpt in checkpoints]
 
-# Usage
+
 policy = PrimeStepPreservationPolicy()
 ckptr = ocp.training.Checkpointer(directory, preservation_policy=policy)
 ```
 
 #### Aggregating Multiple Preservation Policies
+
 Use `AnyPreservationPolicy` to ensure a checkpoint is kept if **any** of the
 underlying policies suggest preservation (OR logic).
 
@@ -356,141 +380,179 @@ ckptr = ocp.training.Checkpointer(
 
 ---
 
-### 3.4 Mapped to step_name_format
+### 4.4 Mapped to step_name_format
+
 Naming formats are imported from `ocp.path.step`.
 
 | v0 Option | v1 Migration Logic | Description |
 | :--- | :--- | :--- |
-| `step_prefix`, <br> `step_format_fixed_length`, <br> `single_host_load_and_broadcast` | **standard_name_format Configuration**: <br> `standard_name_format(` <br> &nbsp;&nbsp;`step_prefix=str,` <br> &nbsp;&nbsp;`step_format_fixed_length=int,` <br> &nbsp;&nbsp;`single_host_load_and_broadcast=bool` <br> `)` | Defines naming convention for step directories. <br> - `step_prefix`: simple prefix for checkpoint naming (e.g., `test_0`). <br> - `step_format_fixed_length`: Defines length of zero padding (e.g., `000123`). <br> - `single_host_load_and_broadcast`: If `True`, <br> process 0 lists steps and broadcasts to others. |
+| `step_prefix`, `step_format_fixed_length`, `single_host_load_and_broadcast` | `standard_name_format(step_prefix=..., step_format_fixed_length=..., single_host_load_and_broadcast=...)` | `step_prefix` adds a prefix (e.g., `test_0`); `step_format_fixed_length` zero-pads (e.g., `000123`); `single_host_load_and_broadcast` lists steps on process 0 and broadcasts. |
 
-**v1 Migration**:
-
-In v1, all naming configuration is encapsulated in the `step_name_format`
-object. Legacy v0 strings like `step_prefix` are no longer passed as top-level
-arguments to the `Checkpointer`.
-
-**Default Behavior**:
-
-If no `step_name_format` is provided, Orbax v1 defaults to
-`ocp.path.step.standard_name_format()`, which uses simple integer directory
+**Default Behavior**: If no `step_name_format` is provided, Orbax v1 defaults
+to `ocp.path.step.standard_name_format()`, which uses simple integer directory
 names (e.g., `0`, `1`, `100`).
 
 #### Aggregating Naming Formats (Composite)
-The `composite_name_format` allows you to support multiple reading formats
-while adhering to a single format for writing.
+
+The `composite_name_format` lets free functions (`find_all` / `find_step`)
+search multiple step naming formats while writing a single format (pass the
+same `write_name_format` instance inside `read_name_formats`):
 
 ```python
-# Allow reading 'checkpoint_100' or '100', but always write as 'checkpoint_100'.
+# Find existing 'checkpoint_100' or '100', and build new paths as 'checkpoint_100'.
+write_fmt = ocp.path.step.standard_name_format(step_prefix='checkpoint')
 name_format = ocp.path.step.composite_name_format(
-    write_name_format=ocp.path.step.standard_name_format(
-        step_prefix='checkpoint'
-    ),
+    write_name_format=write_fmt,
     read_name_formats=[
-        ocp.path.step.standard_name_format(step_prefix='checkpoint'),
+        write_fmt,
         ocp.path.step.standard_name_format(step_prefix=None),
-    ]
+    ],
 )
 
-ckptr = ocp.training.Checkpointer(directory, step_name_format=name_format)
+existing_step = name_format.find_step(directory, 100).path
+```
+
+Note that `Checkpointer` currently resolves step paths using `build_name`
+(`write_name_format`) rather than `find_step`.
+
+#### Resolving & Building Step Paths
+
+Avoid manually concatenating `directory / str(step)` or formatting step names
+as strings. Use `Checkpointer` (`ckptr.load(step)`, `ckptr.latest`,
+`ckptr.checkpoints`), `ocp.path.step.find_latest`, or `step_name_format`:
+
+```python
+latest = ocp.path.step.find_latest(directory)
+step_name_format = ocp.path.step.standard_name_format()
+committed_steps = list(step_name_format.find_all(directory))
+existing_step_path = step_name_format.find_step(directory, 100).path
+new_step_path = epath.Path(directory) / step_name_format.build_name(100)
 ```
 
 ---
 
-### 3.5 Managed via Orbax Context
-These environmental settings are set once in the `ocp.Context`.
+### 4.5 Managed via Orbax Context
 
-Note: This table only covers v0 options and isn't comprehensive of all context
-options and fields available for configuration, please see
-`orbax.checkpoint.v1.context.options` for further detail.
+Environmental `CheckpointManagerOptions` fields moved into `ocp.Context` (see
+the [Context Guide][context-guide] for full namespaces and scoping):
 
-| v0 Option | v1 Equivalent | Context Path | Description |
-| :--- | :--- | :--- | :--- |
-| `async_options` | `AsyncOptions` | `Context.async_options` | Configure properties of async behavior. <br> **Note**: `barrier_sync_fn` is removed. |
-| `multiprocessing_options` | `MultiprocessingOptions` | `Context.multiprocessing_options` | Configures multiprocessing behavior <br> (e.g., primary host, barrier prefix). |
-| `file_options` | `FileOptions` | `Context.file_options` | Options to configure checkpoint directories <br> and files. Defaults to `FileOptions()`. |
-| `todelete_full_path` | `todelete_full_path` | `Context.deletion_options.gcs_deletion_options.todelete_full_path` | Path for "soft-deleting" GCS checkpoints. |
+| v0 `CheckpointManagerOptions` Field | v1 `Context` Path | Key Migration Delta |
+| :--- | :--- | :--- |
+| `async_options` | `ctx.asynchronous` | `barrier_sync_fn` is removed (managed automatically). |
+| `multiprocessing_options` | `ctx.multiprocessing` | Set fields directly; do not pass v0 option objects. |
+| `file_options` | `ctx.file` | Adds `path_class` to override `epath`. |
+| `todelete_full_path` | `ctx.deletion.gcs_deletion_options.todelete_full_path` | GCS soft-delete path. |
 
 
-#### Granular Comparison: File & Multiprocessing Options
-
-**Structural Mismatch in v1 Options**
-
-v1 options classes (`FileOptions`, `MultiprocessingOptions`, `AsyncOptions`)
-are designed with a stricter API:
-
-`v1.FileOptions` is a fresh implementation. Unlike `AsyncOptions` which is an
-extension, `FileOptions` has a different internal structure.
-
-**MultiprocessingOptions**
-
-*   **Removal of `barrier_sync_fn`**: Orbax now manages process synchronization
-    automatically using `jax.distributed_client` or thread-safe local fallback.
-
-**FileOptions**
-
-*   **Definition**: `v1.FileOptions` focuses on environmental/I/O settings
-    rather than training lifecycle flags.
-
-*   **Added in v1**:
-    *   `path_class`: Ability to override the `epath` implementation.
-
-While v1 options provide a `.v0()` method for internal conversion, users
-should manually reconstruct their `v1.FileOptions` to ensure that flags are
-correctly configured within the `Context`.
+Note: `Checkpointer` retains its constructor `Context`; a surrounding
+`with ctx:` block overrides it for `save` and `load`, but not for `delete`.
 
 ---
 
-### 3.6 Defaulted and Unsupported v0 Configuration Options
-The following options have either been made default or are no longer supported.
+### 4.6 Defaulted and Unsupported v0 Configuration Options
 
-| v0 Option | V1 Behavior |
+The following options have either been made default or are no longer
+supported.
+
+| v0 Option | v1 Behavior |
 | :--- | :--- |
-| `create` | Directory creation is now enabled by default. Orbax will <br> attempt to create the checkpoint directory if it does not <br> already exist. |
-| `save_root_metadata` | Root metadata management is now internalized by default. |
+| `create` | Directory creation is enabled by default. |
+| `save_root_metadata` | Root metadata management is internalized by default. |
 | `prevent_write_metrics` | Metrics persistence is managed to ensure integrity. |
 | `check_storage_locality` | Always checks and logs network locality. |
-| `enable_background_delete`| Deletion is managed internally; no longer configurable. |
-| `read_only` | Behavior unsupported entirely. |
-| `enable_per_process_directory_creation` | Behavior unsupported entirely. |
-| `enable_should_save_is_saving_in_progress_check` | Behavior unsupported entirely. |
-| `temporary_path_class` | Unsupported. Orbax now automatically determines the correct atomicity protocol based on the filesystem backend to prevent misconfiguration. |
+| `enable_background_delete` | Not configurable. Use `delete_async` for background deletion. |
+| `read_only` | Unsupported. Use `ocp.path.step.find_latest` and free `ocp.load` for read-only access. |
+| `enable_per_process_directory_creation` | Unsupported. |
+| `enable_should_save_is_saving_in_progress_check` | Unsupported. |
+| `temporary_path_class` | Unsupported. Orbax determines the atomicity protocol from the filesystem backend. |
 
 ---
 
-#### 3.7 Explicit Async Control
+### 4.7 Explicit Async Control
 
 | v0 Option | v1 Equivalent |
 | :--- | :--- |
 | `enable_async_checkpointing` | Manual Delegation |
 
 In v1, we avoid ambiguous "global" async flags. If you previously set
-`enable_async_checkpointing=True`, you should now use the `save_*_async`
-methods, which return an `AsyncResponse` object on which you can call
-`.result()` to block until completion. If you previously set
-`enable_async_checkpointing=False`, you should use the synchronous `save_*`.
+`enable_async_checkpointing=True`, use the `save_*_async` methods. They return
+an `AsyncResponse` when a save is started, or `None` when the save policy skips
+the step. Call `.result()` on the response to wait for the save and raise any
+error from it; `ckptr.wait()` and `close()` wait for all pending saves. If you
+previously set `enable_async_checkpointing=False`, use the synchronous `save_*`.
+
+`Checkpointer` is not thread-safe. In multi-process runs, call its methods in
+the same order on every process.
 
 ---
 
-## 4. Common Migration Pitfalls
+## 5. Saving, Duplicates, Preemption & Managed Deletion
 
-- v1 options (like `MultiprocessingOptions`) are `kw_only=True`. Use:
-  `MultiprocessingOptions(primary_host=0)` instead of
+### 5.1 Duplicate Steps (`StepAlreadyExistsError`), `force`, and `overwrite`
+
+v0 returned `False` when asked to save a step that already existed. v1 raises
+`ocp.training.errors.StepAlreadyExistsError`, and checks this before the save
+policy runs. If your loop may save the same step twice (for example, a final
+save on an interval step), catch that error.
+
+`force=True` saves even if the policy would skip the step. `overwrite=True`
+replaces an existing step.
+
+### 5.2 Step `0` and `.latest`
+
+`ckptr.latest` is `None` when there are no checkpoints. Step `0` is a valid
+checkpoint, so check `ckptr.latest is not None` rather than the truthiness of
+the step number. For read-only step discovery without creating a `Checkpointer`,
+`ocp.path.step.find_latest(directory)` follows the same `is not None` contract.
+
+### 5.3 Preemption Sync & Save Policy
+
+`Checkpointer` has no `reached_preemption`. To save on preemption, include
+`PreemptionCheckpointingPolicy()` in `save_decision_policy`. To coordinate loop
+exit across hosts on preemption, use
+`jax.experimental.multihost_utils.reached_preemption_sync_point(step)`.
+
+### 5.4 Managed Deletion
+
+Use `ckptr.delete` and `ckptr.delete_async` to delete checkpoints in a training
+run. They wait for pending saves and keep `ckptr.checkpoints` up to date.
+
+```python
+ckptr.delete(step)
+ckptr.delete_async(step).result()
+
+# Delete one item and keep the rest of the step loadable.
+ckptr.delete(step, checkpointable_name='optimizer')
+```
+
+- Both return `True` if something was deleted, and `False` if the target was
+  already gone and `missing_ok=True`.
+- Explicit deletion ignores `preservation_policy`.
+
+---
+
+## 6. Common Migration Pitfalls & Best Practices
+
+### Common Migration Pitfalls
+
+- **Keyword-only options**: v1 option classes (like `MultiprocessingOptions`)
+  are `kw_only=True`. Use `MultiprocessingOptions(primary_host=0)` instead of
   `MultiprocessingOptions(0)`.
-- **Modifying Immutable Options**:
-  v1 options are `frozen=True`. Use
-  `dataclasses.replace(options, timeout_secs=100)`.
-- **Forgotten Preservation Policy**:
-  Failing to pass one to v1 `Checkpointer` results in unlimited growth.
+- **Modifying options in use**: Set `Context` options before entering
+  `with ctx:` or passing it to `Checkpointer`. Changing them while the context
+  is active raises `RuntimeError`.
+- **Forgotten Preservation Policy**: Unless `save_decision_policy` configures
+  `ContinuousCheckpointingPolicy(target_interval_steps=...)`, omitting
+  `preservation_policy` preserves every saved checkpoint indefinitely.
 
----
+### Best Practices for v1 Configuration
 
-## 5. Best Practices for v1 Configuration
+1. **Use `ocp.Context` for Environment-Level Settings**: Set async or
+   multiprocessing options once at your task entry point.
+2. **Explicitly Manage Policies**: Always pass explicit `SaveDecisionPolicy`
+   and `PreservationPolicy` objects.
+3. **Prefer Context Manager for `Checkpointer`**: Use
+   `with ocp.training.Checkpointer(directory) as ckptr:` to ensure `close()`.
 
-1. **Use `ocp.Context` for Environment-Level Settings**:
-   Set `AsyncOptions` or `MultiprocessingOptions` once at your task entry
-   point.
-2. **Explicitly Manage Policies**:
-   Always pass explicit `SaveDecisionPolicy` and `PreservationPolicy` objects.
-3. **Prefer Context Manager for `Checkpointer`**:
-   Use `with ocp.training.Checkpointer(directory) as ckptr:` to ensure
-   `close()`.
+[free-migration]: https://orbax.readthedocs.io/en/latest/guides/checkpoint/v1/orbax_v0_to_v1_migration.html
+[context-guide]: https://orbax.readthedocs.io/en/latest/guides/checkpoint/v1/context.html
