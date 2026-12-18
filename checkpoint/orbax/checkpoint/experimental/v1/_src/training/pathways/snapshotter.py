@@ -349,10 +349,12 @@ class Snapshotter:
       abstract_state: tree_types.PyTree,
       *,
       reset_snapshot_state: bool = True,
-  ) -> tree_types.PyTree:
-    """Move arrays from workers onto TPU devices.
+  ) -> tree_types.PyTree | None:
+    """Moves arrays from workers onto TPU devices.
 
     Uses `abstract_state.sharding` to properly re-partition onto the new mesh.
+    Callers should await any ongoing snapshots (e.g. via `join()`) before
+    checking `latest` or calling `load()`.
 
     Args:
       abstract_state: An abstract representation of the state, used to provide
@@ -361,19 +363,30 @@ class Snapshotter:
         contain only the returned restored state (in host-pinned memory).
 
     Returns:
-      The restored array state.
+      The restored array state, or `None` if no snapshot is saved or all
+      snapshot replicas are inactive (clearing that unusable snapshot).
 
     Raises:
-      RuntimeError: If no snapshots are available to restore from.
+      jax.errors.JaxRuntimeError: If a JAX or Pathways runtime error occurs.
+      ValueError: If `abstract_state` does not match the snapshot structure or
+        shapes.
     """
+    self.join()
     with self._lock:
       if self._latest_snapshot is None:
-        raise RuntimeError("No snapshots available to restore from.")
+        return None
       replica_trees, step = self._latest_snapshot
 
     active_trees = [tree for tree in replica_trees if _is_replica_active(tree)]
     if not active_trees:
-      raise RuntimeError("No active replicas found.")
+      logging.warning("No active snapshot replicas found at step %d.", step)
+      with self._lock:
+        if (
+            self._latest_snapshot is not None
+            and self._latest_snapshot[0] is replica_trees
+        ):
+          self._latest_snapshot = None
+      return None
 
     # TODO(b/574655289): Pathways on Cloud workers crash on cross-slice
     # transfers of pinned_host buffers over RpcTransport ("Attempting to
@@ -409,6 +422,7 @@ class Snapshotter:
 
     if reset_snapshot_state:
       new_snapshot_state = self._to_snapshot_state(restored_state)
+      jax.block_until_ready(_extract_arrays(new_snapshot_state))
       with self._lock:
         self._latest_snapshot = (new_snapshot_state, step)
 

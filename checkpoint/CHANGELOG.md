@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - #v1 Remove the `step` argument from `training.Checkpointer.cancel()`; it
   always cancels the single in-flight save and cleans up its state.
+- #v1 Change `v1.training.pathways.Snapshotter.load()` to return `None` when no
+  snapshot is saved or no active snapshot replica is available (instead of
+  raising `RuntimeError`), and wait for the reset snapshot transfer when
+  `reset_snapshot_state=True`.
 - #v1 SafeTensors loads are faster. File headers are reused across loads of
   an unchanged file, read threads copy their own data, and each tensor goes to
   its devices as soon as its bytes have arrived.

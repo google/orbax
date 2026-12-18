@@ -61,6 +61,9 @@ class SnapshotterBenchmark(benchmarks_core.BenchmarksGenerator):
 
     Returns:
       The test result containing measured metrics.
+
+    Raises:
+      RuntimeError: If a snapshot load fails to restore the expected step.
     """
     metrics = metric_lib.Metrics()
     options = context.options
@@ -137,6 +140,16 @@ class SnapshotterBenchmark(benchmarks_core.BenchmarksGenerator):
         jax.block_until_ready(restored_down)
       if load_down_trace is not None:
         jax.profiler.stop_trace()
+      latest_down = snapshot_mgr.latest
+      if (
+          restored_down is None
+          or latest_down is None
+          or latest_down.step != step
+      ):
+        raise RuntimeError(
+            f"load_scale_down failed: expected step {step}, got"
+            f" {latest_down} (restored_down is None: {restored_down is None})."
+        )
 
       abstract_restored_down = jax.tree.map(
           ocp.arrays.to_shape_dtype_struct, restored_down
@@ -169,6 +182,16 @@ class SnapshotterBenchmark(benchmarks_core.BenchmarksGenerator):
         jax.block_until_ready(restored_up)
       if load_up_trace is not None:
         jax.profiler.stop_trace()
+      latest_up = snapshot_mgr_up.latest
+      if (
+          restored_up is None
+          or latest_up is None
+          or latest_up.step != step + 1000
+      ):
+        raise RuntimeError(
+            f"load_scale_up failed: expected step {step + 1000}, got"
+            f" {latest_up} (restored_up is None: {restored_up is None})."
+        )
 
       abstract_restored_up = jax.tree.map(
           ocp.arrays.to_shape_dtype_struct, restored_up
