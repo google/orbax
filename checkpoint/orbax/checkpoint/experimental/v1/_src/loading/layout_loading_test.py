@@ -334,12 +334,15 @@ class LayoutLoadingTest(parameterized.TestCase):
     np.testing.assert_array_equal(restored.weights, state.weights)
     self.assertEqual(restored.step, 3)
 
-  def test_load_with_abstract_mesh(self):
+  @parameterized.named_parameters(
+      ('raw_pytree', False),
+      ('checkpoint_metadata', True),
+  )
+  def test_load_with_abstract_mesh(self, wrap_in_metadata: bool):
     # Tests that load works with abstract_state containing an
-    # AbstractMesh, similar to the pattern used whent loading NNX models.
+    # AbstractMesh, similar to the pattern used when loading NNX models.
     # See:
     # https://flax.readthedocs.io/en/stable/guides/checkpointing.html#restore-checkpoints
-    # """
 
     # The functionality being tested depends on jax.sharding.get_mesh being
     # available in the current JAX version.
@@ -361,17 +364,72 @@ class LayoutLoadingTest(parameterized.TestCase):
             (8, 8), jnp.float32, sharding=abstract_mesh_sharding
         )
     }
+    if wrap_in_metadata:
+      abstract_state = metadata_types.CheckpointMetadata(
+          path=save_path, metadata=abstract_pytree
+      )
+    else:
+      abstract_state = abstract_pytree
 
     # Load with a concrete mesh context and validate.
     concrete_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('x', 'y'))
     with jax.set_mesh(concrete_mesh):
-      loaded = loading.load(save_path, abstract_state=abstract_pytree)
+      loaded = loading.load(save_path, abstract_state=abstract_state)
 
     # Convert to numpy for comparison with the original numpy 'data'
     loaded_np = jax.tree.map(np.array, loaded)
     test_utils.assert_tree_equal(self, data, loaded_np)
     # Verify the loaded array has the concrete sharding/devices
     self.assertEqual(loaded['w'].sharding.mesh, concrete_mesh)
+
+  @parameterized.named_parameters(
+      ('raw_checkpointables', False),
+      ('checkpoint_metadata', True),
+  )
+  def test_load_checkpointables_with_abstract_mesh(
+      self, wrap_in_metadata: bool
+  ):
+    if not hasattr(jax.sharding, 'get_mesh'):
+      self.skipTest('Current JAX version does not support get_mesh.')
+
+    data = {'state': {'w': np.ones((8, 8), dtype=np.float32)}}
+    save_path = (
+        epath.Path(self.test_dir.full_path) / 'abstract_mesh_checkpointables'
+    )
+    saving.save_checkpointables(save_path, data)
+
+    abstract_mesh = jax.sharding.AbstractMesh(
+        axis_sizes=(1, 1), axis_names=('x', 'y')
+    )
+    abstract_mesh_sharding = NamedSharding(abstract_mesh, P('x', 'y'))
+    abstract_checkpointables = {
+        'state': {
+            'w': jax.ShapeDtypeStruct(
+                (8, 8), jnp.float32, sharding=abstract_mesh_sharding
+            )
+        }
+    }
+    if wrap_in_metadata:
+      abstract_checkpointables = metadata_types.CheckpointMetadata(
+          path=save_path, metadata=abstract_checkpointables
+      )
+
+    concrete_mesh = Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ('x', 'y'))
+    with jax.set_mesh(concrete_mesh):
+      loaded = loading.load_checkpointables(
+          save_path, abstract_checkpointables=abstract_checkpointables
+      )
+
+    loaded_np = jax.tree.map(np.array, loaded)
+    test_utils.assert_tree_equal(self, data, loaded_np)
+    self.assertEqual(loaded['state']['w'].sharding.mesh, concrete_mesh)
+
+  def test_load_with_empty_checkpoint_metadata(self):
+    metadata = metadata_types.CheckpointMetadata(
+        path=self.orbax_pytree_path, metadata=None
+    )
+    loaded = loading.load(self.orbax_pytree_path, abstract_state=metadata)
+    test_utils.assert_tree_equal(self, self.object_to_save, loaded)
 
 
 if __name__ == '__main__':

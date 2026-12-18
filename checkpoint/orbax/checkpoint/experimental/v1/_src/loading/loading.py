@@ -100,9 +100,7 @@ def _standardize_abstract_checkpointables(
 
   if isinstance(abstract_checkpointables, CheckpointMetadata):
     abstract_checkpointables = abstract_checkpointables.metadata
-  elif abstract_checkpointables is not None and hasattr(
-      jax.sharding, 'get_mesh'
-  ):
+  if abstract_checkpointables is not None and hasattr(jax.sharding, 'get_mesh'):
     # jax.sharding.get_mesh() was recently added so check to ensure that we
     # don't crash on older versions.
     return jax.tree_util.tree_map(
