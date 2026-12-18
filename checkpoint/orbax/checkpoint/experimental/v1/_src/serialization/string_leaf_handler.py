@@ -104,6 +104,7 @@ class StringLeafHandler(types.LeafHandler[str, AbstractString]):
       await asyncio.gather(*write_coros)
       await txn.commit_async()
 
+    # TODO(b/598255820): Do not ignore cancellation here; fix in follow up.
     async with cancellation.ignore_cancellation(
         'StringLeafHandler._background_serialize'
     ):
@@ -166,6 +167,7 @@ class StringLeafHandler(types.LeafHandler[str, AbstractString]):
     Returns:
       The deserialized sequence of scalar values as leaves.
     """
+    # TODO(b/598256539): Support cancellation as part of async loading.
     return self._background_deserialize(params, deserialization_context)
 
   async def metadata(

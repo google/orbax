@@ -26,12 +26,13 @@ deferred until `is_pathways_backend()` returns True.
 Pathways dependencies should not be added to this file.
 """
 
+from orbax.checkpoint.experimental.v1._src.context import context as context_lib
+from orbax.checkpoint.experimental.v1._src.synchronization import multihost
 from orbax.checkpoint.v0._src.serialization import jax_array_handlers
 from orbax.checkpoint.v0._src.serialization import pathways_handler_registry
 from orbax.checkpoint.v0._src.serialization import pathways_types
 from orbax.checkpoint.v0._src.serialization import type_handlers
-from orbax.checkpoint.experimental.v1._src.context import context as context_lib
-from orbax.checkpoint.experimental.v1._src.synchronization import multihost
+
 
 _PATHWAYS_IMPORT_ERROR_MSG = """
 Failed to import Pathways dependencies. Please ensure you have
@@ -104,24 +105,6 @@ def get_array_handler(
           **load_and_broadcast_kwargs,  # pyrefly: ignore[bad-argument-type]
       )
     return jax_array_handlers.ArrayHandler(dispatcher=None, **common_kwargs)
-
-
-def get_numpy_handler(
-    context: context_lib.Context | None = None,
-) -> type_handlers.NumpyHandler:
-  """Returns the TypeHandler for Numpy arrays."""
-  deepcopy_host_arrays = (
-      context.memory_options.deepcopy_host_arrays
-      if context is not None
-      else True
-  )
-  if multihost.is_pathways_backend():
-    return pathways_handler_registry.get_pathways_numpy_handler(
-        deepcopy_host_arrays=deepcopy_host_arrays
-    )
-  return type_handlers.NumpyHandler(
-      deepcopy_host_arrays=deepcopy_host_arrays
-  )
 
 
 def get_scalar_handler() -> type_handlers.ScalarHandler:
