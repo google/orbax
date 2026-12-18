@@ -18,111 +18,28 @@ The primary purpose of this handler is to provide serialization and
 deserialization for scalar values.
 """
 
-import asyncio
-from typing import Awaitable, Sequence, Type
+from collections.abc import Awaitable, Callable, Sequence
+import typing
+from typing import Any
 
 from absl import logging
-import jax.numpy as jnp
+from jax import numpy as jnp
 import numpy as np
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
-from orbax.checkpoint.experimental.v1._src.serialization import options_resolution
-from orbax.checkpoint.experimental.v1._src.serialization import registration
+from orbax.checkpoint.experimental.v1._src.serialization import numpy_leaf_handler
 from orbax.checkpoint.experimental.v1._src.serialization import types
-from orbax.checkpoint.experimental.v1._src.synchronization import compatibility
-from orbax.checkpoint.v0._src.serialization import type_handlers as type_handlers_v0
 
 
 Scalar = types.Scalar
 AbstractScalar = types.AbstractScalar
 ScalarSerializationParam = types.SerializationParam[Scalar]
 ScalarDeserializationParam = types.DeserializationParam[AbstractScalar]
+AbstractArray = types.AbstractArray
+NumpySerializationParam = numpy_leaf_handler.NumpySerializationParam
+NumpyDeserializationParam = numpy_leaf_handler.NumpyDeserializationParam
 
 
-def _create_v0_scalar_handler() -> type_handlers_v0.ScalarHandler:
-  """Creates a V0 ScalarHandler."""
-  return registration.get_scalar_handler()
-
-
-def _create_v0_saving_paraminfo(
-    param: ScalarSerializationParam,
-    context: context_lib.Context,
-    serialization_context: types.SerializationContext,
-) -> type_handlers_v0.ParamInfo:
-  """Creates a V0 ParamInfo from V1 params andn contexts for saving."""
-
-  saving_options = context.array_options.saving
-
-  return type_handlers_v0.ParamInfo(
-      name=param.name,
-      parent_dir=serialization_context.parent_dir.path,
-      byte_limiter=serialization_context.byte_limiter,
-      device_host_byte_limiter=serialization_context.device_host_byte_limiter,
-      is_ocdbt_checkpoint=saving_options.use_ocdbt,
-      use_zarr3=saving_options.use_zarr3,
-      use_compression=saving_options.use_compression,
-      ocdbt_target_data_file_size=saving_options.ocdbt_target_data_file_size,
-      ts_context=serialization_context.ts_context,
-      value_typestr="scalar",
-      keypath=param.keypath,
-  )
-
-
-def _create_v0_savearg(
-    param: ScalarSerializationParam,
-    context: context_lib.Context,
-) -> type_handlers_v0.SaveArgs:
-  """Creates a V0 SaveArgs from V1 params and context for saving."""
-  storage_options = options_resolution.resolve_storage_options(
-      param.keypath, param.value, context.array_options.saving
-  )
-  return type_handlers_v0.SaveArgs(
-      dtype=np.dtype(storage_options.dtype) if storage_options.dtype else None,
-      chunk_byte_size=storage_options.chunk_byte_size,
-      shard_axes=storage_options.shard_axes,  # pyrefly: ignore[bad-argument-type]
-  )
-
-
-def _create_v0_restore_paraminfo(
-    param: types.DeserializationParam[
-        AbstractScalar | Type[AbstractScalar] | None
-    ],
-    context: context_lib.Context,
-    deserialization_context: types.DeserializationContext,
-) -> type_handlers_v0.ParamInfo:
-  """Creates a V0 ParamInfo from V1 params and contexts for loading."""
-
-  loading_options = context.array_options.loading
-
-  return type_handlers_v0.ParamInfo(
-      name=param.name,
-      parent_dir=deserialization_context.parent_dir,
-      skip_deserialize=False,
-      byte_limiter=deserialization_context.byte_limiter,
-      is_ocdbt_checkpoint=deserialization_context.ocdbt_checkpoint,
-      ts_context=deserialization_context.ts_context,
-      raise_array_data_missing_error=loading_options.raise_array_data_missing_error,
-      use_zarr3=deserialization_context.zarr3_checkpoint,
-      keypath=param.keypath,
-  )
-
-
-def _create_v0_restorearg(
-    param: ScalarDeserializationParam,
-) -> type_handlers_v0.RestoreArgs:
-  """Creates a V0 RestoreArgs from V1 params."""
-  if isinstance(param.value, Scalar):
-    # users pass values direclty
-    restore_type = type(param.value)
-  else:
-    restore_type = param.value
-
-  logging.vlog(1, "setting restore_type: %r", restore_type)
-  return type_handlers_v0.RestoreArgs(
-      restore_type=restore_type,
-  )
-
-
-def _np_dtype_to_python_type(dtype):
+def _np_dtype_to_python_type(dtype: types.DType):
   """Converts dtype by checking its fundamental type."""
   if np.issubdtype(dtype, np.integer):
     return int
@@ -140,11 +57,9 @@ class ScalarLeafHandler(types.LeafHandler[Scalar, AbstractScalar]):
       *,
       context: context_lib.Context | None = None,
   ):
-    self._context = (
-        context if context is not None else context_lib.get_context()
+    self._numpy_leaf_handler = numpy_leaf_handler.NumpyLeafHandler(
+        context=context,
     )
-    self._handler_impl = _create_v0_scalar_handler()
-
     logging.vlog(1, "ScalarLeafHandler created.")
 
   async def serialize(
@@ -159,26 +74,18 @@ class ScalarLeafHandler(types.LeafHandler[Scalar, AbstractScalar]):
       serialization_context: SerializationContext for the scalar leaf handler.
 
     Returns:
-      Sequence of commit futures which can be awaited to complete the save
-      operation.
+      Awaitable (returning None) which can be awaited to indicate save
+      completion.
     """
-    values = [p.value for p in params]
-    paraminfos = [
-        _create_v0_saving_paraminfo(p, self._context, serialization_context)
+    # TODO(cpgaffney): Type conversion introduces potentially unexpected
+    # behavior for users, e.g. StorageOptions callback may condition on value
+    # type, which we change under the hood.
+    numpy_params = [
+        NumpySerializationParam(keypath=p.keypath, value=np.asarray(p.value))
         for p in params
     ]
-    saveargs = [_create_v0_savearg(p, self._context) for p in params]
-
-    commit_futures = await self._handler_impl.serialize(
-        values, paraminfos, saveargs  # pyrefly: ignore[bad-argument-type]
-    )
-    assert commit_futures
-
-    return compatibility.FuturesAwaitable(
-        commit_futures,
-        lambda: compatibility.async_futures(
-            commit_futures, operation_name="ScalarLeafHandler._async_futures"
-        ),
+    return await self._numpy_leaf_handler.serialize(
+        numpy_params, serialization_context
     )
 
   async def deserialize(
@@ -196,17 +103,30 @@ class ScalarLeafHandler(types.LeafHandler[Scalar, AbstractScalar]):
     Returns:
       The deserialized sequence of scalar values as leaves.
     """
-
-    # validate all parameters
-    paraminfos = [
-        _create_v0_restore_paraminfo(p, self._context, deserialization_context)  # pyrefly: ignore[bad-argument-type]
-        for p in params
-    ]
-    restoreargs = [_create_v0_restorearg(p) for p in params]
-
-    return asyncio.create_task(
-        self._handler_impl.deserialize(paraminfos, restoreargs)
+    load_awaitable = await self._numpy_leaf_handler.deserialize(
+        [NumpyDeserializationParam(keypath=p.keypath) for p in params],
+        deserialization_context,
     )
+
+    async def unpack_as_scalars() -> Sequence[Scalar]:
+      results = await load_awaitable
+      for r in results:
+        if r.ndim != 0:
+          raise ValueError("Restored result is not a scalar.")
+      scalars: list[Scalar] = [r.item() for r in results]
+      for i, param in enumerate(params):
+        # Cast to the intended `restore_type` if it is provided.
+        if param.value is not None:
+          abstract_t = (
+              param.value
+              if isinstance(param.value, type)
+              else type(param.value)
+          )
+          abstract_t = typing.cast(Callable[[Any], Scalar], abstract_t)
+          scalars[i] = abstract_t(scalars[i])
+      return scalars
+
+    return unpack_as_scalars()
 
   async def metadata(
       self,
@@ -223,31 +143,24 @@ class ScalarLeafHandler(types.LeafHandler[Scalar, AbstractScalar]):
     Returns:
       Sequence of ScalarMetadata for each provided DeserializationParam.
     """
-    paraminfos = [
-        _create_v0_restore_paraminfo(p, self._context, deserialization_context)  # pyrefly: ignore[bad-argument-type]
-        for p in params
-    ]
+    metadatas = await self._numpy_leaf_handler.metadata(
+        params, deserialization_context
+    )
 
-    async def _convert_to_scalar_metadata() -> Sequence[AbstractScalar]:
-      v0_metadatas = await self._handler_impl.metadata(paraminfos)
+    def _to_abstract_scalar(meta: AbstractArray) -> AbstractScalar:
+      if meta.dtype is None:
+        # this shouldn't happen even though the dtype is Optional,
+        # but each scalar should have a dtype.
+        raise ValueError(
+            "Internal error encountered when getting scalar metadata: dtype is"
+            " None"
+        )
 
-      def _get_type(meta: type_handlers_v0.ScalarMetadata):
-        if meta.dtype is None:
-          # this shouldn't happen even though ScalarMetadata.dtype is Optional,
-          # but each scalar should have a dtype.
-          raise ValueError("dtype is None")
+      if isinstance(meta.dtype, (np.dtype | jnp.dtype)):
+        t = _np_dtype_to_python_type(meta.dtype)
+      else:
+        t = meta.dtype
 
-        if isinstance(meta.dtype, (np.dtype | jnp.dtype)):
-          t = _np_dtype_to_python_type(meta.dtype)
-        else:
-          t = meta.dtype
+      return t(0)
 
-        return t(0)
-
-      ret = [_get_type(meta) for meta in v0_metadatas]
-
-      logging.vlog(1, "scalar_metadata: %r", ret)
-
-      return ret
-
-    return await _convert_to_scalar_metadata()
+    return [_to_abstract_scalar(meta) for meta in metadatas]

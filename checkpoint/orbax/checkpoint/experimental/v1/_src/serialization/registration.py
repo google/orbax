@@ -105,10 +105,3 @@ def get_array_handler(
           **load_and_broadcast_kwargs,  # pyrefly: ignore[bad-argument-type]
       )
     return jax_array_handlers.ArrayHandler(dispatcher=None, **common_kwargs)
-
-
-def get_scalar_handler() -> type_handlers.ScalarHandler:
-  """Returns the TypeHandler for scalars."""
-  if multihost.is_pathways_backend():
-    return pathways_handler_registry.get_pathways_scalar_handler()
-  return type_handlers.ScalarHandler()
