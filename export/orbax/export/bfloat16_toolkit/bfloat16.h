@@ -18,13 +18,17 @@ limitations under the License.
 
 #include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
+#include "third_party/absl/base/attributes.h"
 #include "third_party/absl/container/flat_hash_set.h"
 #include "third_party/absl/status/status.h"
 #include "third_party/absl/status/statusor.h"
 #include "orbax/export/bfloat16_toolkit/converter_options.proto.h"
 #include "orbax/export/bfloat16_toolkit/converter_options_v2.proto.h"
 #include "orbax/export/bfloat16_toolkit/function_tree.h"
+#include "tensorflow/core/framework/graph.proto.h"
 #include "tensorflow/core/graph/graph.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/protobuf/meta_graph.proto.h"
@@ -34,6 +38,7 @@ namespace orbax {
 
 using ConverterOptions = ::orbax::ConverterOptions;
 using BFloat16OptimizationOptions = ::orbax::BFloat16OptimizationOptions;
+using InternalOptions = ::orbax::InternalOptions;
 
 // Convert a Function to bfloat16.
 absl::Status FuncFloatToBFloat16(
@@ -49,11 +54,14 @@ absl::Status ApplyBFloat16Optimization(
     DeviceAgnosticBFloat16Scope bfloat16_scope, const ConverterOptions& options,
     FunctionInfo* bfloat16_func);
 
-// Convert a Function or its ancester to bfloat16, and this is for TF2.0.
+// Converts `xla_function_info` (or its ancestor, depending on scope) to
+// bfloat16 for TF2 models. `signature_def` is optional; `internal_options`
+// must specify input/output model dirs when `convert_checkpoint` is enabled.
 absl::Status ApplyBfloat16OptimizationV2(
-    BFloat16OptimizationOptions bfloat16_options,
+    const BFloat16OptimizationOptions& bfloat16_options,
     FunctionInfo* xla_function_info,
-    std::map<string, tensorflow::SignatureDef>* signature_def);
+    std::map<std::string, tensorflow::SignatureDef>* signature_def = nullptr,
+    const InternalOptions& internal_options = InternalOptions());
 
 // Given a GraphDef, create a FunctionInfo that can be used to interact with
 // the V1 converter. Changes to the FunctionInfo will only be preserved if
@@ -61,7 +69,20 @@ absl::Status ApplyBfloat16OptimizationV2(
 // This is forked from
 // 
 absl::StatusOr<std::unique_ptr<FunctionInfo>> GetFunctionInfoFromGraphDef(
-    GraphDef& graph_def);
+    const GraphDef& graph_def);
+
+// Serializes root `function_info` (materializing mutated child functions via
+// LazyUpdate) to a GraphDef. Returns InvalidArgumentError if `function_info`
+// is not the root or has a null graph.
+absl::StatusOr<GraphDef> UpdateGraphDefUsingFunctionInfo(
+    FunctionInfo& function_info);
+
+// Finds top-level TPU or XLA GPU functions in `function_info`. Returns
+// InvalidArgumentError if both TPU and XLA GPU functions exist. Returned
+// pointers are non-owning and remain valid only for the lifetime of
+// `function_info`.
+absl::StatusOr<std::vector<FunctionInfo*>> GetXlaFunctionInfo(
+    FunctionInfo& function_info ABSL_ATTRIBUTE_LIFETIME_BOUND);
 
 namespace internal {
 
