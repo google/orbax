@@ -282,6 +282,15 @@ class ReachedPreemptionTest(parameterized.TestCase):
 
 class BackendDetectionTest(parameterized.TestCase):
 
+  def test_resolve_barrier_key(self):
+    with mock.patch.object(
+        multihost,
+        '_unique_barrier_key',
+        autospec=True,
+        side_effect=lambda key: f'scoped:{key}',
+    ):
+      self.assertEqual(multihost.resolve_barrier_key('bar'), 'scoped:bar')
+
   def test_pathways_backend_detection_uses_default_backend(self):
     tree = {'bar': [5, 12]}
     with (

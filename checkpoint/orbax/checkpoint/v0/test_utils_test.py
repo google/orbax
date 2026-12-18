@@ -34,6 +34,10 @@ class BarrierCompatibleTest(parameterized.TestCase):
         expected_key,
         multihost._unique_barrier_key('foo'),
     )
+    self.assertEqual(
+        multihost.resolve_barrier_key('foo'),
+        multihost._unique_barrier_key('foo'),
+    )
     self.assertIn(
         'foo',
         multihost._unique_barrier_key('footest_path_permission_mode'),

@@ -25,13 +25,15 @@ from jax import sharding
 import jax.numpy as jnp
 import numpy as np
 from orbax.checkpoint import test_utils
-from orbax.checkpoint.v0._src.logging import monitoring
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
 from orbax.checkpoint.experimental.v1._src.loading import loading
 from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types
+from orbax.checkpoint.experimental.v1._src.saving import execution as saving_execution
 from orbax.checkpoint.experimental.v1._src.saving import saving
+from orbax.checkpoint.experimental.v1._src.synchronization import synchronization
+from orbax.checkpoint.v0._src.logging import monitoring
 import safetensors.numpy
 
 
@@ -430,6 +432,33 @@ class LayoutLoadingTest(parameterized.TestCase):
     )
     loaded = loading.load(self.orbax_pytree_path, abstract_state=metadata)
     test_utils.assert_tree_equal(self, self.object_to_save, loaded)
+
+  @parameterized.parameters(2, None)
+  def test_save_and_load_forward_primary_host(self, primary_host):
+    ctx = context_lib.Context()
+    ctx.multiprocessing_options.barrier_sync_key_prefix = 'run'
+    ctx.multiprocessing_options.primary_host = primary_host
+    expected_kwargs = dict(
+        prefix='run', processes=None, primary_host=primary_host
+    )
+    with (
+        ctx,
+        mock.patch.object(
+            synchronization,
+            'synchronize_next_operation_id',
+            autospec=True,
+        ) as sync_op_id,
+        mock.patch.object(
+            saving_execution,
+            '_execute_save_checkpointables',
+            autospec=True,
+        ),
+    ):
+      saving.save_async(self.orbax_pytree_path, self.object_to_save)
+      sync_op_id.assert_awaited_once_with(**expected_kwargs)
+      sync_op_id.reset_mock()
+      loading.load(self.orbax_pytree_path)
+      sync_op_id.assert_awaited_once_with(**expected_kwargs)
 
 
 if __name__ == '__main__':

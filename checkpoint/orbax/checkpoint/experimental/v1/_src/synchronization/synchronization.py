@@ -89,20 +89,33 @@ def get_operation_id() -> str:
 async def synchronize_next_operation_id(
     prefix: str | None = None,
     processes: set[int] | None = None,
-):
-  """Obtains the next operation id and synchronizes processes."""
-  operation_id = OperationIdGenerator.next_operation_id()
-  await multihost.sync_global_processes(
-      multihost.unique_barrier_key(
-          'next_awaitable_signal_operation_id:sync',
-          prefix=prefix,
-      ),
-      operation_id=get_operation_id(),
-      processes=processes,
+    primary_host: int | None = 0,
+) -> None:
+  """Obtains the next operation id and synchronizes processes.
+
+  Args:
+    prefix: Optional prefix for the synchronization barrier key, or None.
+    processes: Process indices participating in the barrier, or None for all.
+    primary_host: Host index treated as the primary host, or None to treat all
+      hosts as primary.
+  """
+  key = multihost.unique_barrier_key(
+      'next_awaitable_signal_operation_id:sync',
+      prefix=prefix,
   )
+  with OperationIdGenerator.share_operation_id(
+      multihost.resolve_barrier_key(key),
+      is_source=multihost.is_primary_host(primary_host),
+      skip_sync=multihost.should_skip_process_sync(processes),
+  ) as sync_id:
+    await multihost.sync_global_processes(
+        key,
+        operation_id=sync_id,
+        processes=processes,
+    )
   logging.vlog(
       1,
       '[process=%s] Synchronized next awaitable signal operation id to %s',
       multihost.process_index(),
-      operation_id,
+      get_operation_id(),
   )
