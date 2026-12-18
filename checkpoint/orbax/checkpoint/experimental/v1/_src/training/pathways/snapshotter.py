@@ -244,7 +244,13 @@ class Snapshotter:
     )
     self._latest_snapshot: tuple[list[tree_types.PyTree], int] | None = None
     self._lock = threading.Lock()
-    self._queue = queue.Queue(maxsize=1)
+    self._queue: queue.Queue[tuple[list[tree_types.PyTree], int, int]] = (
+        queue.Queue(maxsize=1)
+    )
+    # Monotonically incremented by cancel() so the worker discards an
+    # already-dequeued request that finishes jax.block_until_ready() after
+    # cancel() runs, instead of overwriting _latest_snapshot.
+    self._generation = 0
     self.replica_axis_index = replica_axis_index
 
     self._worker_thread = threading.Thread(target=self._worker, daemon=True)
@@ -253,14 +259,21 @@ class Snapshotter:
   def _worker(self):
     """Processes background snapshot requests from the queue."""
     while True:
-      pinned_state, step = self._queue.get()
+      pinned_state, step, generation = self._queue.get()
       try:
+        with self._lock:
+          if generation != self._generation:
+            continue
         jax.block_until_ready(_extract_arrays(pinned_state))
       except (jax.errors.JaxRuntimeError, RuntimeError) as e:
         logging.exception("Failed to snapshot state at step %d: %s", step, e)
       else:
         with self._lock:
-          self._latest_snapshot = (pinned_state, step)
+          # Discard the result if cancel() ran while jax.block_until_ready()
+          # was in flight, so a stale snapshot never overwrites
+          # _latest_snapshot or races with a subsequent save().
+          if generation == self._generation:
+            self._latest_snapshot = (pinned_state, step)
       finally:
         del pinned_state
         self._queue.task_done()
@@ -340,9 +353,16 @@ class Snapshotter:
       logging.warning("Snapshotter busy. Skipping snapshot for step %d", step)
       return
 
+    with self._lock:
+      generation = self._generation
     pinned_state = self._to_snapshot_state(state, may_alias=may_alias)
-
-    self._queue.put((pinned_state, step))
+    with self._lock:
+      if generation != self._generation:
+        return
+      try:
+        self._queue.put_nowait((pinned_state, step, generation))
+      except queue.Full:
+        logging.warning("Snapshotter busy. Skipping snapshot for step %d", step)
 
   def load(
       self,
@@ -503,6 +523,28 @@ class Snapshotter:
   def join(self) -> None:
     """Blocks until all queued snapshot requests have been processed."""
     self._queue.join()
+
+  def cancel(self) -> None:
+    """Cancels queued and in-flight snapshots, keeping the latest snapshot.
+
+    Drains any queued request immediately and increments an internal
+    generation counter so the worker discards any already-dequeued request
+    once its `jax.block_until_ready` completes (since `block_until_ready`
+    cannot be interrupted from Python), preventing a stale snapshot from
+    overwriting `_latest_snapshot` or racing with a subsequent `save()`.
+    Because an in-flight `jax.block_until_ready` cannot be interrupted,
+    `join()` and `load()` still wait for an already-running request to
+    finish.
+    """
+    drained = None
+    with self._lock:
+      self._generation += 1
+      try:
+        drained = self._queue.get_nowait()
+        self._queue.task_done()
+      except queue.Empty:
+        pass
+    del drained
 
   @property
   def latest(self) -> training_metadata_types.CheckpointMetadata[None] | None:

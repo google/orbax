@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns the steps present on every worker, from at most each worker's latest
   128 (`MAX_TRACKED_STEPS`). `read=True` still raises in that mode, as
   `reload()` does.
+- #v1 Add `cancel()` to `v1.training.pathways.Snapshotter` to discard queued
+  and in-flight snapshots while keeping the latest completed backup.
 
 ### Changed
 
