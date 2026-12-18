@@ -1599,9 +1599,6 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         step_stats, self._wait_for_prev_save_duration
     )
     self._wait_for_prev_save_duration = 0.0
-    # We consider the save in progress only when we have finished waiting for
-    # previous save to complete.
-    self._save_progress_tracker.set(True)
     validation_phase2_start_time = time.time()
     if step in self.all_steps():
       raise StepAlreadyExistsError(
@@ -1663,74 +1660,91 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         '/jax/orbax/write/blocking_val_duration_secs',
         validation_duration,
     )
-    step_stats.checkpointer_blocking_start_time = time.time()
-    with (
-        future.signals_namespace(self._signals_namespace),
-        event_tracking.step_context(step),
-    ):
-      if isinstance(self._checkpointer, Checkpointer):
-        # `Checkpointer.save()` folds these into its own blocking metrics so
-        # that each is recorded once per save and spans the full blocking save.
-        self._checkpointer.save(
-            save_directory,
-            args=args,
-            custom_metadata=custom_metadata,
-            force=True,
-            save_context=checkpointer_lib.SaveContext(
-                checkpoint_start_time=(
-                    step_stats.checkpoint_manager_blocking_start_time
-                ),
-                start_sync_duration_secs=cm_start_sync_duration,
-                wait_prev_duration_secs=in_save_wait_duration_secs,
-            ),
-        )
-      else:
-        self._checkpointer.save(
-            save_directory,
-            args=args,
-            custom_metadata=custom_metadata,
-            force=True,
-        )
-        telemetry.record_blocking_save_waits(
-            start_sync_duration_secs=cm_start_sync_duration,
-            wait_prev_duration_secs=in_save_wait_duration_secs,
-        )
-    step_stats.checkpointer_blocking_duration_secs = (
-        time.time() - step_stats.checkpointer_blocking_start_time
-    )
+    # We consider the save in progress only when we have finished waiting for
+    # previous save to complete.
+    self._save_progress_tracker.set(True)
+    try:
+      step_stats.checkpointer_blocking_start_time = time.time()
+      with (
+          future.signals_namespace(self._signals_namespace),
+          event_tracking.step_context(step),
+      ):
+        if isinstance(self._checkpointer, Checkpointer):
+          # `Checkpointer.save()` folds these into its own blocking metrics
+          # so that each is recorded once per save and spans the full blocking
+          # save.
+          self._checkpointer.save(
+              save_directory,
+              args=args,
+              custom_metadata=custom_metadata,
+              force=True,
+              save_context=checkpointer_lib.SaveContext(
+                  checkpoint_start_time=(
+                      step_stats.checkpoint_manager_blocking_start_time
+                  ),
+                  start_sync_duration_secs=cm_start_sync_duration,
+                  wait_prev_duration_secs=in_save_wait_duration_secs,
+              ),
+          )
+        else:
+          self._checkpointer.save(
+              save_directory,
+              args=args,
+              custom_metadata=custom_metadata,
+              force=True,
+          )
+          telemetry.record_blocking_save_waits(
+              start_sync_duration_secs=cm_start_sync_duration,
+              wait_prev_duration_secs=in_save_wait_duration_secs,
+          )
+      step_stats.checkpointer_blocking_duration_secs = (
+          time.time() - step_stats.checkpointer_blocking_start_time
+      )
 
-    # The in-memory view of checkpoints is updated optimistically here, so it
-    # diverges from the on-disk view until the save is finalized: the new step
-    # is added before it is committed, and old steps are pruned before they are
-    # deleted. This is because saves are generally assumed to succeed, and APIs
-    # like `latest_step()` and `should_save()` would be confusing if they did
-    # not register the step that was just saved until it fully lands on disk.
-    # If the save fails, the in-memory view is rolled back in
-    # `_wait_until_finished_impl()`.
-    self._add_checkpoint_info(step, metrics)
-    step_stats.get_old_steps_start_time = time.time()
-    steps_to_remove = self._get_old_steps_to_remove()
-    step_stats.get_old_steps_duration_secs = (
-        time.time() - step_stats.get_old_steps_start_time
-    )
+      # The in-memory view of checkpoints is updated optimistically here, so
+      # it diverges from the on-disk view until the save is finalized: the new
+      # step is added before it is committed, and old steps are pruned before
+      # they are deleted. This is because saves are generally assumed to
+      # succeed, and APIs like `latest_step()` and `should_save()` would be
+      # confusing if they did not register the step that was just saved until
+      # it fully lands on disk. If the save fails, the in-memory view is rolled
+      # back in `_wait_until_finished_impl()`.
+      self._add_checkpoint_info(step, metrics)
+      step_stats.get_old_steps_start_time = time.time()
+      steps_to_remove = self._get_old_steps_to_remove()
+      step_stats.get_old_steps_duration_secs = (
+          time.time() - step_stats.get_old_steps_start_time
+      )
 
-    jax.monitoring.record_event_duration_secs(
-        '/jax/checkpoint/write/get_old_steps_duration_secs',
-        step_stats.get_old_steps_duration_secs,
-    )
+      jax.monitoring.record_event_duration_secs(
+          '/jax/checkpoint/write/get_old_steps_duration_secs',
+          step_stats.get_old_steps_duration_secs,
+      )
 
-    self._checkpoints.delete_if(lambda info: info.step in steps_to_remove)
-    # Sync needed to ensure that old steps to remove are retrieved before
-    # actually deleting them during finalize, since retrieval can involve
-    # looking at the directory.
-    multihost.sync_global_processes(
-        multihost.unique_barrier_key(
-            'CheckpointManager:old_steps_to_remove',
-            prefix=self._multiprocessing_options.barrier_sync_key_prefix,
-            # suffix=str(step),
-        ),
-        processes=self._multiprocessing_options.active_processes,
-    )
+      self._checkpoints.delete_if(lambda info: info.step in steps_to_remove)
+      # Sync needed to ensure that old steps to remove are retrieved before
+      # actually deleting them during finalize, since retrieval can involve
+      # looking at the directory.
+      multihost.sync_global_processes(
+          multihost.unique_barrier_key(
+              'CheckpointManager:old_steps_to_remove',
+              prefix=self._multiprocessing_options.barrier_sync_key_prefix,
+              # suffix=str(step),
+          ),
+          processes=self._multiprocessing_options.active_processes,
+      )
+    except Exception:
+      # No finalize step was dispatched for this save, so nothing else would
+      # clear the flag, and `is_saving_in_progress()` would stay True. Saves
+      # gated on it (e.g. `ContinuousCheckpointingPolicy`) would all be skipped.
+      # The reset is synchronized across processes so the flag stays consistent;
+      # if only this process failed, it may wait up to
+      # `async_options.timeout_secs` here before the error is re-raised.
+      try:
+        self._save_progress_tracker.set(False)
+      except Exception:  # pylint: disable=broad-exception-caught
+        logging.exception('Failed to reset the save-in-progress flag.')
+      raise
 
     current_thread = threading.current_thread()
     if is_async_checkpointer(self._checkpointer):

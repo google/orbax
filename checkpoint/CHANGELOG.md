@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CheckpointManager` no longer calls `reached_preemption()` from the async
   finalize thread. That call could move JAX's preemption sync counter back to
   an older step, so a process could miss the preemption save step.
+- `CheckpointManager.save` now resets `is_saving_in_progress()` when it raises
+  before finalization (e.g. `StepAlreadyExistsError`, invalid args or a
+  checkpointer error). Previously `ContinuousCheckpointingPolicy` would skip
+  all later saves.
 
 ### Added
 
