@@ -85,6 +85,10 @@ class OrbaxLayoutCompositeTest(parameterized.TestCase):
     # Baz is registered globally, while the others are not.
     registration.register_handler(BazHandler)
 
+  def tearDown(self):
+    super().tearDown()
+    test_utils.sync_global_processes('CompositeHandlerTest:tearDown')
+
   def save(
       self,
       layout: OrbaxLayout,
@@ -328,9 +332,6 @@ class OrbaxLayoutCompositeTest(parameterized.TestCase):
     layout._handler_registry = registry
     self.save(layout, self.directory, checkpointables)
     self.assertTrue((self.directory / ORBAX_CHECKPOINT_INDICATOR_FILE).exists())
-    test_utils.sync_global_processes(
-        'CompositeHandlerTest:test_orbax_identifier_file_exists'
-    )
 
   @parameterized.parameters(True, False)
   def test_partial_save_and_finalize(self, finalize_with_partial_path: bool):
