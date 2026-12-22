@@ -30,6 +30,7 @@ limitations under the License.
 #include "third_party/absl/status/status_matchers.h"
 #include "third_party/absl/status/statusor.h"
 #include "third_party/absl/strings/match.h"
+#include "third_party/absl/strings/str_cat.h"
 #include "third_party/absl/strings/string_view.h"
 #include "orbax/export/bfloat16_toolkit/converter_options.proto.h"
 #include "orbax/export/bfloat16_toolkit/converter_options_v2.proto.h"
@@ -50,6 +51,7 @@ limitations under the License.
 #include "tensorflow/core/framework/node_def.proto.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
+#include "tensorflow/core/framework/op_def.proto.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_matcher.h"
@@ -74,9 +76,11 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::tensorflow::test::TensorEq;
 using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::EndsWith;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Matcher;
 using ::testing::NotNull;
 using ::testing::Pair;
@@ -85,6 +89,7 @@ using ::testing::Property;
 using ::testing::ResultOf;
 using ::testing::TestParamInfo;
 using ::testing::TestWithParam;
+using ::testing::UnorderedElementsAre;
 using ::testing::Values;
 using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
@@ -105,7 +110,20 @@ constexpr absl::string_view kPreserveSignatureAllScopeOptions = R"pb(
   scope: ALL
   preserve_signature: true
 )pb";
+constexpr absl::string_view kConvertCheckpointAllScopeOptions = R"pb(
+  scope: ALL
+  skip_safety_checks: true
+  experimental { convert_checkpoint: true }
+)pb";
+constexpr absl::string_view kConvertCheckpointPreserveSignatureOptions = R"pb(
+  scope: ALL
+  preserve_signature: true
+  skip_safety_checks: true
+  experimental { convert_checkpoint: true }
+)pb";
 constexpr absl::string_view kTpuScopeOptions = R"pb(scope: TPU)pb";
+constexpr absl::string_view kRestoreFunction = "traced_restore_function";
+constexpr absl::string_view kSaveFunction = "traced_save_function";
 constexpr absl::string_view kServingKey = "serving_default";
 constexpr absl::string_view kFloatSignatureProto = R"pb(
   inputs {
@@ -126,18 +144,28 @@ constexpr absl::string_view kStringInputArgDef = "x: string";
 constexpr absl::string_view kFloatOutputRetDef = "y: float";
 constexpr absl::string_view kBfloat16OutputRetDef = "y: bfloat16";
 constexpr absl::string_view kVariableName = "weight_variable";
+constexpr absl::string_view kUnusedVariableName = "unused_variable";
 constexpr absl::string_view kSharedInitName = "shared_init";
 constexpr absl::string_view kVariableArgDef = "weight_handle: resource";
 constexpr absl::string_view kVariableArg = "weight_handle";
+constexpr absl::string_view kUnusedVariableArg = "unused_handle";
+constexpr absl::string_view kPrefixArg = "prefix";
 constexpr absl::string_view kReadWeightName = "read_weight";
 constexpr absl::string_view kReadWeightPort = "read_weight:value:0";
+constexpr absl::string_view kReadUnusedName = "read_unused";
+constexpr absl::string_view kRestoreIdentityName = "restore_identity";
+constexpr absl::string_view kAssignWeightName = "assign_weight";
+constexpr absl::string_view kAssignUnusedName = "assign_unused";
 constexpr absl::string_view kMatMulName = "matmul";
 constexpr absl::string_view kMatMulOutputPort = "matmul:product:0";
 constexpr absl::string_view kWeightKey = "w/.ATTRIBUTES/VARIABLE_VALUE";
+constexpr absl::string_view kUnusedKey = "u/.ATTRIBUTES/VARIABLE_VALUE";
+constexpr absl::string_view kStepKey = "step/.ATTRIBUTES/VARIABLE_VALUE";
 constexpr absl::string_view kTypeAttr = "T";
 constexpr absl::string_view kDstTypeAttr = "DstT";
 constexpr absl::string_view kDtypeAttr = "dtype";
 constexpr absl::string_view kShapeAttr = "shape";
+constexpr absl::string_view kDtypesAttr = "dtypes";
 constexpr absl::string_view kOutTypeAttr = "out_type";
 constexpr absl::string_view kOutTypeListAttr = "OUT_TYPE";
 constexpr absl::string_view kTinAttr = "Tin";
@@ -172,6 +200,8 @@ constexpr absl::string_view kDefaultValueOutputPort = "default_value:output:0";
 constexpr absl::string_view kCpuFloatOnlyNodeName = "cpu_float_only";
 constexpr absl::string_view kDecodedNodeName = "decoded";
 constexpr absl::string_view kDecodedOutputPort = "decoded:output:0";
+constexpr absl::string_view kRestoreV2Op = "RestoreV2";
+constexpr absl::string_view kSaveV2Op = "SaveV2";
 
 template <typename T>
 FunctionDefHelper::Node MakeFunctionNode(
@@ -207,6 +237,13 @@ absl::StatusOr<const Node*> GetNodeInput(const Node& node, int index) {
   return source_node;
 }
 
+absl::StatusOr<const Node*> GetNodeInput(const Graph& graph,
+                                         absl::string_view node_name,
+                                         int index) {
+  TF_ASSIGN_OR_RETURN(const Node* node, FindNode(graph, node_name));
+  return GetNodeInput(*node, index);
+}
+
 absl::StatusOr<const Node*> GetOpInput(const Graph& graph,
                                        absl::string_view op_type, int index) {
   TF_ASSIGN_OR_RETURN(const Node* op_node, FindOp(graph, op_type));
@@ -225,6 +262,55 @@ Matcher<const Node*> IsCastTo(DataType destination_dtype) {
       Property(&Node::type_string, kCastOp),
       ResultOf([](const Node& node) { return GetAttrType(node, kDstTypeAttr); },
                IsOkAndHolds(destination_dtype))));
+}
+
+Matcher<const GraphDef&> HasFunction(absl::string_view name) {
+  return Property(&GraphDef::library,
+                  Property(&FunctionDefLibrary::function,
+                           Contains(Property(&FunctionDef::signature,
+                                             Property(&OpDef::name, name)))));
+}
+
+constexpr float kWeightValue = 1.3333334f;
+
+absl::linked_hash_map<std::string, Tensor> MakeDefaultCheckpointTensors(
+    const Tensor& weight = Tensor(kWeightValue)) {
+  return {{std::string(kWeightKey), weight},
+          {std::string(kUnusedKey), Tensor(kWeightValue)},
+          {std::string(kStepKey), Tensor(int32_t{7})}};
+}
+
+std::string CurrentTestCheckpointDir(absl::string_view suffix) {
+  return io::JoinPath(
+      testing::TempDir(),
+      absl::StrCat(
+          testing::UnitTest::GetInstance()->current_test_info()->name(),
+          suffix));
+}
+
+absl::StatusOr<absl::linked_hash_map<std::string, Tensor>>
+ReadCheckpointTensors() {
+  absl::linked_hash_map<std::string, Tensor> tensors;
+  TF_RETURN_IF_ERROR(ReadVariablesAsTensors(
+      io::JoinPath(CurrentTestCheckpointDir("_out"), "variables", "variables"),
+      &tensors));
+  return tensors;
+}
+
+Matcher<absl::linked_hash_map<std::string, Tensor>>
+ConvertedCheckpointTensors() {
+  return UnorderedElementsAre(
+      Pair(kWeightKey, TensorEq(Tensor(bfloat16(kWeightValue)))),
+      Pair(kUnusedKey, TensorEq(Tensor(kWeightValue))),
+      Pair(kStepKey, TensorEq(Tensor(int32_t{7}))));
+}
+
+InternalOptions MakeCheckpointInternalOptions(absl::string_view input_dir,
+                                              absl::string_view output_dir) {
+  InternalOptions internal_options;
+  internal_options.set_input_model_dir(std::string(input_dir));
+  internal_options.set_output_model_dir(std::string(output_dir));
+  return internal_options;
 }
 
 absl::StatusOr<DataType> GetOpType(const Graph& graph,
@@ -293,6 +379,52 @@ NodeDef* AddCall(absl::string_view name, absl::string_view function_name,
   return node;
 }
 
+FunctionDef MakeCheckpointIoFunction(absl::string_view name, bool is_save) {
+  constexpr absl::string_view kNamesPort = "tensor_names:output:0";
+  constexpr absl::string_view kSlicesPort = "shape_and_slices:output:0";
+  const DataTypeVector io_dtypes = {DT_FLOAT, DT_FLOAT, DT_INT32, DT_STRING};
+  std::vector<std::string> args = {"prefix: string",
+                                   std::string(kVariableArgDef),
+                                   "unused_handle: resource"};
+  std::vector<FunctionDefHelper::Node> nodes = {
+      FunctionDefHelper::Const<tstring>(
+          "tensor_names",
+          {tstring(kWeightKey), tstring(kUnusedKey), tstring(kStepKey),
+           tstring("_CHECKPOINTABLE_OBJECT_GRAPH")}),
+      FunctionDefHelper::Const<tstring>(
+          "shape_and_slices", {tstring(), tstring(), tstring(), tstring()})};
+  if (is_save) {
+    args.push_back(std::string(kFloatInputArgDef));
+    nodes.push_back(MakeFunctionNode(kReadWeightName, kReadVariableOp,
+                                     {kVariableArg}, kDtypeAttr, DT_FLOAT));
+    nodes.push_back(MakeFunctionNode(kReadUnusedName, kReadVariableOp,
+                                     {kUnusedVariableArg}, kDtypeAttr,
+                                     DT_FLOAT));
+    nodes.push_back(FunctionDefHelper::Const<int32_t>("step_value", {7}));
+    nodes.push_back(MakeFunctionNode(
+        "save_v2", kSaveV2Op,
+        {kPrefixArg, kNamesPort, kSlicesPort, kReadWeightPort,
+         "read_unused:value:0", "step_value:output:0", kPrefixArg},
+        kDtypesAttr, DataTypeSlice(io_dtypes)));
+  } else {
+    nodes.push_back(MakeFunctionNode("restore_v2", kRestoreV2Op,
+                                     {kPrefixArg, kNamesPort, kSlicesPort},
+                                     kDtypesAttr, DataTypeSlice(io_dtypes)));
+    nodes.push_back(MakeFunctionNode(kRestoreIdentityName, kIdentityOp,
+                                     {"restore_v2:tensors:0"}, kTypeAttr,
+                                     DT_FLOAT));
+    FunctionDefHelper::Node assign_weight = MakeFunctionNode(
+        kAssignWeightName, kAssignVariableOp,
+        {kVariableArg, "restore_identity:output:0"}, kDtypeAttr, DT_FLOAT);
+    assign_weight.dep = {"restore_v2", std::string(kRestoreIdentityName)};
+    nodes.push_back(std::move(assign_weight));
+    nodes.push_back(MakeFunctionNode(
+        kAssignUnusedName, kAssignVariableOp,
+        {kUnusedVariableArg, "restore_v2:tensors:1"}, kDtypeAttr, DT_FLOAT));
+  }
+  return FunctionDefHelper::Create(std::string(name), args, {}, {}, nodes, {});
+}
+
 // Builds `y = MatMul(x, AddV2(ReadVariableOp(weight_handle), TruncatedNormal))`
 // called from root via `StatefulPartitionedCall`, optionally with a float value
 // shared by a variable assignment and a float consumer.
@@ -338,6 +470,43 @@ GraphDef BuildTestGraphDef(bool with_shared_init = false) {
   return graph_def;
 }
 
+GraphDef BuildCheckpointIoTestGraphDef() {
+  GraphDef graph_def = BuildTestGraphDef();
+  AddNodeAttr(kShapeAttr, TensorShape({2, 2}),
+              AddOp(kUnusedVariableName, kVarHandleOp, {}, kDtypeAttr, DT_FLOAT,
+                    &graph_def));
+  *graph_def.mutable_library()->add_function() =
+      MakeCheckpointIoFunction(kRestoreFunction, /*is_save=*/false);
+  *graph_def.mutable_library()->add_function() =
+      MakeCheckpointIoFunction(kSaveFunction, /*is_save=*/true);
+  AddOp(kPrefixArg, kPlaceholderOp, {}, kDtypeAttr, DT_STRING, &graph_def);
+  AddCall("call_restore", kRestoreFunction,
+          {kPrefixArg, kVariableName, kUnusedVariableName},
+          {DT_STRING, DT_RESOURCE, DT_RESOURCE}, {}, &graph_def);
+  AddCall("call_save", kSaveFunction,
+          {kPrefixArg, kVariableName, kUnusedVariableName, kInputName},
+          {DT_STRING, DT_RESOURCE, DT_RESOURCE, DT_FLOAT}, {}, &graph_def);
+  return graph_def;
+}
+
+absl::StatusOr<std::unique_ptr<FunctionInfo>> RunCheckpointConversion(
+    absl::string_view options_pb = kConvertCheckpointPreserveSignatureOptions,
+    const absl::linked_hash_map<std::string, Tensor>& tensors =
+        MakeDefaultCheckpointTensors(),
+    std::map<std::string, SignatureDef>* signature_def = nullptr) {
+  const std::string input_dir = CurrentTestCheckpointDir("_in");
+  TF_RETURN_IF_ERROR(WriteTensorsToVariables(
+      io::JoinPath(input_dir, "variables", "variables"), tensors));
+  TF_ASSIGN_OR_RETURN(
+      std::unique_ptr<FunctionInfo> root,
+      GetFunctionInfoFromGraphDef(BuildCheckpointIoTestGraphDef()));
+  TF_RETURN_IF_ERROR(ApplyBfloat16OptimizationV2(
+      ParseTextProtoOrDie(options_pb), root.get(), signature_def,
+      MakeCheckpointInternalOptions(input_dir,
+                                    CurrentTestCheckpointDir("_out"))));
+  return root;
+}
+
 TEST(BFloat16Test, ReadVariablesAsTensorsReassemblesSlicedEntries) {
   const std::string prefix = io::JoinPath(testing::TempDir(), "sliced_ckpt");
   const TensorShape full_shape({4, 3});
@@ -374,6 +543,42 @@ TEST(BFloat16Test, WriteTensorsToVariablesPersistsTensorsInNestedDirectory) {
   absl::linked_hash_map<std::string, Tensor> tensors;
   ASSERT_OK(ReadVariablesAsTensors(prefix, &tensors));
   EXPECT_THAT(tensors, ElementsAre(Pair(kWeightKey, TensorEq(expected))));
+}
+
+TEST(BFloat16Test, FuncFloatToBFloat16RejectsConvertCheckpointBfloat16) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(BuildTestGraphDef()));
+  EXPECT_THAT(
+      FuncFloatToBFloat16(root.get(),
+                          ParseTextProtoOrDie(R"pb(convert_checkpoint_bfloat16:
+                                                       true)pb")),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("ApplyBfloat16OptimizationV2")));
+}
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2RejectsInvalidCheckpointOptions) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(BuildTestGraphDef()));
+  auto run = [&](absl::string_view options_pb, absl::string_view in_dir,
+                 absl::string_view out_dir) {
+    return ApplyBfloat16OptimizationV2(
+        ParseTextProtoOrDie(options_pb), root.get(), /*signature_def=*/nullptr,
+        MakeCheckpointInternalOptions(in_dir, out_dir));
+  };
+  EXPECT_THAT(
+      run(R"pb(scope: TPU
+               experimental { convert_checkpoint: true })pb",
+          "", ""),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("ALL scope")));
+  EXPECT_THAT(run(kConvertCheckpointAllScopeOptions, "", "/tmp/out"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("InternalOptions")));
+  EXPECT_THAT(run(kConvertCheckpointAllScopeOptions, "/tmp/in", ""),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("InternalOptions")));
+  EXPECT_THAT(
+      run(kConvertCheckpointAllScopeOptions, "unsupported://in", "/tmp/out"),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("not implemented")));
 }
 
 TEST(BFloat16Test, ApplyBfloat16OptimizationV2ConvertsAllScopeModel) {
@@ -413,6 +618,31 @@ TEST(BFloat16Test, ApplyBfloat16OptimizationV2ConvertsAllScopeModel) {
               IsOkAndHolds(DT_BFLOAT16));
   EXPECT_THAT(GetOpType(*infer_graph, kMatMulOp), IsOkAndHolds(DT_BFLOAT16));
   EXPECT_THAT(GetOpType(*infer_graph, kRetvalOp), IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2SkipsMissingCheckpoint) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FunctionInfo> root,
+      GetFunctionInfoFromGraphDef(BuildCheckpointIoTestGraphDef()));
+  ASSERT_OK(ApplyBfloat16OptimizationV2(
+      ParseTextProtoOrDie(kConvertCheckpointPreserveSignatureOptions),
+      root.get(), /*signature_def=*/nullptr,
+      MakeCheckpointInternalOptions(CurrentTestCheckpointDir("_in"),
+                                    CurrentTestCheckpointDir("_out"))));
+  ASSERT_OK_AND_ASSIGN(const Graph* restore_graph,
+                       FindChildGraph(*root, kRestoreFunction));
+  EXPECT_THAT(GetOpType(*restore_graph, kIdentityOp), IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(
+      GetOpTypeList(*restore_graph, kRestoreV2Op, kDtypesAttr),
+      IsOkAndHolds(ElementsAre(DT_FLOAT, DT_FLOAT, DT_INT32, DT_STRING)));
+  EXPECT_THAT(GetNodeInput(*restore_graph, kAssignWeightName, 1),
+              IsOkAndHolds(IsCastTo(DT_BFLOAT16)));
+  ASSERT_OK_AND_ASSIGN(const Graph* save_graph,
+                       FindChildGraph(*root, kSaveFunction));
+  EXPECT_THAT(GetOpInput(*save_graph, kSaveV2Op, 3),
+              IsOkAndHolds(IsCastTo(DT_FLOAT)));
+  EXPECT_THAT(GetOpInput(*save_graph, kSaveV2Op, 4),
+              IsOkAndHolds(Pointee(Property(&Node::name, kReadUnusedName))));
 }
 
 TEST(BFloat16Test,
@@ -1734,6 +1964,98 @@ TEST(BFloat16Test,
   EXPECT_THAT(GetOpTypeList(*infer_graph, kForOp, kTypeAttr),
               IsOkAndHolds(ElementsAre(DT_FLOAT)));
   EXPECT_THAT(GetOpType(*infer_graph, kAddV2Op), IsOkAndHolds(DT_BFLOAT16));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2ConvertsCheckpointPreservingSignature) {
+  std::map<std::string, SignatureDef> signature_map = MakeSignatureMap();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FunctionInfo> root,
+      RunCheckpointConversion(kConvertCheckpointPreserveSignatureOptions,
+                              MakeDefaultCheckpointTensors(), &signature_map));
+  EXPECT_THAT(ReadCheckpointTensors(),
+              IsOkAndHolds(ConvertedCheckpointTensors()));
+  ASSERT_OK_AND_ASSIGN(const Graph* restore_graph,
+                       FindChildGraph(*root, kRestoreFunction));
+  EXPECT_THAT(GetOpType(*restore_graph, kIdentityOp),
+              IsOkAndHolds(DT_BFLOAT16));
+  EXPECT_THAT(
+      GetOpTypeList(*restore_graph, kRestoreV2Op, kDtypesAttr),
+      IsOkAndHolds(ElementsAre(DT_BFLOAT16, DT_FLOAT, DT_INT32, DT_STRING)));
+  EXPECT_THAT(
+      GetNodeInput(*restore_graph, kAssignWeightName, 1),
+      IsOkAndHolds(Pointee(Property(&Node::name, kRestoreIdentityName))));
+  ASSERT_OK_AND_ASSIGN(const Graph* save_graph,
+                       FindChildGraph(*root, kSaveFunction));
+  EXPECT_THAT(
+      GetOpTypeList(*save_graph, kSaveV2Op, kDtypesAttr),
+      IsOkAndHolds(ElementsAre(DT_BFLOAT16, DT_FLOAT, DT_INT32, DT_STRING)));
+  EXPECT_THAT(GetOpInput(*save_graph, kSaveV2Op, 3),
+              IsOkAndHolds(IsCastTo(DT_BFLOAT16)));
+  EXPECT_THAT(GetOpInput(*save_graph, kSaveV2Op, 4),
+              IsOkAndHolds(Pointee(Property(&Node::name, kReadUnusedName))));
+  EXPECT_THAT(GetOpInput(*save_graph, kSaveV2Op, 6),
+              IsOkAndHolds(Pointee(Property(&Node::name, kPrefixArg))));
+  EXPECT_THAT(
+      signature_map,
+      ElementsAre(Pair(kServingKey, EqualsProto(kFloatSignatureProto))));
+  EXPECT_THAT(
+      UpdateGraphDefUsingFunctionInfo(*root),
+      IsOkAndHolds(AllOf(HasFunction("traced_restore_function_optim"),
+                         HasFunction("traced_save_function_outside_optim"))));
+}
+
+TEST(
+    BFloat16Test,
+    ApplyBfloat16OptimizationV2KeepsUnusedFloatVariableConsistentWithoutPreserveSignature) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<FunctionInfo> root,
+      RunCheckpointConversion(kConvertCheckpointAllScopeOptions));
+  EXPECT_THAT(ReadCheckpointTensors(),
+              IsOkAndHolds(ConvertedCheckpointTensors()));
+  ASSERT_THAT(root->get_graph(), NotNull());
+  ASSERT_OK_AND_ASSIGN(const Node* unused_var,
+                       FindNode(*root->get_graph(), kUnusedVariableName));
+  EXPECT_THAT(GetAttrType(*unused_var, kDtypeAttr), IsOkAndHolds(DT_FLOAT));
+  EXPECT_THAT(GetNodeInput(*root->get_graph(), "call_save", 3),
+              IsOkAndHolds(IsCastTo(DT_FLOAT)));
+  ASSERT_OK_AND_ASSIGN(const Graph* restore_graph,
+                       FindChildGraph(*root, kRestoreFunction));
+  EXPECT_THAT(
+      GetNodeInput(*restore_graph, kAssignUnusedName, 1),
+      IsOkAndHolds(Pointee(Property(&Node::type_string, kRestoreV2Op))));
+}
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2RejectsMissingCheckpointTensor) {
+  EXPECT_THAT(
+      RunCheckpointConversion(kConvertCheckpointPreserveSignatureOptions,
+                              {{std::string(kWeightKey), Tensor(kWeightValue)},
+                               {std::string(kStepKey), Tensor(int32_t{7})}}),
+      StatusIs(absl::StatusCode::kNotFound,
+               HasSubstr("not found in checkpoint")));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2PreservesPreconvertedBfloat16CheckpointTensor) {
+  ASSERT_OK(RunCheckpointConversion(
+      kConvertCheckpointPreserveSignatureOptions,
+      MakeDefaultCheckpointTensors(Tensor(bfloat16(kWeightValue)))));
+  EXPECT_THAT(ReadCheckpointTensors(),
+              IsOkAndHolds(ConvertedCheckpointTensors()));
+}
+
+TEST(BFloat16Test, UpdateGraphDefUsingFunctionInfoRejectsInvalidFunctionInfo) {
+  FunctionInfo uninitialized_root{"root"};
+  EXPECT_THAT(
+      UpdateGraphDefUsingFunctionInfo(uninitialized_root),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-null")));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<FunctionInfo> root,
+                       GetFunctionInfoFromGraphDef(BuildTestGraphDef()));
+  std::vector<FunctionInfo*> children;
+  ASSERT_OK(root->get_children_ptrs(&children));
+  ASSERT_THAT(children, ElementsAre(NotNull()));
+  EXPECT_THAT(UpdateGraphDefUsingFunctionInfo(*children.front()),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("root")));
 }
 
 }  // namespace

@@ -16,6 +16,7 @@ limitations under the License.
 #include "orbax/export/bfloat16_toolkit/bfloat16.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -34,10 +35,12 @@ limitations under the License.
 #include "third_party/absl/flags/flag.h"
 #include "third_party/absl/log/check.h"
 #include "third_party/absl/status/status.h"
+#include "third_party/absl/status/statusor.h"
 #include "third_party/absl/strings/match.h"
 #include "third_party/absl/strings/str_cat.h"
 #include "third_party/absl/strings/string_view.h"
 #include "orbax/export/bfloat16_toolkit/converter_options.proto.h"
+#include "orbax/export/bfloat16_toolkit/converter_options_v2.proto.h"
 #include "orbax/export/bfloat16_toolkit/function_tree.h"
 #include "orbax/export/bfloat16_toolkit/graph_analysis.h"
 #include "orbax/export/bfloat16_toolkit/optim_utils.h"
@@ -45,19 +48,23 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/quantization/stablehlo/passes/passes.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "tensorflow/compiler/xla/status_macros.h"
+#include "tensorflow/compiler/xla/tsl/platform/env.h"
 #include "tensorflow/compiler/xla/tsl/platform/errors.h"
 #include "tensorflow/compiler/xla/tsl/platform/status.h"
 #include "tensorflow/compiler/xla/tsl/platform/statusor.h"
 #include "tensorflow/core/common_runtime/graph_constructor.h"
 #include "tensorflow/core/framework/attr_value.proto.h"
+#include "tensorflow/core/framework/bfloat16.h"
 #include "tensorflow/core/framework/function.h"
+#include "tensorflow/core/framework/function.proto.h"
+#include "tensorflow/core/framework/graph.proto.h"
 #include "tensorflow/core/framework/node_def.proto.h"
 #include "tensorflow/core/framework/node_def_util.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/op_def.proto.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor.h"
-#include "tensorflow/core/framework/tensor.proto.h"
+#include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.proto.h"
 #include "tensorflow/core/graph/graph.h"
@@ -65,6 +72,8 @@ limitations under the License.
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/platform/bfloat16.h"
 #include "tensorflow/core/platform/errors.h"
+#include "tensorflow/core/platform/path.h"
+#include "tensorflow/core/platform/tstring.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/protobuf/meta_graph.proto.h"
 #include "tensorflow/core/tpu/tpu_defs.h"
@@ -82,6 +91,19 @@ namespace orbax {
 namespace {
 
 constexpr absl::string_view kTensorArrayOpPrefix = "TensorArray";
+constexpr absl::string_view kVariablesName = "variables";
+
+// Keep TF2 MultiDeviceSaver `_traced_save`/`_traced_restore` functions in f32.
+bool IsTracedSaveOrRestore(absl::string_view name) {
+  return absl::StrContains(name, "traced_save") ||
+         absl::StrContains(name, "traced_restore");
+}
+
+bool IsTracedSaveOrRestoreCallNode(Node* node) {
+  const AttrValue* func_attr = node->attrs().Find("f");
+  return func_attr != nullptr &&
+         IsTracedSaveOrRestore(func_attr->func().name());
+}
 
 enum class Bfloat16Target { kTfCpu, kXlaCpu, kXlaTpu };
 
@@ -288,6 +310,7 @@ constexpr absl::string_view kXlaOutsideCompilationAttr =
     "_xla_outside_compilation";
 
 bool RewriteGraphRecursivelyFilterFn(FunctionInfo* func) {
+  if (IsTracedSaveOrRestore(func->name())) return true;
   return !IsStandardFunctionNode(func->node_in_parent_graph()) &&
          func->node_in_parent_graph()->type_string() != "While" &&
          func->node_in_parent_graph()->type_string() != "If" &&
@@ -364,13 +387,11 @@ absl::Status CastFloatTensor(Graph* g, Node* node, int src_output,
 absl::StatusOr<Node*> CastFloatEdge(Graph* graph, const Edge* edge,
                                     DataType src_dtype,
                                     DataType desired_dst_dtype) {
-  std::string new_dst_dtype_name =
-      desired_dst_dtype == DT_FLOAT ? "Float" : "Bfloat16";
-
-  static int i = 0;
-  NodeBuilder cast_builder(absl::StrCat(edge->src()->name(), "/CastTo",
-                                        new_dst_dtype_name, "_", i++),
-                           "Cast");
+  NodeBuilder cast_builder(
+      graph->NewName(
+          absl::StrCat(edge->src()->name(), "/CastTo",
+                       desired_dst_dtype == DT_FLOAT ? "Float" : "Bfloat16")),
+      "Cast");
   cast_builder.Attr("DstT", desired_dst_dtype)
       .Attr("SrcT", src_dtype)
       .Attr("Truncate", false)
@@ -390,8 +411,10 @@ absl::StatusOr<Node*> CastFloatEdge(Graph* graph, const Edge* edge,
   TF_RETURN_IF_ERROR(cast_builder.Finalize(graph, &cast_node));
   VLOG(4) << "Adding Cast node: " << cast_node->name();
 
+  Node* dst = edge->dst();
+  const int dst_input = edge->dst_input();
   graph->RemoveEdge(edge);
-  graph->AddEdge(cast_node, 0, edge->dst(), edge->dst_input());
+  graph->AddEdge(cast_node, 0, dst, dst_input);
 
   return cast_node;
 }
@@ -628,7 +651,8 @@ absl::Status VarFloatToBfloat16(FunctionInfo* bfloat16_func,
       // DT_BFLOAT16 -> DT_FLOAT.
 
       bool outside_bfloat16_scope = false;
-      if (!consumer_node_info.func->IsDescendantOfInclusive(*bfloat16_func)) {
+      if (!consumer_node_info.func->IsDescendantOfInclusive(*bfloat16_func) ||
+          IsTracedSaveOrRestore(consumer_node_info.func->name())) {
         for (int o = 0; o < consumer_node_info.node->num_outputs(); ++o) {
           TF_RETURN_IF_ERROR(CastFloatTensor(
               consumer_node_info.func->get_graph(), consumer_node_info.node, o,
@@ -917,7 +941,8 @@ absl::Status WrapBfloat16IncompatibleNodes(
           g, node, &output_tensor_to_cast_node, &input_tensor_to_cast_node));
       continue;
     }
-    if (filterlist.contains(node->type_string())) {
+    if (filterlist.contains(node->type_string()) ||
+        IsTracedSaveOrRestoreCallNode(node)) {
       VLOG(3) << "Wrapping BFloat16-incompatible node " << node->name();
       TF_RETURN_IF_ERROR(WrapNodeFloatValue(
           g, node, &output_tensor_to_cast_node, &input_tensor_to_cast_node,
@@ -1221,112 +1246,105 @@ static absl::Status FixRestoreAssignDType(const Edge& restore_out_edge) {
   return absl::OkStatus();
 }
 
-static absl::Status FixRestoreDTypes(
-    const ::gtl::linked_hash_map<std::string, Tensor>& checkpoint_tensors,
-    Node* restore_node) {
-  // Record the dtypes for each tensor in the checkpoint.
-  ::gtl::linked_hash_map<int, DataType> checkpoint_types;
-  Node* tensor_names_node = nullptr;
-  TF_RETURN_IF_ERROR(restore_node->input_node(1, &tensor_names_node));
-  const TensorProto& tensor =
-      tensor_names_node->attrs().Find("value")->tensor();
-  const auto& tensor_names = tensor.string_val();
-  for (int index = 0; index < tensor_names.size(); index++) {
-    const std::string& tensor_name = tensor_names[index];
-    // 2.x saved models have a second RestoreV2 op that contains only one
-    // tensor called "_CHECKPOINTABLE_OBJECT_GRAPH". This RestoreV2 op does not
-    // need to be rewritten.
-    if (tensor_name == "_CHECKPOINTABLE_OBJECT_GRAPH") return absl::OkStatus();
-    checkpoint_types[index] = checkpoint_tensors.at(tensor_name).dtype();
+using CheckpointDTypeMap = absl::flat_hash_map<std::string, DataType>;
+
+static absl::StatusOr<std::vector<std::string>> ReadIoTensorNames(
+    const Node* io_node) {
+  const Node* names_node = nullptr;
+  TF_RETURN_IF_ERROR(io_node->input_node(1, &names_node));
+  Tensor parsed_tensor;
+  TF_RETURN_IF_ERROR(GetNodeAttr(names_node->attrs(), "value", &parsed_tensor));
+  TF_RET_CHECK(parsed_tensor.dtype() == DT_STRING);
+  const TTypes<tstring>::Flat flat_names = parsed_tensor.flat<tstring>();
+  return std::vector<std::string>(flat_names.data(),
+                                  flat_names.data() + flat_names.size());
+}
+
+static absl::StatusOr<DataTypeVector> LookupCheckpointDTypes(
+    const CheckpointDTypeMap& checkpoint_dtypes, const Node* io_node) {
+  TF_ASSIGN_OR_RETURN(const std::vector<std::string> tensor_names,
+                      ReadIoTensorNames(io_node));
+  DataTypeVector dtypes;
+  for (const std::string& tensor_name : tensor_names) {
+    if (tensor_name == "_CHECKPOINTABLE_OBJECT_GRAPH") {
+      dtypes.push_back(DT_STRING);
+      continue;
+    }
+    auto it = checkpoint_dtypes.find(tensor_name);
+    if (it == checkpoint_dtypes.end()) {
+      return absl::NotFoundError(
+          absl::StrCat("Tensor ", tensor_name, " not found in checkpoint."));
+    }
+    dtypes.push_back(it->second);
   }
+  return dtypes;
+}
+
+static absl::Status FixRestoreDTypes(
+    const CheckpointDTypeMap& checkpoint_dtypes, Node* restore_node) {
+  TF_ASSIGN_OR_RETURN(const DataTypeVector output_dtypes,
+                      LookupCheckpointDTypes(checkpoint_dtypes, restore_node));
+  TF_RET_CHECK(static_cast<int>(output_dtypes.size()) ==
+               restore_node->num_outputs());
 
   // Cast any variable output from the RestoreV2 whose type does not match its
   // checkpoint type.
-  std::vector<DataType> output_dtypes(restore_node->num_outputs());
   for (const Edge* edge : GetOutEdges(restore_node)) {
     // Skip over any control edges.
     if (edge->dst_input() < 0) continue;
 
-    const DataType checkpoint_dtype = checkpoint_types.at(edge->src_output());
+    const DataType checkpoint_dtype = output_dtypes[edge->src_output()];
     const DataType dst_dtype = edge->dst()->input_type(edge->dst_input());
-    if (checkpoint_dtype != dst_dtype)
+    if (checkpoint_dtype != dst_dtype) {
       TF_RETURN_IF_ERROR(FixRestoreAssignDType(*edge));
-
-    output_dtypes[edge->src_output()] =
-        edge->dst()->input_type(edge->dst_input());
+      TF_RET_CHECK(edge->dst()->input_type(edge->dst_input()) ==
+                   checkpoint_dtype);
+    }
   }
 
   // Update the RestoreV2 dtypes.
-  DataTypeVector dtype_vec;
-  dtype_vec.assign(output_dtypes.begin(), output_dtypes.end());
   restore_node->ClearAttr("dtypes");
-  restore_node->AddAttr("dtypes", dtype_vec);
+  restore_node->AddAttr("dtypes", output_dtypes);
 
   return absl::OkStatus();
 }
 
-static absl::Status FixSaveDTypes(
-    const ::gtl::linked_hash_map<std::string, Tensor>& checkpoint_tensors,
-    Graph* graph, Node* save_node) {
-  // Record the dtypes for each tensor in the checkpoint.
-  ::gtl::linked_hash_map<int, DataType> checkpoint_types;
-  Node* tensor_names_node = nullptr;
-  TF_RETURN_IF_ERROR(save_node->input_node(1, &tensor_names_node));
-  const TensorProto& tensor =
-      tensor_names_node->attrs().Find("value")->tensor();
-  const auto& tensor_names = tensor.string_val();
-  for (int index = 0; index < tensor_names.size(); index++) {
-    const std::string& tensor_name = tensor_names[index];
-    // 2.x saved models have a second SaveV2 op that contains only one
-    // tensor called "_CHECKPOINTABLE_OBJECT_GRAPH". This SaveV2 op does not
-    // need to be rewritten.
-    if (tensor_name == "_CHECKPOINTABLE_OBJECT_GRAPH") return absl::OkStatus();
-    checkpoint_types[index] = checkpoint_tensors.at(tensor_name).dtype();
-  }
+static absl::Status FixSaveDTypes(const CheckpointDTypeMap& checkpoint_dtypes,
+                                  Graph* graph, Node* save_node) {
+  TF_ASSIGN_OR_RETURN(const DataTypeVector input_dtypes,
+                      LookupCheckpointDTypes(checkpoint_dtypes, save_node));
+  TF_RET_CHECK(static_cast<int>(input_dtypes.size()) ==
+               save_node->num_inputs() - 3);
 
   // Cast any variable input to the SaveV2 whose type does not match its
   // checkpoint type.
-  std::vector<DataType> input_dtypes(save_node->num_inputs() - 3);
   for (const Edge* edge : GetInEdges(save_node)) {
-    // Skip over the non-variable inputs.
-    if (absl::StrContains(edge->src()->name(), "ShardedFilename") ||
-        absl::StrContains(edge->src()->name(), "tensor_names") ||
-        absl::StrContains(edge->src()->name(), "shape_and_slices")) {
-      continue;
-    }
-    // Skip over any control edges.
-    if (edge->src_output() < 0) continue;
+    // Skip over control edges and the first three metadata inputs.
+    if (edge->dst_input() < 3) continue;
 
     // Calculate the adjusted index for this tensor. The first three inputs
     // to SaveV2 are ShardedFilename, tensor_names and shape_and_slices so
     // subtract three from input edge number to get the index of the tensor.
-    const int index = edge->dst_input() - 3;
+    const size_t index = static_cast<size_t>(edge->dst_input()) - 3;
     const DataType src_dtype = edge->src()->output_type(edge->src_output());
-    const DataType checkpoint_dtype = checkpoint_types.at(index);
+    const DataType checkpoint_dtype = input_dtypes[index];
 
     if (checkpoint_dtype == DT_BFLOAT16 && src_dtype != checkpoint_dtype)
-      TF_RETURN_IF_ERROR(CastFloatTensor(graph, edge->src(), edge->src_output(),
-                                         src_dtype, checkpoint_dtype));
-    input_dtypes[index] = checkpoint_dtype;
+      TF_RETURN_IF_ERROR(
+          CastFloatEdge(graph, edge, src_dtype, checkpoint_dtype).status());
+    else
+      TF_RET_CHECK(src_dtype == checkpoint_dtype);
   }
 
   // Update the SaveV2 dtypes.
-  DataTypeVector dtype_vec;
-  dtype_vec.assign(input_dtypes.begin(), input_dtypes.end());
   save_node->ClearAttr("dtypes");
-  save_node->AddAttr("dtypes", dtype_vec);
+  save_node->AddAttr("dtypes", input_dtypes);
 
   return absl::OkStatus();
 }
 
-absl::Status FixRestoreAndSaveDtypes(FunctionInfo* func,
-                                     const ConverterOptions& options) {
-  // Read the newly updated checkpoint tensors. These tensors will be used
-  // to determine which ops surrounding RestoreV2 and SaveV2 need to be updated.
-  ::gtl::linked_hash_map<std::string, Tensor> checkpoint_tensors;
-  TF_RETURN_IF_ERROR(ReadVariablesAsTensors(
-      options.output_variables_filename_prefix(), &checkpoint_tensors));
-
+absl::Status FixRestoreAndSaveDtypes(
+    FunctionInfo* func, const CheckpointDTypeMap& checkpoint_dtypes) {
   // If any RestoreV2 or SaveV2 ops are in this graph, update them.
   std::vector<Node*> restore_and_save_nodes;
   for (Node* node : func->get_graph()->nodes()) {
@@ -1334,10 +1352,10 @@ absl::Status FixRestoreAndSaveDtypes(FunctionInfo* func,
   }
   for (Node* node : restore_and_save_nodes) {
     if (node->type_string() == "RestoreV2")
-      TF_RETURN_IF_ERROR(FixRestoreDTypes(checkpoint_tensors, node));
+      TF_RETURN_IF_ERROR(FixRestoreDTypes(checkpoint_dtypes, node));
     if (node->type_string() == "SaveV2") {
       TF_RETURN_IF_ERROR(
-          FixSaveDTypes(checkpoint_tensors, func->get_graph(), node));
+          FixSaveDTypes(checkpoint_dtypes, func->get_graph(), node));
     }
   }
 
@@ -1347,17 +1365,19 @@ absl::Status FixRestoreAndSaveDtypes(FunctionInfo* func,
   for (FunctionInfo* child : children_ptrs) {
     if (absl::StrContains(child->name(), "traced_restore") ||
         absl::StrContains(child->name(), "traced_save")) {
-      TF_RETURN_IF_ERROR(FixRestoreAndSaveDtypes(child, options));
+      TF_RETURN_IF_ERROR(FixRestoreAndSaveDtypes(child, checkpoint_dtypes));
     }
   }
 
-  TF_RETURN_IF_ERROR(func->MarkMutated(kOptimFuncSuffix));
+  if (!func->IsMutated()) {
+    TF_RETURN_IF_ERROR(func->MarkMutated(kOptimFuncSuffix));
+  }
   return absl::OkStatus();
 }
 
 // Convert checkpoint values to BFloat16.
-absl::Status CheckpointToBFloat16(const ConverterOptions& options,
-                                  FunctionInfo* bfloat16_func) {
+absl::StatusOr<CheckpointDTypeMap> CheckpointToBFloat16(
+    const ConverterOptions& options, FunctionInfo* bfloat16_func) {
   // Collect the variables that are used in the bfloat16_func.
   FuncArgsList func_args_list;
   TF_RETURN_IF_ERROR(
@@ -1385,6 +1405,8 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
   // the checkpoint. So for example, if the RestoreV2 op's third output edge is
   // to my_variable, my_variable is also the third tensor in the checkpoint.
   ::gtl::linked_hash_map<std::string, Node*> checkpoint_variables;
+  absl::flat_hash_map<const Node*, std::vector<std::string>>
+      restore_tensor_names;
   for (const auto& it : var_handles) {
     Node* variable = it.first;
     if (variable->attrs().Find("dtype")->type() != DT_BFLOAT16) continue;
@@ -1393,6 +1415,7 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
     const Edge* restore_edge = nullptr;
     for (const auto& ite : var_handle_info.assign_node_to_rval_edge_map) {
       std::queue<const Edge*> expansion_entries;
+      absl::flat_hash_set<const Node*> visited;
       expansion_entries.push(ite.second);
 
       while (!expansion_entries.empty()) {
@@ -1404,6 +1427,7 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
           restore_edge = edge;
           break;
         }
+        if (!visited.insert(edge->src()).second) continue;
         for (const Edge* in_edge : GetInEdges(edge->src()))
           expansion_entries.push(in_edge);
       }
@@ -1412,12 +1436,11 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
       Node* restore = restore_edge->src();
       int index = restore_edge->src_output();
 
-      Node* tensor_names_node = nullptr;
-      TF_RETURN_IF_ERROR(restore->input_node(1, &tensor_names_node));
-
-      const TensorProto& tensor =
-          tensor_names_node->attrs().Find("value")->tensor();
-      const auto& tensor_names = tensor.string_val();
+      std::vector<std::string>& tensor_names = restore_tensor_names[restore];
+      if (tensor_names.empty()) {
+        TF_ASSIGN_OR_RETURN(tensor_names, ReadIoTensorNames(restore));
+      }
+      TF_RET_CHECK(index < static_cast<int>(tensor_names.size()));
       checkpoint_variables[tensor_names[index]] = variable;
     }
     if (restore_edge == nullptr)
@@ -1443,15 +1466,12 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
   for (const std::string& var_name : var_names) {
     // Skip if the variable is already in bfloat16 (e.g. when using mixed
     // precision).
-    if (var_tensors[var_name].dtype() == DT_BFLOAT16) continue;
+    if (var_tensors[var_name].dtype() != DT_FLOAT) continue;
     Tensor bfloat16_tensor(DT_BFLOAT16, var_tensors[var_name].shape());
-    for (int i = 0; i < var_tensors[var_name].NumElements(); ++i) {
-      bfloat16_tensor.flat<tensorflow::bfloat16>()(i) =
-          static_cast<tensorflow::bfloat16>(
-              var_tensors[var_name].flat<float>()(i));
-    }
-    var_tensors.erase(var_name);
-    var_tensors[var_name] = bfloat16_tensor;
+    RoundFloatToBFloat16(var_tensors[var_name].flat<float>().data(),
+                         bfloat16_tensor.flat<tensorflow::bfloat16>().data(),
+                         var_tensors[var_name].NumElements());
+    var_tensors[var_name] = std::move(bfloat16_tensor);
     VLOG(3) << "Rewrite " << var_name << " in checkpoint to "
             << DataTypeString(var_tensors[var_name].dtype());
   }
@@ -1460,7 +1480,11 @@ absl::Status CheckpointToBFloat16(const ConverterOptions& options,
   TF_RETURN_IF_ERROR(WriteTensorsToVariables(
       options.output_variables_filename_prefix(), var_tensors));
 
-  return absl::OkStatus();
+  CheckpointDTypeMap checkpoint_dtypes;
+  for (const auto& [name, tensor] : var_tensors) {
+    checkpoint_dtypes.emplace(name, tensor.dtype());
+  }
+  return checkpoint_dtypes;
 }
 
 absl::StatusOr<FilterlistByTarget> GenerateFilterlists(
@@ -1664,7 +1688,7 @@ absl::Status UpdateSignatureDef(
   return absl::OkStatus();
 }
 
-absl::Status FuncFloatToBFloat16(
+static absl::Status FuncFloatToBFloat16Impl(
     FunctionInfo* bfloat16_func, const ConverterOptions& options,
     std::map<std::string, tensorflow::SignatureDef>* signature_def,
     bool auto_generate_filterlist) {
@@ -1717,6 +1741,16 @@ absl::Status FuncFloatToBFloat16(
         },
         &var_handles);
     FilterVarHandleCollectionByFuncScope(*bfloat16_func, &var_handles);
+    // Keep float variables whose only consumers are traced save/restore in f32.
+    std::vector<Node*> save_restore_only_vars;
+    for (const auto& [var_node, info] : var_handles) {
+      if (absl::c_all_of(info.consumers, [](const ResourceNodeInfo* consumer) {
+            return IsTracedSaveOrRestore(consumer->node_info.func->name());
+          })) {
+        save_restore_only_vars.push_back(var_node);
+      }
+    }
+    for (Node* var_node : save_restore_only_vars) var_handles.erase(var_node);
 
     // 1.2 Convert Var-related components to bfloat16.
     TF_RETURN_IF_ERROR(VarFloatToBfloat16(bfloat16_func, var_handles, options));
@@ -1768,6 +1802,7 @@ absl::Status FuncFloatToBFloat16(
         const absl::linked_hash_set<std::string>& filterlist =
             filterlists.at(GetBfloat16Target(func));
         return ConvertGraphNodesToBfloat16(func->get_graph(), [&](Node* node) {
+          if (IsTracedSaveOrRestoreCallNode(node)) return true;
           // If the node type is in filterlist, or if the node is an _Arg or
           // _Retval node for While / If. _Arg and _Retval nodes for While / If
           // will be specially handled later to avoid touching flow inputs so
@@ -1833,14 +1868,7 @@ absl::Status FuncFloatToBFloat16(
         bfloat16_func, preexisting_bfloat16_nodes));
   }
 
-  // 11. Convert Checkpoint to BFloat16.
-  if (options.convert_checkpoint_bfloat16()) {
-    TF_RETURN_IF_ERROR(CheckpointToBFloat16(options, bfloat16_func));
-    TF_RETURN_IF_ERROR(
-        FixRestoreAndSaveDtypes(bfloat16_func->GetRoot(), options));
-  }
-
-  // 12. Update the SignatureDef.
+  // 11. Update the SignatureDef.
   // Only applicable when the optimized function is the root of the graph.
   // Note: this behavior is exclusive to the Inference Converter V2. V1 does
   // not update a model's SignatureDef upon bfloat16 optimization.
@@ -1850,6 +1878,19 @@ absl::Status FuncFloatToBFloat16(
   }
 
   return absl::OkStatus();
+}
+
+absl::Status FuncFloatToBFloat16(
+    FunctionInfo* bfloat16_func, const ConverterOptions& options,
+    std::map<std::string, tensorflow::SignatureDef>* signature_def,
+    bool auto_generate_filterlist) {
+  if (options.convert_checkpoint_bfloat16()) {
+    return absl::InvalidArgumentError(
+        "convert_checkpoint_bfloat16 is only supported via "
+        "ApplyBfloat16OptimizationV2.");
+  }
+  return FuncFloatToBFloat16Impl(bfloat16_func, options, signature_def,
+                                 auto_generate_filterlist);
 }
 
 absl::Status ApplyBFloat16Optimization(
@@ -1909,9 +1950,10 @@ absl::Status ApplyBFloat16Optimization(
 }
 
 absl::Status ApplyBfloat16OptimizationV2(
-    ::orbax::BFloat16OptimizationOptions bfloat16_options,
+    const BFloat16OptimizationOptions& bfloat16_options,
     FunctionInfo* xla_function_info,
-    std::map<std::string, tensorflow::SignatureDef>* signature_def) {
+    std::map<std::string, tensorflow::SignatureDef>* signature_def,
+    const InternalOptions& internal_options) {
   LOG(INFO) << "Applying bfloat16 optimization to "
             << xla_function_info->name();
 
@@ -1947,8 +1989,14 @@ absl::Status ApplyBfloat16OptimizationV2(
     case BFloat16OptimizationOptions::ALL:
       converter_options_v1.set_bfloat16_scope(::orbax::BFloat16Scope::ALL);
       if (bfloat16_options.preserve_signature()) {
-        TF_RETURN_IF_ERROR(xla_function_info->GetRoot()->get_children_ptrs(
-            &bfloat16_function_infos));
+        std::vector<FunctionInfo*> all_children;
+        TF_RETURN_IF_ERROR(
+            xla_function_info->GetRoot()->get_children_ptrs(&all_children));
+        for (FunctionInfo* child : all_children) {
+          if (!IsTracedSaveOrRestore(child->name())) {
+            bfloat16_function_infos.push_back(child);
+          }
+        }
       } else {
         bfloat16_function_infos.push_back(xla_function_info->GetRoot());
       }
@@ -1983,10 +2031,38 @@ absl::Status ApplyBfloat16OptimizationV2(
   converter_options_v1.set_bfloat16_cast_outside(
       bfloat16_options.enable_cast_outside());
 
+  if (bfloat16_options.experimental().convert_checkpoint()) {
+    if (bfloat16_options.scope() != BFloat16OptimizationOptions::ALL) {
+      return absl::InvalidArgumentError(
+          "Checkpoint bfloat16 is only supported for the ALL scope.");
+    }
+    if (internal_options.input_model_dir().empty() ||
+        internal_options.output_model_dir().empty()) {
+      return absl::InvalidArgumentError(
+          "input_model_dir and output_model_dir must be set in "
+          "InternalOptions when convert_checkpoint is enabled.");
+    }
+    const std::string input_variables_prefix = io::JoinPath(
+        internal_options.input_model_dir(), kVariablesName, kVariablesName);
+    // Gate checkpoint conversion on index presence so Step 1 still inserts
+    // float-to-bfloat16 casts on AssignVariableOp when no checkpoint exists.
+    if (const absl::Status exists_status = tsl::Env::Default()->FileExists(
+            absl::StrCat(input_variables_prefix, ".index"));
+        exists_status.ok()) {
+      converter_options_v1.set_convert_checkpoint_bfloat16(true);
+      converter_options_v1.set_input_variables_filename_prefix(
+          input_variables_prefix);
+      converter_options_v1.set_output_variables_filename_prefix(io::JoinPath(
+          internal_options.output_model_dir(), kVariablesName, kVariablesName));
+    } else if (!absl::IsNotFound(exists_status)) {
+      return exists_status;
+    }
+  }
+
   for (FunctionInfo* bfloat16_function_info : bfloat16_function_infos) {
     TF_RET_CHECK(bfloat16_function_info != nullptr);
 
-    TF_RETURN_IF_ERROR(FuncFloatToBFloat16(
+    TF_RETURN_IF_ERROR(FuncFloatToBFloat16Impl(
         bfloat16_function_info, converter_options_v1, signature_def, true));
 
     TF_RETURN_IF_ERROR(bfloat16_function_info->MarkMutated(kOptimFuncSuffix));
@@ -1995,11 +2071,21 @@ absl::Status ApplyBfloat16OptimizationV2(
                                *bfloat16_function_info->get_graph());
   }
 
+  // Convert checkpoint tensors and rewrite RestoreV2/SaveV2 dtypes once across
+  // the whole tree after all inference functions finish.
+  if (converter_options_v1.convert_checkpoint_bfloat16()) {
+    TF_ASSIGN_OR_RETURN(const CheckpointDTypeMap checkpoint_dtypes,
+                        CheckpointToBFloat16(converter_options_v1,
+                                             xla_function_info->GetRoot()));
+    TF_RETURN_IF_ERROR(FixRestoreAndSaveDtypes(xla_function_info->GetRoot(),
+                                               checkpoint_dtypes));
+  }
+
   return absl::OkStatus();
 }
 
 absl::StatusOr<std::unique_ptr<FunctionInfo>> GetFunctionInfoFromGraphDef(
-    GraphDef& graph_def) {
+    const GraphDef& graph_def) {
   // Convert graph def to graph. graph will be passed to root_func which will
   // take ownership of the unique_ptr.
   auto graph(std::make_unique<Graph>(OpRegistry::Global()));
@@ -2016,6 +2102,21 @@ absl::StatusOr<std::unique_ptr<FunctionInfo>> GetFunctionInfoFromGraphDef(
   TF_RETURN_IF_ERROR(root_func->Build(flib_def, &func_overhead));
 
   return root_func;
+}
+
+absl::StatusOr<GraphDef> UpdateGraphDefUsingFunctionInfo(
+    FunctionInfo& function_info) {
+  if (!function_info.IsRoot() || function_info.get_graph() == nullptr) {
+    return absl::InvalidArgumentError(
+        "function_info must be a root FunctionInfo with a non-null graph.");
+  }
+  FunctionDefLibrary function_library;
+  TF_RETURN_IF_ERROR(function_info.LazyUpdate(&function_library));
+  TF_RETURN_IF_ERROR(
+      function_info.get_graph()->AddFunctionLibrary(function_library));
+  GraphDef graph_def;
+  function_info.get_graph()->ToGraphDef(&graph_def);
+  return graph_def;
 }
 
 }  // namespace orbax
