@@ -17,7 +17,8 @@
 `BasePyTreeCheckpointHandler.restore` compares the user-provided `item` against
 the on-disk value metadata tree. Depending on the restore mode, the two trees
 must match exactly, may differ only at `PLACEHOLDER` leaves, or the metadata
-tree is trimmed to the leaves present in `item` (`partial_restore=True`).
+tree is trimmed to the leaves present in `item` (`partial_restore=True`), which
+also composes with `PLACEHOLDER` leaves.
 """
 
 from __future__ import annotations
@@ -136,6 +137,7 @@ def _align_structures_for_placeholders(
       lambda v, i: PLACEHOLDER if type_handlers.is_placeholder(i) else v,
       value_metadata_tree,
       serialized_item,
+      is_leaf=tree_utils.is_empty_or_leaf,
   )
 
 
@@ -168,8 +170,12 @@ def validate_and_align_restore_structures(
       restore mode.
   """
   if item is None:
-    item = value_metadata_tree
-  elif partial_restore:
+    return value_metadata_tree, value_metadata_tree, restore_args
+
+  has_placeholders = any(
+      type_handlers.is_placeholder(leaf) for leaf in jax.tree.leaves(item)
+  )
+  if partial_restore:
     value_metadata_tree, restore_args = _align_structures_for_omission(
         item,
         serialized_item,
@@ -177,13 +183,11 @@ def validate_and_align_restore_structures(
         restore_args,
         support_rich_types=support_rich_types,
     )
-  elif any(
-      type_handlers.is_placeholder(leaf) for leaf in jax.tree.leaves(item)
-  ):
+  if has_placeholders:
     value_metadata_tree = _align_structures_for_placeholders(
         serialized_item, value_metadata_tree
     )
-  else:
+  elif not partial_restore:
     # Deserialize value metadata tree to the same structure as item to allow
     # for comparison with item that contains rich types.
     if support_rich_types:
