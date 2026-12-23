@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 import dataclasses
+import math
 from typing import Any
 
 
@@ -139,20 +140,24 @@ class SimDeviceConfig:
 
   Set by a top-level `simdevice:` block in the benchmark YAML. Only the shape
   of the block is checked here; SimDevice itself rejects an unknown
-  `device_type` or chips that do not split evenly across processes.
+  `device_type`.
+
+  The cluster is described the way SimDevice's own config describes it: slices
+  of chips, cut into hosts. Each simulated host is its own process.
 
   Attributes:
       device_type: The SimDevice hardware profile, e.g. 'v6e' or 'v7x'.
-      topology: The chip mesh dimensions: exactly three positive integers.
-      num_processes: The number of simulated hosts. SimDevice splits the chips
-        evenly between them.
+      topology: The chip mesh dimensions of a slice: exactly three positive
+        integers.
+      chips_per_host_bounds: The box of chips of one simulated host: three
+        positive integers that divide `topology`. Unset, the whole slice is one
+        host.
       fabricated_fill_seed: If set, host reads of buffers SimDevice never
         computed return random values seeded with it instead of zeros, so
         checkpoints have a realistic size on disk. Must fit in 32 bits.
       num_slices: If set, the cluster has this many slices, each with chip mesh
-        `topology`, and devices report their `slice_index`. Each simulated host
-        belongs to one slice, so `num_processes` must be a multiple. Unset,
-        every simulated host stands in for a slice.
+        `topology`, and devices report their `slice_index`. Unset, every
+        simulated host stands in for a slice.
       timeout_seconds: If set, a run with several simulated hosts fails once it
         takes longer than this, and every host still running is stopped. Catches
         a host that hangs instead of exiting.
@@ -160,10 +165,21 @@ class SimDeviceConfig:
 
   device_type: str
   topology: Sequence[int]
-  num_processes: int = 1
+  chips_per_host_bounds: Sequence[int] | None = None
   fabricated_fill_seed: int | None = None
   num_slices: int | None = None
   timeout_seconds: int | None = None
+
+  @property
+  def num_processes(self) -> int:
+    """The number of simulated hosts in the cluster, each its own process."""
+    if self.chips_per_host_bounds is None:
+      hosts_per_slice = 1
+    else:
+      hosts_per_slice = math.prod(self.topology) // math.prod(
+          self.chips_per_host_bounds
+      )
+    return hosts_per_slice * (self.num_slices or 1)
 
   def __post_init__(self):
     if not isinstance(self.device_type, str) or not self.device_type:
@@ -180,11 +196,19 @@ class SimDeviceConfig:
       )
     # Frozen, so convert the YAML list to a tuple to keep the config hashable.
     object.__setattr__(self, 'topology', tuple(self.topology))
-    if not isinstance(self.num_processes, int) or self.num_processes < 1:
-      raise ValueError(
-          'num_processes must be a positive integer, got'
-          f' {self.num_processes!r}.'
-      )
+    bounds = self.chips_per_host_bounds
+    if bounds is not None:
+      if (
+          not isinstance(bounds, Sequence)
+          or len(bounds) != 3
+          or any(not isinstance(b, int) or b < 1 for b in bounds)
+          or any(dim % b for dim, b in zip(self.topology, bounds))
+      ):
+        raise ValueError(
+            'chips_per_host_bounds must be three positive integers that'
+            f' divide topology {self.topology}, got {bounds!r}.'
+        )
+      object.__setattr__(self, 'chips_per_host_bounds', tuple(bounds))
     if self.fabricated_fill_seed is not None and (
         not isinstance(self.fabricated_fill_seed, int)
         or not 0 <= self.fabricated_fill_seed < 2**32
@@ -194,13 +218,10 @@ class SimDeviceConfig:
           f' {self.fabricated_fill_seed!r}.'
       )
     if self.num_slices is not None and (
-        not isinstance(self.num_slices, int)
-        or self.num_slices < 1
-        or self.num_processes % self.num_slices
+        not isinstance(self.num_slices, int) or self.num_slices < 1
     ):
       raise ValueError(
-          'num_slices must be a positive integer that divides num_processes,'
-          f' got {self.num_slices!r} for {self.num_processes} processes.'
+          f'num_slices must be a positive integer, got {self.num_slices!r}.'
       )
     if self.timeout_seconds is not None and (
         not isinstance(self.timeout_seconds, int) or self.timeout_seconds < 1
