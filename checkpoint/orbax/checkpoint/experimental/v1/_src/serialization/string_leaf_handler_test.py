@@ -76,6 +76,11 @@ class StringLeafHandlerTest(
         'c': '123',
     }
 
+    tempdir_name = f'tmp_{self._testMethodName}'
+    self.parent_dir = epath.Path(self._get_tempdir_path_test()) / tempdir_name
+    if multihost.is_primary_host(0):
+      self.parent_dir = epath.Path(self.create_tempdir(tempdir_name).full_path)
+
     test_utils.sync_global_processes('setUp')
 
   def tearDown(self):
@@ -89,11 +94,6 @@ class StringLeafHandlerTest(
       self,
       abstract_leaf: Type[str] | None,
   ):
-    # Use different tests path for each test case.
-    parent_dir = epath.Path(
-        self.create_tempdir(f'tmp_{self._testMethodName}').full_path
-    )
-
     context = context_lib.Context()
     with context:
 
@@ -102,7 +102,9 @@ class StringLeafHandlerTest(
       # Serialize the self.pytree.
       use_ocdbt = context.array_options.saving.use_ocdbt
       serialization_context = types.SerializationContext(
-          parent_dir=path_test_utils.PathAwaitingCreationWrapper(parent_dir),
+          parent_dir=path_test_utils.PathAwaitingCreationWrapper(
+              self.parent_dir
+          ),
           ts_context=ts_utils.get_ts_context(use_ocdbt=use_ocdbt),
       )
       serialization_params = _get_serialization_params(self.pytree)
@@ -120,7 +122,7 @@ class StringLeafHandlerTest(
           context.multiprocessing_options.primary_host
       ):
         await ocdbt_utils.merge_ocdbt_per_process_files(
-            parent_dir,
+            self.parent_dir,
             ts_context=ts_utils.get_ts_context(use_ocdbt=use_ocdbt),
             use_zarr3=context.array_options.saving.use_zarr3,
         )
@@ -131,7 +133,7 @@ class StringLeafHandlerTest(
 
       # Deserialize the self.pytree from the stored checkpoint.
       deserialization_context = types.DeserializationContext(
-          parent_dir=parent_dir,
+          parent_dir=self.parent_dir,
           ts_context=ts_utils.get_ts_context(use_ocdbt=use_ocdbt),
           ocdbt_checkpoint=use_ocdbt,
           zarr3_checkpoint=False,
@@ -149,9 +151,6 @@ class StringLeafHandlerTest(
         self.assertEqual(expected_value, restored_string)
 
   async def test_metadata(self):
-    # make unit with different tests
-    parent_dir = epath.Path(self.create_tempdir('test_metadata').full_path)
-
     with context_lib.get_context() as context:
 
       handler = string_leaf_handler.StringLeafHandler()
@@ -159,7 +158,9 @@ class StringLeafHandlerTest(
       # serialization
       use_ocdbt = context.array_options.saving.use_ocdbt
       serialization_context = types.SerializationContext(
-          parent_dir=path_test_utils.PathAwaitingCreationWrapper(parent_dir),
+          parent_dir=path_test_utils.PathAwaitingCreationWrapper(
+              self.parent_dir
+          ),
           ts_context=ts_utils.get_ts_context(use_ocdbt=use_ocdbt),
       )
       serialization_params = _get_serialization_params(self.pytree)
@@ -177,7 +178,7 @@ class StringLeafHandlerTest(
           context.multiprocessing_options.primary_host
       ):
         await ocdbt_utils.merge_ocdbt_per_process_files(
-            parent_dir,
+            self.parent_dir,
             ts_context=ts_utils.get_ts_context(use_ocdbt=use_ocdbt),
             use_zarr3=context.array_options.saving.use_zarr3,
         )
@@ -185,13 +186,13 @@ class StringLeafHandlerTest(
       test_utils.sync_global_processes(
           f'{self._testMethodName}_finalize_complete'
       )
-      test_utils.print_directory(parent_dir)
+      test_utils.print_directory(self.parent_dir)
 
       # load the metadata
       use_ocdbt = context.array_options.saving.use_ocdbt
       use_zarr3 = context.array_options.saving.use_zarr3
       deserialization_context = types.DeserializationContext(
-          parent_dir=parent_dir,
+          parent_dir=self.parent_dir,
           ts_context=ts_utils.get_ts_context(use_ocdbt=use_ocdbt),
           ocdbt_checkpoint=use_ocdbt,
           zarr3_checkpoint=use_zarr3,
