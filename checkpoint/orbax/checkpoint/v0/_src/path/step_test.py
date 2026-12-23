@@ -266,6 +266,38 @@ class StandardNameFormatTest(parameterized.TestCase):
     self.assertLen(all_metadata, 2)
     self.assertEqual({m.step for m in all_metadata}, {1, 2})
 
+  @parameterized.product(
+      case=[
+          ('exp+warmup', 'expwarmup_{suffix}'),
+          ('run.+', 'run.+_extra_{suffix}'),
+          ('model(1)', 'model1_{suffix}'),
+          ('ckpt[0]', 'ckpt0_{suffix}'),
+          ('a|b', 'a|b_bad'),
+      ],
+      step_format_fixed_length=[None, 4],
+  )
+  def test_step_prefix_with_regex_metacharacters(
+      self, case, step_format_fixed_length
+  ):
+    step_prefix, non_matching_template = case
+    name_format = step_lib.standard_name_format(
+        step_prefix=step_prefix,
+        step_format_fixed_length=step_format_fixed_length,
+    )
+    suffix = '0010' if step_format_fixed_length == 4 else '10'
+    expected_name = f'{step_prefix}_{suffix}'
+    self.assertEqual(expected_name, name_format.build_name(10))
+
+    (self.directory / expected_name).mkdir()
+    (self.directory / non_matching_template.format(suffix=suffix)).mkdir()
+
+    metadata = name_format.find_step(self.directory, 10)
+    self.assertEqual((10, expected_name), (metadata.step, metadata.path.name))
+    found = list(name_format.find_all(self.directory))
+    self.assertCountEqual(
+        [(10, expected_name)], [(m.step, m.path.name) for m in found]
+    )
+
   @parameterized.parameters(True, False)
   def test_find_step_path_with_uncommitted_checkpoint(self, gcs: bool):
     """Tests for `step.find_step_path(include_uncommitted=True)`."""
