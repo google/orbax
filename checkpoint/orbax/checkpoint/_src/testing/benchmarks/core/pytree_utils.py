@@ -16,9 +16,12 @@
 
 from collections.abc import Callable, Sequence
 import hashlib
+import json
+import math
 from typing import Any
 
 from absl import logging
+from etils import epath
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -233,3 +236,132 @@ def assert_functional_equivalence(
           f"Functional divergence on input {idx}: "
           f"max_abs_diff={diff} > tolerance={tolerance}"
       )
+
+
+def clear_pytree(pytree: Any) -> Any:
+  """Frees device buffers held by `jax.Array` leaves in `pytree`."""
+  return jax.tree.map(
+      lambda x: x.delete() if isinstance(x, jax.Array) else None, pytree
+  )
+
+
+def local_addressable_shard_bytes_per_device(pytree: Any) -> dict[Any, int]:
+  """Returns addressable shard bytes keyed by local device (metadata-only).
+
+  Args:
+    pytree: Materialized or abstract PyTree of arrays.
+
+  Returns:
+    Mapping from local device to addressable shard bytes (empty for numpy-only
+    or unsharded abstract pytrees). Never transfers device arrays to host.
+  """
+  per_device: dict[Any, int] = {}
+  for leaf in jax.tree_util.tree_leaves(pytree):
+    if isinstance(leaf, jax.ShapeDtypeStruct):
+      sharding = getattr(leaf, "sharding", None)
+      if (
+          sharding is not None
+          and hasattr(sharding, "shard_shape")
+          and hasattr(sharding, "addressable_devices")
+      ):
+        shard_bytes = (
+            math.prod(sharding.shard_shape(leaf.shape))
+            * np.dtype(leaf.dtype).itemsize
+        )
+        for dev in sharding.addressable_devices:
+          per_device[dev] = per_device.get(dev, 0) + int(shard_bytes)
+    elif hasattr(leaf, "addressable_shards"):
+      for shard in leaf.addressable_shards:
+        data = shard.data
+        nbytes = math.prod(data.shape) * np.dtype(data.dtype).itemsize
+        dev = getattr(shard, "device", None)
+        per_device[dev] = per_device.get(dev, 0) + int(nbytes)
+  return per_device
+
+
+def local_addressable_shard_bytes(pytree: Any) -> int:
+  """Returns total byte size of this process's addressable array shards.
+
+  Uses shape and dtype metadata only (never transfers device arrays to host).
+  Supports materialized `jax.Array`, abstract `jax.ShapeDtypeStruct` (with or
+  without `sharding`), and `numpy.ndarray` leaves.
+
+  Args:
+    pytree: Materialized or abstract PyTree of arrays.
+
+  Returns:
+    Total addressable shard size in bytes on this process.
+  """
+  total = 0
+  for leaf in jax.tree_util.tree_leaves(pytree):
+    if isinstance(leaf, jax.ShapeDtypeStruct):
+      itemsize = np.dtype(leaf.dtype).itemsize
+      sharding = getattr(leaf, "sharding", None)
+      if (
+          sharding is not None
+          and hasattr(sharding, "shard_shape")
+          and hasattr(sharding, "addressable_devices")
+      ):
+        shard_shape = sharding.shard_shape(leaf.shape)
+        total += (
+            math.prod(shard_shape)
+            * itemsize
+            * len(sharding.addressable_devices)
+        )
+      else:
+        total += math.prod(leaf.shape) * itemsize
+    elif hasattr(leaf, "addressable_shards"):
+      for shard in leaf.addressable_shards:
+        data = shard.data
+        total += math.prod(data.shape) * np.dtype(data.dtype).itemsize
+    elif isinstance(leaf, np.ndarray):
+      total += int(leaf.nbytes)
+  return int(total)
+
+
+def host_digests_path(
+    directory: epath.PathLike, process_index: int | None = None
+) -> epath.Path:
+  """Returns this host's digests file in a capture/reference directory.
+
+  Digests are per host: `digest_pytree` hashes only the shards this process
+  owns, and under a fixed sharding host i owns the same shards in every run.
+  The `host_<idx:05d>.json` name is kept so earlier captures stay readable.
+
+  Args:
+    directory: The capture or reference directory.
+    process_index: The host; defaults to this process.
+  """
+  if process_index is None:
+    process_index = jax.process_index()
+  return epath.Path(directory) / f"host_{process_index:05d}.json"
+
+
+def write_host_digests(directory: epath.PathLike, pytree: Any) -> epath.Path:
+  """Writes this host's per-leaf digests of `pytree` under `directory`."""
+  path = host_digests_path(directory)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps(digest_pytree(pytree), indent=2))
+  return path
+
+
+def check_host_digests(directory: epath.PathLike, pytree: Any) -> None:
+  """Checks `pytree` against this host's digests captured under `directory`.
+
+  Args:
+    directory: The reference directory a previous run captured into.
+    pytree: The loaded tree.
+
+  Raises:
+    FileNotFoundError: If this host's digests file is missing or empty. A
+      reference path is an explicit request for a check, so checking nothing
+      would read as a pass.
+    AssertionError: If any leaf differs (see `assert_digests_match`).
+  """
+  path = host_digests_path(directory)
+  if not path.exists():
+    raise FileNotFoundError(f"Reference digests {path} do not exist.")
+  expected = json.loads(path.read_text())
+  if not expected:
+    raise FileNotFoundError(f"Reference digests {path} are empty.")
+  assert_digests_match(expected, pytree)
