@@ -88,17 +88,39 @@ class Baseline:
     return cls(**raw)
 
 
+# Stands for the benchmark name in a `baseline_path`, so one setting serves
+# every benchmark of a suite: `gs://bucket/baselines/{benchmark}/<sha>.json`.
+BENCHMARK_PLACEHOLDER = "{benchmark}"
+
+
+def resolve_baseline_path(path: str, benchmark_name: str) -> str:
+  """Returns `path` with `{benchmark}` replaced by `benchmark_name`."""
+  return path.replace(BENCHMARK_PLACEHOLDER, benchmark_name)
+
+
+def benchmark_mismatch(baseline: Baseline, benchmark_name: str) -> str | None:
+  """Returns why `baseline` was not captured for `benchmark_name`, if it was not."""
+  if baseline.benchmark_name == benchmark_name:
+    return None
+  return (
+      f"baseline was captured for {baseline.benchmark_name}, not"
+      f" {benchmark_name}"
+  )
+
+
 class BaselineRecorder:
   """Writes Baseline payloads to a chosen sink (local path or gs://-mirror)."""
 
   def __init__(self, sink_path: str):
-    """`sink_path` is a directory; baselines land at `<dir>/<sha>.json`."""
+    """`sink_path` is a directory; baselines land at `<dir>/<benchmark>/<sha>.json`."""
     self._sink = epath.Path(sink_path)
 
   def write(self, baseline: Baseline) -> pathlib.Path:
-    self._sink.mkdir(parents=True, exist_ok=True)
+    """Writes `baseline` under its benchmark's directory, named by its sha."""
+    directory = self._sink / baseline.benchmark_name
+    directory.mkdir(parents=True, exist_ok=True)
     sha = baseline.captured_at_sha or "unknown"
-    out = self._sink / f"{sha}.json"
+    out = directory / f"{sha}.json"
     out.write_text(baseline.to_json())
     return pathlib.Path(str(out))
 
@@ -129,6 +151,31 @@ class ComparisonReport:
   missing_in_baseline: list[str]
 
 
+def backend_mismatch_reason(
+    backend_a: str, backend_b: str, *, allow_unknown: bool = True
+) -> str | None:
+  """Returns why timings from two backends must not be compared, if not.
+
+  Timings from different backends, e.g. SimDevice and TPU, are not comparable.
+  When `allow_unknown` is True (legacy baseline compatibility), "unknown" on
+  either side is compatible; when False (strict A/B comparison), pairing
+  "unknown" with a known backend is rejected.
+
+  Args:
+    backend_a: One run's backend, from its run manifest.
+    backend_b: The other run's backend.
+    allow_unknown: Whether "unknown" may match a known backend.
+
+  Returns:
+    A reason, or None if the backends are compatible.
+  """
+  if backend_a == backend_b:
+    return None
+  if allow_unknown and "unknown" in (backend_a, backend_b):
+    return None
+  return f"one ran on {backend_a}, the other on {backend_b}"
+
+
 def backend_mismatch(baseline: Baseline, current_backend: str) -> str | None:
   """Returns why `baseline` must not be compared with this run, if it must not.
 
@@ -144,7 +191,7 @@ def backend_mismatch(baseline: Baseline, current_backend: str) -> str | None:
     recorded).
   """
   baseline_backend = baseline.manifest.get("backend", "unknown")
-  if baseline_backend in ("unknown", current_backend):
+  if backend_mismatch_reason(baseline_backend, current_backend) is None:
     return None
   return f"baseline ran on {baseline_backend}, this run on {current_backend}"
 
