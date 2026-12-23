@@ -298,6 +298,14 @@ class BenchmarksGeneratorTest(parameterized.TestCase):
     self.assertRegex(name4, r'^MyGenerator_[a-f0-9]{12}$')
     self.assertNotEqual(name1, name4)
 
+    # Enabling metric_tracemalloc_enabled must produce a distinct name so traced
+    # and untraced runs never pair in A/B comparison.
+    options_traced = MyBenchmarkOptions(
+        opt1=1, opt2='a', metric_tracemalloc_enabled=True
+    )
+    name_traced = gen.generate_benchmark_name(options_traced, mesh, ckpt_config)
+    self.assertNotEqual(name1, name_traced)
+
   @mock.patch.object(device_mesh, 'create_mesh')
   @mock.patch.object(logging, 'warning')
   def test_get_meshes_skip_incompatible(
@@ -394,10 +402,15 @@ class TestSuiteTest(parameterized.TestCase):
     core.TestSuite(
         name='my_suite', benchmarks_generators=[gen], output_dir=output_dir
     )
-    mock_metrics_manager.assert_called_once_with(
-        name='my_suite',
-        num_repeats=1,
-        tensorboard_dir=epath.Path(output_dir) / 'tensorboard',
+    mock_metrics_manager.assert_called_once()
+    call_kwargs = mock_metrics_manager.call_args.kwargs
+    self.assertEqual(call_kwargs['name'], 'my_suite')
+    self.assertEqual(call_kwargs['num_repeats'], 1)
+    self.assertEqual(
+        call_kwargs['tensorboard_dir'], epath.Path(output_dir) / 'tensorboard'
+    )
+    self.assertEqual(
+        call_kwargs['results_dir'], epath.Path(output_dir) / 'results'
     )
 
   @mock.patch.object(core.Benchmark, 'run')
@@ -442,11 +455,14 @@ class TestSuiteTest(parameterized.TestCase):
     suite.run()
 
     self.assertEqual(mock_benchmark_run.call_count, 3)
-    mock_benchmark_run.assert_has_calls([
-        mock.call(repeat_index=0),
-        mock.call(repeat_index=1),
-        mock.call(repeat_index=2),
-    ])
+    self.assertEqual(
+        mock_benchmark_run.call_args_list,
+        [
+            mock.call(repeat_index=0),
+            mock.call(repeat_index=1),
+            mock.call(repeat_index=2),
+        ],
+    )
 
   @mock.patch.object(core.Benchmark, 'run')
   @mock.patch.object(logging, 'warning')

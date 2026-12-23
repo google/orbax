@@ -46,6 +46,8 @@ class CheckpointInventory:
   largest_file_bytes: int = 0
   smallest_file_bytes: int = 0
   format: Mapping[str, int] = dataclasses.field(default_factory=dict)
+  format_bytes: Mapping[str, int] = dataclasses.field(default_factory=dict)
+  metadata_bytes: int = 0
 
 
 def _classify_file(name: str) -> str:
@@ -55,15 +57,42 @@ def _classify_file(name: str) -> str:
     name: The leaf filename to classify.
 
   Returns:
-    One of "ocdbt", "zarr3", "metadata", or "other".
+    One of "ocdbt", "zarr3", "safetensors", "metadata", or "other".
   """
   if name.startswith("ocdbt.process_") or name == "manifest.ocdbt":
     return "ocdbt"
-  if name in ("zarray", "zgroup", "zarr.json") or name.endswith(".zarr"):
+  if name in (
+      "zarray",
+      "zgroup",
+      "zarr.json",
+      ".zarray",
+      ".zgroup",
+      ".zattrs",
+  ) or name.endswith(".zarr"):
     return "zarr3"
-  if name in ("_METADATA", "_sharding", "_CHECKPOINT_METADATA"):
+  if name.endswith(".safetensors"):
+    return "safetensors"
+  if name in (
+      "_METADATA",
+      "_sharding",
+      "_CHECKPOINT_METADATA",
+      "model.safetensors.index.json",
+  ):
     return "metadata"
   return "other"
+
+
+def _is_metadata_file(name: str, bucket: str) -> bool:
+  """Returns whether a file represents checkpoint or format metadata."""
+  return bucket == "metadata" or name in (
+      "manifest.ocdbt",
+      "zarray",
+      "zgroup",
+      "zarr.json",
+      ".zarray",
+      ".zgroup",
+      ".zattrs",
+  )
 
 
 def _list_dir(path: epath.Path) -> list[epath.Path]:
@@ -132,10 +161,11 @@ def scan_checkpoint(path: epath.Path) -> CheckpointInventory:
   if not path.exists():
     return CheckpointInventory()
 
-  total_bytes = small_file_count = largest = 0
+  total_bytes = small_file_count = largest = metadata_bytes = 0
   smallest = -1
   file_count = 0
   format_counts: dict[str, int] = {}
+  format_bytes: dict[str, int] = {}
   for name, size in _iter_file_sizes(path):
     file_count += 1
     total_bytes += size
@@ -145,6 +175,9 @@ def scan_checkpoint(path: epath.Path) -> CheckpointInventory:
     smallest = size if smallest < 0 else min(smallest, size)
     bucket = _classify_file(name)
     format_counts[bucket] = format_counts.get(bucket, 0) + 1
+    format_bytes[bucket] = format_bytes.get(bucket, 0) + size
+    if _is_metadata_file(name, bucket):
+      metadata_bytes += size
 
   return CheckpointInventory(
       total_bytes=total_bytes,
@@ -154,4 +187,56 @@ def scan_checkpoint(path: epath.Path) -> CheckpointInventory:
       largest_file_bytes=largest,
       smallest_file_bytes=max(smallest, 0),
       format=dict(format_counts),
+      format_bytes=dict(format_bytes),
+      metadata_bytes=metadata_bytes,
   )
+
+
+def inventory_to_metrics(
+    inventory: CheckpointInventory,
+    *,
+    logical_bytes: int | None = None,
+) -> dict[str, tuple[float, str]]:
+  """Converts a CheckpointInventory into `5_inventory/*` metric entries.
+
+  Emits flat numeric metrics so storage space, file count, small-file ratio,
+  metadata overhead, and compression ratio flow into RunRecord, LiveStatus, and
+  ab_compare automatically.
+
+  Args:
+    inventory: Directory inventory produced by `scan_checkpoint`.
+    logical_bytes: Optional uncompressed logical payload size in bytes.
+
+  Returns:
+    Mapping of `5_inventory/<leaf>` to `(value, unit)`.
+  """
+  if inventory.file_count == 0 and inventory.total_bytes == 0:
+    return {}
+  out: dict[str, tuple[float, str]] = {
+      "5_inventory/on_disk_total_bytes": (
+          float(inventory.total_bytes),
+          "bytes",
+      ),
+      "5_inventory/file_count": (float(inventory.file_count), "count"),
+      "5_inventory/small_file_count": (
+          float(inventory.small_file_count),
+          "count",
+      ),
+      "5_inventory/small_file_pct": (
+          float(inventory.small_file_pct) * 100.0,
+          "%",
+      ),
+      "5_inventory/metadata_bytes": (float(inventory.metadata_bytes), "bytes"),
+  }
+  if inventory.total_bytes > 0:
+    out["5_inventory/metadata_overhead_pct"] = (
+        100.0 * inventory.metadata_bytes / inventory.total_bytes,
+        "%",
+    )
+    if logical_bytes is not None and logical_bytes > 0:
+      out["5_inventory/logical_bytes"] = (float(logical_bytes), "bytes")
+      out["5_inventory/compression_ratio"] = (
+          float(logical_bytes) / float(inventory.total_bytes),
+          "ratio",
+      )
+  return out

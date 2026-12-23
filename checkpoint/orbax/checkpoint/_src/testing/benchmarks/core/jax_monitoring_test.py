@@ -270,6 +270,22 @@ class JaxMonitoringMetricTest(parameterized.TestCase):
     self.assertIn('op::3_load_breakdown/broadcast_s', metrics.results)
     self.assertIn('op::5_inventory/save_total_gb', metrics.results)
 
+  def test_repeated_duration_events_sum_and_emit_count(self):
+    metrics = metric_lib.Metrics()
+    with metrics.measure('op', ['jax_monitoring']):
+      jax.monitoring.record_event_duration_secs(
+          '/jax/orbax/write/blocking_duration_secs', 1.25
+      )
+      jax.monitoring.record_event_duration_secs(
+          '/jax/orbax/write/blocking_duration_secs', 2.75
+      )
+    self.assertAlmostEqual(
+        metrics.results['op::2_save_breakdown/blocking_s'][0], 4.0
+    )
+    self.assertEqual(
+        metrics.results['op::2_save_breakdown/blocking_s_count'], (2, 'count')
+    )
+
 
 if __name__ == '__main__':
   absltest.main()
