@@ -283,5 +283,64 @@ class ConstructXpkCommandTest(parameterized.TestCase):
     self.assertIn('--tpu-type=v6e-8', xpk_cmd)
 
 
+class ConstructClusterCreateCommandTest(absltest.TestCase):
+
+  def _command(self, **overrides):
+    defaults = dict(
+        xpk_path='xpk',
+        project='test-project',
+        zone='test-zone',
+        enable_pathways=False,
+        tpu_type='v5litepod-8',
+        device_type=None,
+        custom_cluster_arguments=None,
+        cluster_create_args=None,
+        ramdisk_directory=None,
+        output_directory='gs://dummy-bucket/out',
+    )
+    defaults.update(overrides)
+    with flagsaver.flagsaver(**defaults):
+      return launch_xpk.construct_cluster_create_command()
+
+  def _custom_args(self, cmd):
+    found = [a for a in cmd if a.startswith('--custom-cluster-arguments=')]
+    self.assertLen(found, 1)
+    return found[0].split('=', 1)[1]
+
+  def test_no_custom_arguments(self):
+    cmd = self._command()
+    self.assertEqual(cmd[:3], ['xpk', 'cluster', 'create'])
+    self.assertIn('--tpu-type=v5litepod-8', cmd)
+    self.assertFalse(
+        any(a.startswith('--custom-cluster-arguments') for a in cmd)
+    )
+
+  def test_ramdisk_merges_user_custom_arguments(self):
+    cmd = self._command(
+        custom_cluster_arguments='--network=my-net',
+        ramdisk_directory='/local',
+    )
+    custom = self._custom_args(cmd)
+    self.assertIn('--network=my-net', custom)
+    self.assertIn('--workload-pool=test-project.svc.id.goog', custom)
+    self.assertIn('--addons=HighScaleCheckpointing,GcsFuseCsiDriver', custom)
+    self.assertIn('--mtc-gcs-bucket=dummy-bucket', cmd)
+
+  def test_cluster_create_args_are_passed_to_xpk(self):
+    cmd = self._command(
+        cluster_create_args=(
+            '--default-pool-cpu-machine-type=e2-standard-8'
+            ' --default-pool-cpu-num-nodes=3'
+        )
+    )
+    self.assertEqual(
+        cmd[-2:],
+        [
+            '--default-pool-cpu-machine-type=e2-standard-8',
+            '--default-pool-cpu-num-nodes=3',
+        ],
+    )
+
+
 if __name__ == '__main__':
   absltest.main()

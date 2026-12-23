@@ -15,6 +15,7 @@
 """Tests for MetricsManager — aggregation, per-host writers, and HParams."""
 
 import dataclasses
+import json
 from unittest import mock
 
 from absl import logging
@@ -50,6 +51,33 @@ class MetricsManagerTest(parameterized.TestCase):
       self.assertNotIn('Aggregated Metrics', report)
       self.assertIn('Failed Runs', report)
       self.assertIn("Error: ValueError('failure')", report)
+
+  def test_results_dir_gets_one_record_per_run(self):
+    results_dir = epath.Path(self.create_tempdir().full_path) / 'results'
+    manager = metrics_manager.MetricsManager(
+        name='Suite', num_repeats=2, results_dir=results_dir
+    )
+    ok = metric_lib.Metrics()
+    ok.results['load::0_basics/time_s'] = (1.5, 's')
+    ok.results['load::note'] = ('text', '')
+
+    @dataclasses.dataclass
+    class Options:
+      knob: int = 3
+
+    manager.add_result('bench1', ok, benchmark_options=Options())
+    manager.add_result('bench1', metric_lib.Metrics(), error=ValueError('x'))
+
+    lines = (results_dir / 'host_0.jsonl').read_text().splitlines()
+    first, second = [json.loads(line) for line in lines]
+    self.assertEqual(first['benchmark'], 'bench1')
+    self.assertEqual(first['repeat'], 0)
+    self.assertEqual(first['options'], {'knob': 3})
+    self.assertIsNone(first['error'])
+    self.assertEqual(first['metrics'], {'load::0_basics/time_s': 1.5})
+    self.assertIn('backend', first['manifest'])
+    self.assertEqual(second['repeat'], 1)
+    self.assertIn('ValueError', second['error'])
 
   def test_generate_report_with_repeats_and_aggregation(self):
     manager = metrics_manager.MetricsManager(name='Suite', num_repeats=3)
