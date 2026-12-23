@@ -26,6 +26,7 @@ from typing import Any
 
 from absl import logging
 import jax
+from orbax.checkpoint._src.testing.benchmarks.core import backends
 from orbax.checkpoint._src.testing.benchmarks.core import jax_monitoring_tags
 from orbax.checkpoint._src.testing.benchmarks.core import multihost
 import psutil
@@ -50,12 +51,12 @@ class BaseMetric:
 
   def start(self):
     """Start the metric collection."""
-    self._start_time = time.perf_counter()  # pyrefly: ignore[bad-assignment]
     logging.info(
         "[process_id=%s] Starting metric: '%s'...",
         multihost.get_process_index(),
         self.name,
     )
+    self._start_time = time.perf_counter()  # pyrefly: ignore[bad-assignment]
 
   def stop(self) -> dict[str, tuple[Any, str]]:
     """Stop the metric collection and return results."""
@@ -100,6 +101,51 @@ class RssMetric(BaseMetric):
   def _get_process_memory(self):
     process = psutil.Process(os.getpid())
     return process.memory_info().rss / (1024 * 1024)
+
+
+class RssPeakMetric(BaseMetric):
+  """Measures the peak host RSS during the block by sampling.
+
+  `RssMetric` reports only end minus start, which misses transient spikes freed
+  before the block ends (staging buffers, read chunks). This samples process RSS
+  on a background thread every `SAMPLE_INTERVAL_S`, so the reported peak is a
+  lower bound while keeping nested `measure()` blocks independent.
+  """
+
+  OMIT_REGISTRY_KEY_PREFIX = True
+  SAMPLE_INTERVAL_S = 0.005
+
+  def start(self):
+    super().start()
+    self._process = psutil.Process(os.getpid())
+    self._start_rss = self._process.memory_info().rss
+    self._peak_rss = self._start_rss
+    self._stop_event = threading.Event()
+    self._thread = threading.Thread(
+        target=self._sample_until_stopped, name="rss_peak_sampler", daemon=True
+    )
+    self._thread.start()
+
+  def _sample_once(self) -> None:
+    """Folds the current RSS into the peak."""
+    self._peak_rss = max(self._peak_rss, self._process.memory_info().rss)
+
+  def _sample_until_stopped(self) -> None:
+    while not self._stop_event.wait(self.SAMPLE_INTERVAL_S):
+      self._sample_once()
+
+  def stop(self) -> dict[str, tuple[Any, str]]:
+    self._stop_event.set()
+    self._thread.join()
+    self._sample_once()
+    results = super().stop()
+    mb = 1024 * 1024
+    results["7_memory/host_rss_peak_diff_mb"] = (
+        (self._peak_rss - self._start_rss) / mb,
+        "MB",
+    )
+    results["7_memory/host_rss_peak_mb"] = (self._peak_rss / mb, "MB")
+    return results
 
 
 class TracemallocMetric(BaseMetric):
@@ -268,23 +314,18 @@ class TensorstoreMetric(BaseMetric):
         self.name,
         len(diff),
     )
-    # log all start metrics
+    # Demote per-key start/end/diff dumps to vlog(2) to keep INFO logs quiet.
     for key, values in self._start_metrics.items():
-      logging.info(
-          "TensorstoreMetric[%s] start for %s: %s", self.name, key, values
+      logging.vlog(
+          2, "TensorstoreMetric[%s] start for %s: %s", self.name, key, values
       )
-    logging.info("----------------------------------------------------------")
-
-    # log all end metrics
     for key, values in end_metrics.items():
-      logging.info(
-          "TensorstoreMetric[%s] end for %s: %s", self.name, key, values
+      logging.vlog(
+          2, "TensorstoreMetric[%s] end for %s: %s", self.name, key, values
       )
-    logging.info("----------------------------------------------------------")
-
     for key, values in diff.items():
-      logging.info(
-          "TensorstoreMetric[%s] diff for %s: %s", self.name, key, values
+      logging.vlog(
+          2, "TensorstoreMetric[%s] diff for %s: %s", self.name, key, values
       )
 
     # Emit per-bucket scalars for whitelisted metric prefixes. The whitelist
@@ -411,6 +452,7 @@ class JaxMonitoringMetric(BaseMetric):
     except (ValueError, AttributeError) as e:
       logging.warning("Failed to unregister jax.monitoring listener: %s", e)
 
+    duration_counts: dict[str, int] = {}
     for event, value, kind in self._records:
       tag_unit = jax_monitoring_tags.TAG_MAP.get(event)
       if tag_unit is None:
@@ -418,7 +460,17 @@ class JaxMonitoringMetric(BaseMetric):
         unit = "s" if kind == "duration" else ""
       else:
         tag, unit = tag_unit
-      results[tag] = (value, unit)
+      if kind == "duration" and tag in results:
+        prev_val, _ = results[tag]
+        results[tag] = (prev_val + value, unit)
+        duration_counts[tag] = duration_counts.get(tag, 1) + 1
+      else:
+        results[tag] = (value, unit)
+        if kind == "duration":
+          duration_counts[tag] = 1
+    for tag, count in duration_counts.items():
+      if count > 1:
+        results[f"{tag}_count"] = (count, "count")
 
     for event, count in self._event_counts.items():
       tag = jax_monitoring_tags.EVENT_TAG_MAP.get(event)
@@ -434,9 +486,20 @@ class JaxMonitoringMetric(BaseMetric):
     return results
 
 
-def _capture_peaks() -> list[int] | None:
-  """Returns the per-local-device peak_bytes_in_use, or None if unsupported."""
+def _capture_device_memory() -> (
+    tuple[list[Any], list[int], list[int] | None] | None
+):
+  """Returns (devices, peak_bytes_in_use, bytes_in_use) per local device, or None.
+
+  Returns None on SimDevice (memory is simulated, not real HBM) or when any
+  local device does not expose `peak_bytes_in_use`.
+  """
+  if backends.is_simdevice():
+    return None
+  devices: list[Any] = []
   peaks: list[int] = []
+  in_use: list[int] = []
+  has_in_use = True
   for d in jax.local_devices():
     try:
       stats = d.memory_stats()
@@ -444,8 +507,13 @@ def _capture_peaks() -> list[int] | None:
         logging.warning(
             "Device %s does not support 'peak_bytes_in_use' in memory_stats.", d
         )
-        return None  # Invalidate measurement if any device lacks the stat
+        return None
+      devices.append(d)
       peaks.append(int(stats["peak_bytes_in_use"]))
+      if "bytes_in_use" in stats:
+        in_use.append(int(stats["bytes_in_use"]))
+      else:
+        has_in_use = False
     except jax.errors.JaxRuntimeError as e:
       if "MemoryStats is only supported for addressable PjRt devices" in str(e):
         logging.warning(
@@ -454,29 +522,39 @@ def _capture_peaks() -> list[int] | None:
             d,
             e,
         )
-        return None  # Invalidate measurement if any device is not supported
+        return None
       else:
         logging.exception(
             "Unexpected JAX error with memory_stats on device %s: %s", d, e
         )
-        raise  # Re-raise other unexpected JaxRuntimeErrors
+        raise
     except (AttributeError, TypeError):
       logging.warning(
           "memory_stats() not available or in unexpected format for device %s.",
           d,
       )
       return None
-  return peaks
+  return (
+      devices,
+      peaks,
+      (in_use if has_in_use and len(in_use) == len(peaks) else None),
+  )
+
+
+def _capture_peaks() -> list[int] | None:
+  """Returns the per-local-device peak_bytes_in_use, or None if unsupported."""
+  captured = _capture_device_memory()
+  return None if captured is None else captured[1]
 
 
 class DeviceMemoryMetric(BaseMetric):
-  """Captures jax.live_arrays delta + per-device HBM peak diff.
+  """Captures jax.live_arrays delta + per-device/host HBM peak and retained diff.
 
-  Two readings per measure() block: jax_live_arrays_count_delta (change in
-  len(jax.live_arrays()) — a cheap leak canary on every backend) and
-  device_hbm_peak_diff_gb (max over local devices of the peak_bytes_in_use
-  delta from device.memory_stats(), skipped where memory_stats is None, e.g.
-  CPU).
+  Because `peak_bytes_in_use` is a monotonic high-water mark, a repeat that does
+  not set a new high (`end_peak <= start_peak`) has an unknown block peak and
+  omits the HBM peak metrics rather than emitting a misleading 0. When a new
+  peak IS reached (`end_peak > start_peak`), peak rise is measured from
+  `start_bytes_in_use` when available (else `start_peak`).
   """
 
   OMIT_REGISTRY_KEY_PREFIX = True
@@ -484,7 +562,14 @@ class DeviceMemoryMetric(BaseMetric):
   def start(self) -> None:
     super().start()
     self._start_live = len(jax.live_arrays())
-    self._start_peaks = _capture_peaks()
+    self.per_device_peak_rises: dict[Any, int] = {}
+    captured = _capture_device_memory()
+    if captured is None:
+      self._start_devices = None
+      self._start_peaks = None
+      self._start_in_use = None
+    else:
+      self._start_devices, self._start_peaks, self._start_in_use = captured
 
   def stop(self) -> dict[str, tuple[Any, str]]:
     results = super().stop()
@@ -493,12 +578,48 @@ class DeviceMemoryMetric(BaseMetric):
         end_live - self._start_live,
         "count",
     )
-    end_peaks = _capture_peaks()
-    if self._start_peaks is not None and end_peaks is not None:
-      diffs = [e - s for s, e in zip(self._start_peaks, end_peaks)]
-      if diffs:
-        peak_gb = max(diffs) / (1024**3)
-        results["7_memory/device_hbm_peak_diff_gb"] = (peak_gb, "GiB")
+    captured = _capture_device_memory()
+    end_devices, end_peaks, end_in_use = (
+        (None, None, None) if captured is None else captured
+    )
+    if (
+        self._start_peaks is not None
+        and end_peaks is not None
+        and end_devices is not None
+    ):
+      peak_rises: dict[Any, int] = {}
+      for idx, (dev, s_peak, e_peak) in enumerate(
+          zip(end_devices, self._start_peaks, end_peaks)
+      ):
+        if e_peak > s_peak:
+          baseline = (
+              self._start_in_use[idx]
+              if self._start_in_use is not None
+              else s_peak
+          )
+          peak_rises[dev] = max(0, e_peak - baseline)
+      self.per_device_peak_rises = peak_rises
+      if peak_rises:
+        max_rise = max(peak_rises.values())
+        results["7_memory/device_hbm_peak_diff_gb"] = (
+            max_rise / (1024**3),
+            "GiB",
+        )
+        results["7_memory/device_hbm_peak_host_diff_bytes"] = (
+            float(sum(peak_rises.values())),
+            "bytes",
+        )
+        results["7_memory/device_hbm_max_device_peak_rise_bytes"] = (
+            float(max_rise),
+            "bytes",
+        )
+    if self._start_in_use is not None and end_in_use is not None:
+      retained = [max(0, e - s) for s, e in zip(self._start_in_use, end_in_use)]
+      if retained:
+        results["7_memory/device_hbm_retained_host_diff_bytes"] = (
+            float(sum(retained)),
+            "bytes",
+        )
     return results
 
 
@@ -506,6 +627,7 @@ class DeviceMemoryMetric(BaseMetric):
 METRIC_REGISTRY: dict[str, type[BaseMetric]] = {
     "time": TimeMetric,
     "rss": RssMetric,
+    "rss_peak": RssPeakMetric,
     "tracemalloc": TracemallocMetric,
     "tensorstore": TensorstoreMetric,
     "jax_monitoring": JaxMonitoringMetric,
@@ -524,6 +646,191 @@ def default_metrics() -> list[str]:
   ]
 
 
+def get_metrics_to_measure(
+    options: Any, *, base: list[str] | None = None
+) -> list[str]:
+  """Returns the base metrics plus the ones `options` opts into.
+
+  Benchmarks opt into costly collectors with boolean option fields:
+  `metric_tracemalloc_enabled` adds `tracemalloc`, `metric_rss_peak_enabled`
+  adds `rss_peak`. Options without a field leave that collector off.
+
+  Args:
+    options: The benchmark's options.
+    base: Optional base metric list; defaults to `default_metrics()`.
+  """
+  metrics = list(default_metrics() if base is None else base)
+  if getattr(options, "metric_tracemalloc_enabled", False):
+    metrics.append("tracemalloc")
+  if getattr(options, "metric_rss_peak_enabled", False):
+    metrics.append("rss_peak")
+  return metrics
+
+
+# Physical/transport storage bytes-read counters (mutually exclusive from the
+# layered OCDBT kvstore counter, which sits on top of file/gfile/gcs).
+_TRANSPORT_BYTES_READ_KEYS: tuple[str, ...] = (
+    "6_tensorstore/tensorstore_kvstore_gfile_bytes_read_value_diff",
+    "6_tensorstore/tensorstore_kvstore_file_bytes_read_value_diff",
+    "6_tensorstore/tensorstore_kvstore_gcs_bytes_read_value_diff",
+    "6_tensorstore/tensorstore_kvstore_s3_bytes_read_value_diff",
+    "6_tensorstore/tensorstore_kvstore_http_bytes_read_value_diff",
+)
+_LAYERED_BYTES_READ_KEYS: tuple[str, ...] = (
+    "6_tensorstore/tensorstore_kvstore_ocdbt_bytes_read_value_diff",
+)
+
+
+def _extract_storage_bytes_read(
+    metrics: "Metrics", operation_name: str
+) -> float | None:
+  """Extracts measured storage bytes read by this host for `operation_name`.
+
+  Prefers explicit host I/O counters (`6_io/file_bytes_read_per_host`), then
+  underlying TensorStore transport counters (`gfile`/`file`/`gcs`/`s3`/`http`)
+  without double-counting layered `ocdbt` counters above them. Returns None
+  when no bytes-read counter was recorded (never substitutes requested bytes).
+
+  Args:
+    metrics: Metrics container holding recorded block counters.
+    operation_name: Operation namespace prefix (for example, `"load"`).
+
+  Returns:
+    Measured storage bytes read, or None when no counter is present.
+  """
+  prefix = f"{operation_name}::"
+  direct_io = metrics.results.get(prefix + "6_io/file_bytes_read_per_host")
+  if (
+      direct_io is not None
+      and isinstance(direct_io[0], (int, float))
+      and not isinstance(direct_io[0], bool)
+      and direct_io[0] > 0
+  ):
+    return float(direct_io[0])
+
+  for group in (_TRANSPORT_BYTES_READ_KEYS, _LAYERED_BYTES_READ_KEYS):
+    total = 0.0
+    found = False
+    for tag in group:
+      entry = metrics.results.get(prefix + tag)
+      if (
+          entry is not None
+          and isinstance(entry[0], (int, float))
+          and not isinstance(entry[0], bool)
+          and entry[0] > 0
+      ):
+        total += float(entry[0])
+        found = True
+    if found:
+      return total
+  return None
+
+
+def record_wasted_memory_metrics(
+    metrics: "Metrics",
+    operation_name: str,
+    *,
+    local_shard_bytes: int,
+    per_device_shard_bytes: dict[Any, int] | None = None,
+    storage_bytes_read: int | float | None = None,
+) -> dict[str, tuple[float, str]]:
+  """Computes and records host RAM, device HBM, and read amplification metrics.
+
+  All amplification ratios are host-scoped against `local_shard_bytes` (the
+  total addressable shard bytes owned by this process). Also emits the
+  per-device guardrail `7_memory/device_hbm_max_device_excess_bytes` so a
+  single spiking device is never hidden by a host sum. Skips ratio emission
+  cleanly when `local_shard_bytes <= 0`.
+
+  Args:
+    metrics: Metrics container populated by `metrics.measure(operation_name)`.
+    operation_name: Operation namespace (e.g. `"load"`, `"save"`).
+    local_shard_bytes: Addressable shard bytes on this process.
+    per_device_shard_bytes: Optional mapping `{device: shard_bytes}` for exact
+      per-device HBM excess computation.
+    storage_bytes_read: Optional override for bytes read from storage; if None,
+      auto-extracted from `6_io/*` or `6_tensorstore/*` bytes-read metrics.
+
+  Returns:
+    The newly recorded `{tag: (value, unit)}` entries (without op prefix).
+  """
+  if local_shard_bytes <= 0:
+    return {}
+  mib = float(1024 * 1024)
+  prefix = f"{operation_name}::"
+  added: dict[str, tuple[float, str]] = {
+      "7_memory/local_shard_bytes": (float(local_shard_bytes), "bytes"),
+  }
+
+  rss_peak_diff = metrics.results.get(prefix + "7_memory/host_rss_peak_diff_mb")
+  if rss_peak_diff is not None and isinstance(rss_peak_diff[0], (int, float)):
+    peak_bytes = max(0.0, float(rss_peak_diff[0]) * mib)
+    added["7_memory/host_ram_amplification"] = (
+        peak_bytes / float(local_shard_bytes),
+        "ratio",
+    )
+    added["7_memory/host_ram_excess_mb"] = (
+        max(0.0, peak_bytes - float(local_shard_bytes)) / mib,
+        "MB",
+    )
+
+  hbm_peak = metrics.results.get(
+      prefix + "7_memory/device_hbm_peak_host_diff_bytes"
+  )
+  if hbm_peak is not None and isinstance(hbm_peak[0], (int, float)):
+    hbm_peak_bytes = max(0.0, float(hbm_peak[0]))
+    added["7_memory/device_hbm_amplification"] = (
+        hbm_peak_bytes / float(local_shard_bytes),
+        "ratio",
+    )
+
+  per_dev_rises = metrics.device_peak_rises.get(operation_name)
+  if per_dev_rises:
+    if per_device_shard_bytes:
+      max_excess = max(
+          max(0, rise - per_device_shard_bytes.get(dev, 0))
+          for dev, rise in per_dev_rises.items()
+      )
+    else:
+      avg_per_dev = float(local_shard_bytes) / max(1, len(per_dev_rises))
+      max_excess = max(
+          max(0.0, float(rise) - avg_per_dev) for rise in per_dev_rises.values()
+      )
+    added["7_memory/device_hbm_max_device_excess_bytes"] = (
+        float(max_excess),
+        "bytes",
+    )
+
+  hbm_retained = metrics.results.get(
+      prefix + "7_memory/device_hbm_retained_host_diff_bytes"
+  )
+  if hbm_retained is not None and isinstance(hbm_retained[0], (int, float)):
+    retained_bytes = max(0.0, float(hbm_retained[0]))
+    added["7_memory/device_hbm_retained_excess_mb"] = (
+        max(0.0, retained_bytes - float(local_shard_bytes)) / mib,
+        "MB",
+    )
+
+  if storage_bytes_read is not None:
+    read_bytes = float(storage_bytes_read)
+  elif operation_name != "save":
+    read_bytes = _extract_storage_bytes_read(metrics, operation_name)
+  else:
+    read_bytes = None
+  if read_bytes is not None and read_bytes > 0:
+    added["7_memory/read_amplification"] = (
+        read_bytes / float(local_shard_bytes),
+        "ratio",
+    )
+    added["7_memory/over_read_mb"] = (
+        max(0.0, read_bytes - float(local_shard_bytes)) / mib,
+        "MB",
+    )
+
+  metrics._add_results(operation_name, "", added)  # pylint: disable=protected-access
+  return added
+
+
 @dataclasses.dataclass
 class Metrics:
   """Container and manager for all metric results from a profiling block."""
@@ -532,6 +839,9 @@ class Metrics:
       default_factory=dict
   )
   name: str = ""
+  device_peak_rises: dict[str, dict[Any, int]] = dataclasses.field(
+      default_factory=dict, repr=False
+  )
 
   def _add_results(
       self,
@@ -611,14 +921,28 @@ class _MetricsCollector:
         logging.warning("Unknown metric key: %s", key)
 
   def __enter__(self):
-    for metric in self._metrics.values():
+    # Start `time` last so other collectors' setup does not inflate `time_s`.
+    ordered = [(k, m) for k, m in self._metrics.items() if k != "time"] + (
+        [("time", self._metrics["time"])] if "time" in self._metrics else []
+    )
+    self._ordered = ordered
+    for _, metric in self._ordered:
       metric.start()
     return self
 
   def __exit__(self, *exc):
-    for key, metric in self._metrics.items():
+    # Stop in LIFO order (`time` stops first) so collector teardown never
+    # leaks into `0_basics/time_s`.
+    for key, metric in reversed(self._ordered):
       try:
         metric_results = metric.stop()
+        if (
+            isinstance(metric, DeviceMemoryMetric)
+            and metric.per_device_peak_rises
+        ):
+          self.metrics_obj.device_peak_rises[metric.name] = dict(
+              metric.per_device_peak_rises
+          )
         tag_key = "" if metric.OMIT_REGISTRY_KEY_PREFIX else key
         self.metrics_obj._add_results(metric.name, tag_key, metric_results)
       except Exception as e:  # pylint: disable=broad-exception-caught

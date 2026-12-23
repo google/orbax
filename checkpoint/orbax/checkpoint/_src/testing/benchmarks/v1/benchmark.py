@@ -19,33 +19,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 import dataclasses
 import pprint
-from typing import Any
 
 from absl import logging
 import jax
 from orbax.checkpoint import v1 as ocp
 from orbax.checkpoint._src.testing.benchmarks.core import core as benchmarks_core
 from orbax.checkpoint._src.testing.benchmarks.core import metric as metric_lib
+from orbax.checkpoint._src.testing.benchmarks.core import pytree_utils
 
-
-def get_metrics_to_measure(options: BenchmarkOptions) -> list[str]:
-  """Returns the list of metrics to measure.
-
-  Cheap captures (time, rss, jax_monitoring, device_memory, tensorstore)
-  are always on. Tracemalloc is opt-in because its per-allocation
-  snapshots have measurable runtime overhead.
-
-  Args:
-    options: Benchmark options; tracemalloc is added when
-      metric_tracemalloc_enabled is set.
-
-  Returns:
-    The metric names to capture for each measured operation.
-  """
-  metrics = metric_lib.default_metrics()
-  if options.metric_tracemalloc_enabled:
-    metrics.append("tracemalloc")
-  return metrics
+get_metrics_to_measure = metric_lib.get_metrics_to_measure
+clear_pytree = pytree_utils.clear_pytree
 
 
 # ==============================================================================
@@ -79,7 +62,6 @@ class BenchmarkOptions(benchmarks_core.BenchmarkOptions):
   use_compression: bool | Sequence[bool] = True
   save_concurrent_gb: int | None | Sequence[int | None] = None
   restore_concurrent_gb: int | None | Sequence[int | None] = None
-  metric_tracemalloc_enabled: bool = False
   use_load_and_broadcast: bool | Sequence[bool] = False
   use_replica_parallel: bool | Sequence[bool] = False
   enable_replica_parallel_separate_folder: bool | Sequence[bool] = False
@@ -117,13 +99,6 @@ class BenchmarkOptions(benchmarks_core.BenchmarkOptions):
         else None
     )
     return ctx
-
-
-def clear_pytree(pytree: Any) -> Any:
-  """Clears the pytree to free up memory."""
-  return jax.tree.map(
-      lambda x: x.delete() if isinstance(x, jax.Array) else None, pytree
-  )
 
 
 # ==============================================================================
@@ -165,6 +140,7 @@ class Benchmark(benchmarks_core.BenchmarksGenerator):
     save_trace = context.trace_path("save")
     load_trace = context.trace_path("load")
 
+    local_shard_bytes = pytree_utils.local_addressable_shard_bytes(pytree)
     with ocp.Context(context=options.context):
       if save_trace is not None:
         jax.profiler.start_trace(str(save_trace))
@@ -174,6 +150,9 @@ class Benchmark(benchmarks_core.BenchmarksGenerator):
           f.result()
         else:
           ocp.save(save_path, pytree)  # pyrefly: ignore[bad-argument-type]
+      metric_lib.record_wasted_memory_metrics(
+          metrics, "save", local_shard_bytes=local_shard_bytes
+      )
       context.pytree = clear_pytree(context.pytree)
       if save_trace is not None:
         jax.profiler.stop_trace()
@@ -182,6 +161,13 @@ class Benchmark(benchmarks_core.BenchmarksGenerator):
         jax.profiler.start_trace(str(load_trace))
       with metrics.measure("load", metrics_to_measure):
         restored_pytree = ocp.load(save_path, abstract_state=abstract_pytree)
+      metric_lib.record_wasted_memory_metrics(
+          metrics,
+          "load",
+          local_shard_bytes=pytree_utils.local_addressable_shard_bytes(
+              restored_pytree
+          ),
+      )
       clear_pytree(restored_pytree)
       if load_trace is not None:
         jax.profiler.stop_trace()
