@@ -166,6 +166,9 @@ else
   fi
   if [[ -n "$PR_NUMBER" ]]; then
     build_tags+=("pr-$PR_NUMBER")
+  elif [[ -n "$LOCAL_REPO_PATH" ]]; then
+    # A local tree is not the branch: never move the shared branch tag.
+    [[ ${#build_tags[@]} -eq 0 ]] && build_tags+=("local-${DEVICE}-$(date +%Y%m%d-%H%M)")
   elif [[ -n "$BRANCH" ]]; then
     build_tags+=("$BRANCH")
   fi

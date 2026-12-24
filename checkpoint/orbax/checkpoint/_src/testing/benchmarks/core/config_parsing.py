@@ -50,6 +50,7 @@ from absl import logging
 from etils import epath
 from orbax.checkpoint._src.testing.benchmarks.core import configs as config_lib
 from orbax.checkpoint._src.testing.benchmarks.core import core
+from orbax.checkpoint._src.testing.benchmarks.core import live_control
 import yaml
 
 
@@ -225,6 +226,8 @@ def create_test_suite_from_config(
     output_dir: str | None = None,
     local_directory: str | None = None,
     remove_repeated_dir: bool = False,
+    run_id: str | None = None,
+    result_sinks: tuple[live_control.ResultSink, ...] = (),
 ) -> core.TestSuite:
   """Loads a benchmark YAML config and builds its TestSuite.
 
@@ -241,6 +244,8 @@ def create_test_suite_from_config(
       used for ECM benchmarks.
     remove_repeated_dir: Whether to remove the generated repeat_* directories
       after execution.
+    run_id: Optional stable run identifier shared across hosts.
+    result_sinks: Optional OSS-clean ResultSink callbacks invoked during run.
 
   Returns:
     A TestSuite object containing all benchmarks generated from the config.
@@ -252,6 +257,12 @@ def create_test_suite_from_config(
   mesh_configs = _parse_mesh_configs(config)
   baseline_capture_path = config.get('baseline_capture_path')
   baseline_path = config.get('baseline_path')
+  preemption_raw = config.get('preemption')
+  preemption_policy = (
+      live_control.PreemptionPolicy.from_dict(preemption_raw)
+      if isinstance(preemption_raw, dict)
+      else None
+  )
 
   generators: list[core.BenchmarksGenerator] = []
 
@@ -309,4 +320,7 @@ def create_test_suite_from_config(
       remove_repeated_dir=remove_repeated_dir,
       baseline_path=baseline_path,
       baseline_capture_path=baseline_capture_path,
+      preemption_policy=preemption_policy,
+      run_id=run_id,
+      result_sinks=result_sinks,
   )
