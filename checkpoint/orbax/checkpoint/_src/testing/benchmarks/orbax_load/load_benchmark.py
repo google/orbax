@@ -31,7 +31,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
-import json
 import pprint
 from typing import Any
 
@@ -76,8 +75,6 @@ class OrbaxLoadBenchmarkOptions(benchmarks_core.BenchmarkOptions):
       colocated-Python handler. No-op on other backends.
     restore_concurrent_gb: Cap on concurrent read bytes (in GiB); `None` leaves
       the Orbax default.
-    metric_tracemalloc_enabled: Whether to capture the tracemalloc metric
-      (opt-in because its per-allocation snapshots are expensive).
   """
 
   checkpoint_path: str | None = None
@@ -87,7 +84,6 @@ class OrbaxLoadBenchmarkOptions(benchmarks_core.BenchmarkOptions):
   use_load_and_broadcast: bool | Sequence[bool] = False
   use_colocated_python: bool | Sequence[bool] = False
   restore_concurrent_gb: int | None | Sequence[int | None] = None
-  metric_tracemalloc_enabled: bool = False
 
   def is_valid(self) -> bool:
     if self.checkpoint_path is None:
@@ -133,40 +129,6 @@ def _replicated_abstract_state(metadata: Any) -> Any:
   )
 
 
-def _load_digests(path: epath.PathLike) -> dict[str, str] | None:
-  """Loads a per-host digests JSON file, or None if absent/unreadable."""
-  try:
-    p = epath.Path(path)
-    if not p.exists():
-      return None
-    return json.loads(p.read_text()) or None
-  except (OSError, ValueError) as e:
-    logging.warning("Could not load digests from %s: %s", path, e)
-    return None
-
-
-def _write_digests(path: epath.PathLike, digests: dict[str, str]) -> None:
-  """Writes per-host digests to a JSON file, creating parent dirs."""
-  p = epath.Path(path)
-  p.parent.mkdir(parents=True, exist_ok=True)
-  p.write_text(json.dumps(digests, indent=2))
-
-
-def _clear_pytree(pytree: Any) -> None:
-  """Frees the device arrays held by a pytree."""
-  jax.tree.map(
-      lambda x: x.delete() if isinstance(x, jax.Array) else None, pytree
-  )
-
-
-def _metrics_to_measure(options: OrbaxLoadBenchmarkOptions) -> list[str]:
-  """Returns the metrics to capture, adding tracemalloc when opted in."""
-  metrics = metric_lib.default_metrics()
-  if options.metric_tracemalloc_enabled:
-    metrics.append("tracemalloc")
-  return metrics
-
-
 @benchmarks_core.benchmark_options(OrbaxLoadBenchmarkOptions)
 class OrbaxLoadBenchmark(benchmarks_core.BenchmarksGenerator):
   """Loads a native Orbax checkpoint from disk under the default ORBAX layout.
@@ -189,9 +151,9 @@ class OrbaxLoadBenchmark(benchmarks_core.BenchmarksGenerator):
     # materialise the fixture; the framework also generates that tree in memory
     # before `test_fn`, so free it here — it is not what we measure.
     if context.pytree is not None:
-      _clear_pytree(context.pytree)
+      pytree_utils.clear_pytree(context.pytree)
 
-    metrics_to_measure = _metrics_to_measure(options)
+    metrics_to_measure = metric_lib.get_metrics_to_measure(options)
     assert options.checkpoint_path is not None
     checkpoint_path = epath.Path(options.checkpoint_path)
     load_trace = context.trace_path("load")
@@ -218,24 +180,26 @@ class OrbaxLoadBenchmark(benchmarks_core.BenchmarksGenerator):
       if load_trace is not None:
         jax.profiler.stop_trace()
 
-    # Correctness digests are per-host: `digest_pytree` hashes the shards this
-    # process owns, so capture and compare are per-host files in a directory.
-    # Under a fixed sharding, host i owns the same shards on both runs, so each
-    # host verifies its own slice — correct for sharded multi-host loads, not
-    # just single-host / replicated ones. A run either captures or compares.
-    host_file = f"host_{jax.process_index():05d}.json"
+    metric_lib.record_wasted_memory_metrics(
+        metrics,
+        "load",
+        local_shard_bytes=pytree_utils.local_addressable_shard_bytes(
+            restored_pytree
+        ),
+        per_device_shard_bytes=pytree_utils.local_addressable_shard_bytes_per_device(
+            restored_pytree
+        ),
+    )
+
     if options.capture_digests_path:
-      _write_digests(
-          epath.Path(options.capture_digests_path) / host_file,
-          pytree_utils.digest_pytree(restored_pytree),
+      pytree_utils.write_host_digests(
+          options.capture_digests_path, restored_pytree
       )
     elif options.reference_digests_path:
-      reference_digests = _load_digests(
-          epath.Path(options.reference_digests_path) / host_file
+      pytree_utils.check_host_digests(
+          options.reference_digests_path, restored_pytree
       )
-      if reference_digests:
-        pytree_utils.assert_digests_match(reference_digests, restored_pytree)
-    _clear_pytree(restored_pytree)
+    pytree_utils.clear_pytree(restored_pytree)
     # Inventory the checkpoint we loaded (not the empty per-run dir the
     # framework would otherwise scan) so the card's on-disk size — and the
     # per-host bytes-read sharding check against it — are real. Primary only:
