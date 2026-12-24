@@ -282,16 +282,29 @@ def to_flat_dict(
       Overrides `keep_empty_nodes` if that is also provided.
 
   Returns:
-    A flattened dictionary and the tree structure.
+    A flattened dictionary.
+
+  Raises:
+    ValueError: If distinct paths produce the same joined key.
   """
   is_leaf = is_leaf or (is_empty_or_leaf if keep_empty_nodes else None)
   flat_with_keys, _ = jax.tree_util.tree_flatten_with_path(
       tree, is_leaf=is_leaf
   )
   flat_dict = {tuple_path_from_keypath(k): v for k, v in flat_with_keys}
-  if sep is not None:
-    flat_dict = {sep.join(k): v for k, v in flat_dict.items()}
-  return flat_dict
+  if sep is None:
+    return flat_dict
+
+  joined = {}
+  for path, value in flat_dict.items():
+    key = sep.join(path)
+    if key in joined:
+      raise ValueError(
+          f'Duplicate flattened key {key!r} with separator {sep!r}. '
+          'Choose a different separator or use sep=None for tuple keys.'
+      )
+    joined[key] = value
+  return joined
 
 
 def from_flat_dict(
