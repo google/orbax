@@ -1995,6 +1995,51 @@ class CheckpointManagerTest(
       )
 
 
+  @parameterized.parameters(True, False)
+  def test_save_in_progress_cleared_after_existing_step_error(
+      self, enable_async
+  ):
+    with CheckpointManager(
+        self.directory,
+        options=CheckpointManagerOptions(
+            enable_async_checkpointing=enable_async,
+            save_decision_policy=(
+                save_decision_policy_lib.ContinuousCheckpointingPolicy()
+            ),
+        ),
+    ) as manager:
+      self.assertTrue(manager.save(0, args=args.JsonSave({'a': 1})))
+      self.wait_if_async(manager)
+      with self.assertRaises(checkpoint_manager.StepAlreadyExistsError):
+        manager.save(0, args=args.JsonSave({'a': 1}), force=True)
+      self.assertFalse(manager.is_saving_in_progress())
+      self.assertTrue(manager.save(1, args=args.JsonSave({'a': 1})))
+      self.wait_if_async(manager)
+      self.assertSameElements([0, 1], manager.all_steps())
+
+  @parameterized.parameters(True, False)
+  def test_save_in_progress_cleared_after_checkpointer_error(
+      self, enable_async
+  ):
+    with CheckpointManager(
+        self.directory,
+        options=CheckpointManagerOptions(
+            enable_async_checkpointing=enable_async,
+            save_decision_policy=(
+                save_decision_policy_lib.ContinuousCheckpointingPolicy()
+            ),
+        ),
+    ) as manager:
+      with mock.patch.object(
+          manager._checkpointer, 'save', side_effect=ValueError('write failed')
+      ):
+        with self.assertRaisesRegex(ValueError, 'write failed'):
+          manager.save(0, args=args.JsonSave({'a': 1}))
+      self.assertFalse(manager.is_saving_in_progress())
+      self.assertTrue(manager.save(1, args=args.JsonSave({'a': 1})))
+      self.wait_if_async(manager)
+      self.assertSameElements([1], manager.all_steps())
+
   def test_should_save_with_option_should_save_fn_empty_root_dir(self):
     def _should_save_fn(step: int, latest_step: Optional[int] = None) -> bool:
       del latest_step
