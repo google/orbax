@@ -94,6 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore function-local named tuples when rich PyTree metadata is enabled.
 - `ArrayHandler.deserialize()` with a `Dispatcher` now reads only the primary
   host's `array_metadatas/process_<id>` file once on the controller (falling
   back to a controller-only full read if that file is absent) and passes
