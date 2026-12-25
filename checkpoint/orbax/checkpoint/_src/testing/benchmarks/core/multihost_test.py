@@ -57,5 +57,62 @@ class GatherOnPrimaryTest(absltest.TestCase):
     client.assert_not_called()
 
 
+class BroadcastFromPrimaryTest(absltest.TestCase):
+
+  def test_primary_sets_single_barrier_and_cleans_up(self):
+    client = mock.Mock()
+    self.enter_context(
+        mock.patch.object(orbax_multihost, 'process_count', return_value=2)
+    )
+    self.enter_context(
+        mock.patch.object(
+            orbax_multihost, 'get_jax_distributed_client', return_value=client
+        )
+    )
+    self.enter_context(
+        mock.patch.object(multihost, 'get_process_index', return_value=0)
+    )
+    sync_mock = self.enter_context(
+        mock.patch.object(multihost, 'sync_global_processes')
+    )
+
+    payload = {'should_stop': True, 'reason': 'limit'}
+    self.assertEqual(
+        multihost.broadcast_from_primary('preempt:0', payload), payload
+    )
+    client.key_value_set.assert_called_once()
+    # Single barrier per broadcast call.
+    sync_mock.assert_called_once_with('preempt:0:set')
+    multihost.cleanup_broadcasts()
+    client.key_value_delete.assert_called_once_with(
+        'benchmark_broadcast/preempt:0'
+    )
+
+  def test_non_primary_reads_rank0_payload(self):
+    client = mock.Mock()
+    client.key_value_dir_get.return_value = [
+        ('benchmark_broadcast/preempt:0/0', '{"should_stop": true}')
+    ]
+    self.enter_context(
+        mock.patch.object(orbax_multihost, 'process_count', return_value=2)
+    )
+    self.enter_context(
+        mock.patch.object(
+            orbax_multihost, 'get_jax_distributed_client', return_value=client
+        )
+    )
+    self.enter_context(
+        mock.patch.object(multihost, 'get_process_index', return_value=1)
+    )
+    self.enter_context(mock.patch.object(multihost, 'sync_global_processes'))
+
+    self.assertEqual(
+        multihost.broadcast_from_primary('preempt:0', {'should_stop': False}),
+        {'should_stop': True},
+    )
+    client.key_value_set.assert_not_called()
+    client.key_value_delete.assert_not_called()
+
+
 if __name__ == '__main__':
   absltest.main()
