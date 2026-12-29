@@ -357,6 +357,10 @@ class Checkpointer(epy.ContextManager):
   def _resolve_existing_checkpoint(
       self, step: int | CheckpointMetadata | None
   ) -> CheckpointMetadata[None]:
+    if step is not None:
+      step = _resolve_integer_step(step)
+    # Wait for saves only. Reads can still observe a pending deletion.
+    self._manager._wait_for_pending_step(step)  # pylint: disable=protected-access
     if step is None:
       latest = self.latest
       if latest is None:
@@ -364,7 +368,6 @@ class Checkpointer(epy.ContextManager):
             'Specified `step=None`, but no checkpoints were found.'
         )
       return latest
-    step = _resolve_integer_step(step)
     for checkpoint in self.checkpoints:
       if checkpoint.step == step:
         return checkpoint

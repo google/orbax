@@ -2449,8 +2449,11 @@ class CheckpointManagerTest(
         for waiter in waiters:
           waiter.result(timeout=5)
 
-  def test_failed_async_save_retains_checkpoint_history(self):
-    options = CheckpointManagerOptions(max_to_keep=1)
+  @parameterized.parameters('wait', 'restore', 'metadata')
+  def test_failed_async_save_retains_checkpoint_history(self, operation):
+    options = CheckpointManagerOptions(
+        max_to_keep=1, step_name_format=step_lib.standard_name_format()
+    )
     with CheckpointManager(self.directory, options=options) as manager:
       manager.save(0, args=args.PyTreeSave({'value': 7}))
       manager.wait_until_finished()
@@ -2465,7 +2468,12 @@ class CheckpointManagerTest(
         latest_checkpoint_time = manager._latest_checkpoint_time
         manager.save(1, args=test_utils.ErrorSaveArgs({'value': 8}))
         with self.assertRaises(SystemError):
-          manager.wait_until_finished()
+          if operation == 'restore':
+            manager.restore(None, args=test_utils.ErrorRestoreArgs())
+          elif operation == 'metadata':
+            manager.metadata(1)
+          else:
+            manager.wait_until_finished()
 
         self.assertEqual([0], manager.all_steps())
         self.assertEqual(0, manager.latest_step())
