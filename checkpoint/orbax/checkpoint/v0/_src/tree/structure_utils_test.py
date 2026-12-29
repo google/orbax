@@ -563,7 +563,7 @@ class TreeTrimTest(parameterized.TestCase):
 
     trimmed_structure = structure_utils.tree_trim(template, structure)
     self.assertIs(structure['b'][0], trimmed_structure['b'][0])
-    self.assertIs(structure['b'][1]['d'], trimmed_structure['b'][1]['d'])
+    self.assertIs(structure['b'][1]['d'], trimmed_structure['b'][1]['d'])  # pyrefly: ignore[bad-index]
     self.assertIs(structure['e'][0], trimmed_structure['e'][0])
     self.assertIs(structure['e'][1], trimmed_structure['e'][1])
 
