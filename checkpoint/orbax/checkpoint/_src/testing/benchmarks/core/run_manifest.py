@@ -56,8 +56,8 @@ def _safe_module_version(import_path: str) -> str:
     return "missing"
 
 
-def _capture_topology() -> tuple[int, int, int, str, str]:
-  """Best-effort jax topology snapshot, including the backend name."""
+def _capture_topology() -> tuple[int, int, int, str, str, str]:
+  """Best-effort jax topology snapshot, including backend and platform_version."""
   try:
     import jax  # pylint: disable=g-import-not-at-top
     from orbax.checkpoint._src.testing.benchmarks.core import backends  # pylint: disable=g-import-not-at-top
@@ -67,15 +67,17 @@ def _capture_topology() -> tuple[int, int, int, str, str]:
     # SimDevice reports its platform as TPU; name it so results are not
     # mistaken for hardware runs.
     backend = "simdevice" if backends.is_simdevice() else jax.default_backend()
+    plat_ver = backends.platform_version()
     return (
         jax.process_count(),
         jax.process_index(),
         jax.device_count(),
         kind,
         backend,
+        plat_ver,
     )
   except Exception:  # pylint: disable=broad-exception-caught
-    return (1, 0, 0, "unknown", "unknown")
+    return (1, 0, 0, "unknown", "unknown", "")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,6 +98,7 @@ class RunManifest:
   xla_flags: str
   libtpu_init_args: str
   backend: str = "unknown"
+  platform_version: str = ""
 
   def as_markdown(self) -> str:
     """Renders the run manifest as grouped markdown tables."""
@@ -147,11 +150,24 @@ class RunManifest:
 
 def capture_run_manifest() -> RunManifest:
   """Captures every reproducibility-relevant fact about the current process."""
-  git_sha = _safe_check_output(["git", "rev-parse", "HEAD"]) or "unknown"
-  git_status = _safe_check_output(["git", "status", "--porcelain"])
-  git_dirty = bool(git_status.strip())
+  env_sha = os.environ.get("ORBAX_GIT_SHA", "").strip()
+  if env_sha:
+    git_sha = env_sha
+    git_dirty = os.environ.get("ORBAX_GIT_DIRTY", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+  else:
+    git_sha_raw = _safe_check_output(["git", "rev-parse", "HEAD"])
+    if git_sha_raw:
+      git_sha = git_sha_raw
+      git_dirty = bool(_safe_check_output(["git", "status", "--porcelain"]))
+    else:
+      git_sha = "unknown"
+      git_dirty = False
 
-  pc, pi, dc, kind, backend = _capture_topology()
+  pc, pi, dc, kind, backend, plat_ver = _capture_topology()
 
   return RunManifest(
       captured_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -168,4 +184,5 @@ def capture_run_manifest() -> RunManifest:
       xla_flags=os.environ.get("XLA_FLAGS", ""),
       libtpu_init_args=os.environ.get("LIBTPU_INIT_ARGS", ""),
       backend=backend,
+      platform_version=plat_ver,
   )

@@ -100,6 +100,21 @@ class LoadFlowTest(absltest.TestCase):
           if k.startswith("load::0_basics/time_s")
       ]
       self.assertNotEmpty(time_keys)
+      # read_amplification must match the measured TensorStore transport
+      # bytes-read counter (not load_requested_gb).
+      local_bytes = result.metrics.results["load::7_memory/local_shard_bytes"][
+          0
+      ]
+      read_amp = result.metrics.results["load::7_memory/read_amplification"][0]
+      ts_read_bytes = sum(
+          v
+          for k, (v, _) in result.metrics.results.items()
+          if k.startswith("load::6_tensorstore/tensorstore_kvstore_")
+          and k.endswith("_bytes_read_value_diff")
+          and "ocdbt" not in k
+      )
+      self.assertGreater(ts_read_bytes, 0)
+      self.assertAlmostEqual(read_amp * local_bytes, ts_read_bytes, delta=1.0)
 
   def test_digests_captured_to_path(self):
     with tempfile.TemporaryDirectory() as d:
@@ -119,6 +134,23 @@ class LoadFlowTest(absltest.TestCase):
       # This host's per-leaf digests were written to host_<idx>.json.
       host_file = os.path.join(digests_dir, "host_00000.json")
       self.assertTrue(os.path.exists(host_file))
+      self.assertIn("load::7_memory/local_shard_bytes", result.metrics.results)
+
+  def test_missing_reference_digests_fails_closed(self):
+    with tempfile.TemporaryDirectory() as d:
+      ckpt = _small_fixture(d)
+      opts = olb.OrbaxLoadBenchmarkOptions(
+          checkpoint_path=ckpt,
+          reference_digests_path=os.path.join(d, "does_not_exist"),
+      )
+      gen = olb.OrbaxLoadBenchmark(
+          checkpoint_configs=[benchmark_configs.CheckpointConfig()],
+          options=opts,
+      )
+      bench = gen.generate(skip_incompatible_mesh_configs=False)[0]
+      result = bench.run(repeat_index=0)
+      self.assertFalse(result.is_successful())
+      self.assertIsInstance(result.error, FileNotFoundError)
 
 
 if __name__ == "__main__":

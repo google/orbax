@@ -15,17 +15,32 @@
 """MetricsManager — aggregates benchmark metrics and writes the TB summary."""
 
 import collections
+from collections.abc import Sequence
 import dataclasses
+import math
 from typing import Any
 
 from absl import logging
 from clu import metric_writers
 from etils import epath
 import numpy as np
+from orbax.checkpoint._src.testing.benchmarks.core import inventory as inventory_lib
+from orbax.checkpoint._src.testing.benchmarks.core import live_control
 from orbax.checkpoint._src.testing.benchmarks.core import markdown_cards
 from orbax.checkpoint._src.testing.benchmarks.core import metric as metric_lib
 from orbax.checkpoint._src.testing.benchmarks.core import multihost
+from orbax.checkpoint._src.testing.benchmarks.core import results as results_lib
 from orbax.checkpoint._src.testing.benchmarks.core import run_manifest as run_manifest_lib
+
+
+def _is_finite_number(value: Any) -> bool:
+  """Returns True for finite int/float values (excluding bool)."""
+  return (
+      isinstance(value, (int, float))
+      and not isinstance(value, bool)
+      and math.isfinite(value)
+  )
+
 
 # Type aliases for cross-host metric aggregation
 MetricStats = dict[
@@ -51,7 +66,7 @@ def _per_host_means(
   for m, error in results:
     if error is None:
       for k, (v, _) in m.results.items():
-        if isinstance(v, (int, float)):
+        if _is_finite_number(v):
           collector[k].append(float(v))
   keys = sorted(collector)
   return {"keys": keys, "means": [float(np.mean(collector[k])) for k in keys]}
@@ -92,13 +107,6 @@ def _summary_aggregates(
       entry["p99"] = float(np.percentile(column, 99))
     out[key] = entry
   return out
-
-
-def _as_plain_dict(obj: Any) -> dict[str, Any] | None:
-  """Returns a dataclass or dict as a plain dict, else None."""
-  if dataclasses.is_dataclass(obj):
-    return dataclasses.asdict(obj)
-  return obj if isinstance(obj, dict) else None
 
 
 @dataclasses.dataclass
@@ -148,6 +156,9 @@ class MetricsManager:
       num_repeats: int,
       tensorboard_dir: epath.Path | None = None,
       enable_per_host_metrics: bool = True,
+      results_dir: epath.Path | None = None,
+      run_id: str | None = None,
+      result_sinks: Sequence[live_control.ResultSink] = (),
   ):
     """Initializes the MetricsManager.
 
@@ -160,6 +171,10 @@ class MetricsManager:
         <tensorboard_dir>/<benchmark>/host_<idx>/ so per-host scalars are
         visible in the TB Scalars view as sibling runs. When False, only the
         primary host writes (legacy behavior).
+      results_dir: If set, every host writes one run record per run to
+        `<results_dir>/host_<idx>.jsonl` (`results.RunRecord`).
+      run_id: Optional run identifier attached to emitted `RunRecord`s.
+      result_sinks: Optional OSS sinks receiving `on_record` on every host.
     """
     self._name = name
     self._num_repeats = num_repeats
@@ -170,6 +185,10 @@ class MetricsManager:
     self._checkpoint_configs: dict[str, Any] = {}
     self._tensorboard_dir = tensorboard_dir
     self._enable_per_host_metrics = enable_per_host_metrics
+    self._results_dir = results_dir
+    self._run_id = run_id
+    self._result_sinks = list(result_sinks)
+    self._record_writer: results_lib.RecordWriter | None = None
     self._writers: dict[str, Any] = {}
     # Suite-level: first non-None inventory per benchmark wins.
     self._inventories: dict[str, Any] = {}
@@ -185,6 +204,10 @@ class MetricsManager:
     """The environment snapshot captured once when this manager was created."""
     return self._suite_run_manifest
 
+  def set_run_id(self, run_id: str | None) -> None:
+    """Sets the shared run identifier attached to emitted `RunRecord`s."""
+    self._run_id = run_id
+
   def add_result(
       self,
       benchmark_name: str,
@@ -194,6 +217,7 @@ class MetricsManager:
       checkpoint_config: Any | None = None,
       error: Exception | None = None,
       inventory: Any | None = None,
+      mesh: Any | None = None,
   ):
     """Adds metrics from a single benchmark run/repetition.
 
@@ -206,22 +230,95 @@ class MetricsManager:
       inventory: Optional post-save CheckpointInventory; the first non-None
         provided per benchmark wins (subsequent repeats overwrite the same
         target dir, so the inventory is invariant across repeats).
+      mesh: The benchmark's mesh, recorded in the run record.
     """
+    if inventory is not None and benchmark_name not in self._inventories:
+      self._inventories[benchmark_name] = inventory
+    if inventory is not None and error is None:
+      inv_metrics = inventory_lib.inventory_to_metrics(inventory)
+      for key, val_unit in inv_metrics.items():
+        metrics.results.setdefault(f"inventory::{key}", val_unit)
+
     self._runs[benchmark_name].append((metrics, error))
     if benchmark_name not in self._benchmark_options:
       self._benchmark_options[benchmark_name] = benchmark_options
     if benchmark_name not in self._checkpoint_configs:
       self._checkpoint_configs[benchmark_name] = checkpoint_config
-    if inventory is not None and benchmark_name not in self._inventories:
-      self._inventories[benchmark_name] = inventory
 
+    repeat_index = len(self._runs[benchmark_name]) - 1
     if self._tensorboard_dir:
       self._write_result_to_tensorboard(
           benchmark_name,
           metrics,
           error,
-          len(self._runs[benchmark_name]) - 1,
+          repeat_index,
       )
+    if self._results_dir or self._result_sinks:
+      self._emit_run_record(
+          benchmark_name,
+          metrics,
+          repeat_index,
+          benchmark_options=benchmark_options,
+          checkpoint_config=checkpoint_config,
+          error=error,
+          mesh=mesh,
+      )
+
+  def _emit_run_record(
+      self,
+      benchmark_name: str,
+      metrics: metric_lib.Metrics,
+      repeat: int,
+      *,
+      benchmark_options: Any | None,
+      checkpoint_config: Any | None,
+      error: Exception | None,
+      mesh: Any | None,
+  ) -> None:
+    """Writes one run record for this host and notifies registered sinks."""
+    record = results_lib.RunRecord(
+        suite=self._name,
+        benchmark=benchmark_name,
+        repeat=repeat,
+        process_index=multihost.get_process_index(),
+        options=results_lib.to_plain(benchmark_options) or {},
+        checkpoint_config=results_lib.to_plain(checkpoint_config),
+        mesh=results_lib.mesh_identity(mesh),
+        manifest=results_lib.to_plain(self._suite_run_manifest) or {},
+        metrics={
+            key: float(value)
+            for key, (value, _) in metrics.results.items()
+            if _is_finite_number(value)
+        },
+        error=None if error is None else repr(error)[:1000],
+        run_id=self._run_id,
+    )
+    if self._results_dir is not None:
+      if self._record_writer is None:
+        self._record_writer = results_lib.RecordWriter(
+            self._results_dir, multihost.get_process_index()
+        )
+      self._record_writer.add(record)
+    for sink in self._result_sinks:
+      try:
+        sink.on_record(record)
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.warning(
+            "ResultSink.on_record failed (%s): %s", type(sink).__name__, e
+        )
+
+  def benchmark_metric_samples(
+      self, benchmark_name: str
+  ) -> dict[str, list[float]]:
+    """Returns this host's successful repeat samples per metric key."""
+    samples: dict[str, list[float]] = collections.defaultdict(list)
+    for metrics, error in self._runs.get(benchmark_name, ()):
+      if error is not None:
+        continue
+      for key, (value, _) in metrics.results.items():
+        if _is_finite_number(value):
+          samples[key].append(float(value))
+    return dict(samples)
 
   def _get_writer(self, benchmark_name: str) -> Any:
     """Gets or creates the cached per-benchmark TensorBoard writer.
@@ -273,8 +370,8 @@ class MetricsManager:
         # Keys are "{name}::{section}/{leaf}"; render the name namespace as a TB
         # group so a benchmark's per-name scalars stay visible per host.
         tag = key.replace("::", "/")
-        if isinstance(value, (int, float)):
-          scalars[tag] = value
+        if _is_finite_number(value):
+          scalars[tag] = float(value)
         else:
           texts[tag] = str(value)
       if scalars:
@@ -307,8 +404,8 @@ class MetricsManager:
     for metrics, error in results:
       if error is None:
         for key, (value, unit) in metrics.results.items():
-          if isinstance(value, (int, float)):
-            metrics_collector[key].append(value)
+          if _is_finite_number(value):
+            metrics_collector[key].append(float(value))
             metric_units[key] = unit
 
     aggregated_stats_dict = {}
@@ -538,7 +635,7 @@ class MetricsManager:
     benchmark_options = self._benchmark_options.get(benchmark_name)
     if benchmark_options is None:
       return
-    opt_dict = _as_plain_dict(benchmark_options)
+    opt_dict = results_lib.as_dict(benchmark_options)
     if opt_dict is not None:
       writer.write_texts(
           step=0,
@@ -546,7 +643,9 @@ class MetricsManager:
               "configuration": markdown_cards.render_configuration(
                   benchmark_name,
                   opt_dict,
-                  _as_plain_dict(self._checkpoint_configs.get(benchmark_name)),
+                  results_lib.as_dict(
+                      self._checkpoint_configs.get(benchmark_name)
+                  ),
               )
           },
       )

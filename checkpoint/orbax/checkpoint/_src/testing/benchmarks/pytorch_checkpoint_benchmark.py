@@ -77,20 +77,11 @@ except (ImportError, AttributeError):
     FsspecWriter = None  # pylint: disable=invalid-name
 
 
-def _metrics_to_measure(options: "PyTorchCheckpointOptions") -> list[str]:
-  """Returns the list of metrics to measure."""
-  metrics = ["time", "rss"]
-  if options.metric_tracemalloc_enabled:
-    metrics.append("tracemalloc")
-  return metrics
-
-
 @dataclasses.dataclass(frozen=True)
 class PyTorchCheckpointOptions(benchmarks_core.BenchmarkOptions):
   """Configuration options for benchmarks targeting PyTorch DCP."""
 
   reference_checkpoint_path: str
-  metric_tracemalloc_enabled: bool = False
   enable_async_save: bool = False
   save_thread_count: int = 10
   save_per_thread_copy_ahead_mb: int = 100
@@ -281,7 +272,9 @@ class PyTorchCheckpointBenchmark(benchmarks_core.BenchmarksGenerator):
       epath.Path(save_path_str).mkdir(parents=True, exist_ok=True)
     dist.barrier()
 
-    metrics_to_measure = _metrics_to_measure(options)
+    metrics_to_measure = metric_lib.get_metrics_to_measure(
+        options, base=["time", "rss"]
+    )
     planner = DefaultSavePlanner(enable_plan_caching=True)
 
     # New writer every time to ensure fresh buffers
