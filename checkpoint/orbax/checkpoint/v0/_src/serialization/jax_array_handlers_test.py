@@ -14,6 +14,7 @@
 
 """Tests for ArrayHandler device list validation and dispatcher restores."""
 
+import asyncio
 import base64
 from collections.abc import Sequence
 import dataclasses
@@ -31,6 +32,9 @@ from etils import epath
 import jax
 from jax.extend import backend as jax_backend
 import numpy as np
+from orbax.checkpoint._src.serialization import tensorstore_utils as ts_utils
+from orbax.checkpoint._src.serialization import types
+from orbax.checkpoint.experimental.v1._src.serialization import compatibility
 from orbax.checkpoint.v0 import options as options_lib
 from orbax.checkpoint.v0 import pathways as ocp_pathways
 from orbax.checkpoint.v0 import test_utils
@@ -43,10 +47,10 @@ from orbax.checkpoint.v0._src.multihost import dispatchers
 from orbax.checkpoint.v0._src.multihost import multihost
 from orbax.checkpoint.v0._src.serialization import jax_array_handlers
 from orbax.checkpoint.v0._src.serialization import limits
+from orbax.checkpoint.v0._src.serialization import ocdbt_utils
+from orbax.checkpoint.v0._src.serialization import serialization
 from orbax.checkpoint.v0._src.serialization import type_handler_registry
-from orbax.checkpoint._src.serialization import types
 from orbax.checkpoint.v0._src.serialization import worker_memory_utils
-from orbax.checkpoint.experimental.v1._src.serialization import compatibility
 import tensorstore as ts
 
 ArrayRestoreArgs = jax_array_handlers.ArrayRestoreArgs
@@ -2317,6 +2321,513 @@ class DispatcherArrayMetadataPrefetchTest(
     # One compressed (`arr`) and one uncompressed (`rng`) array in the batch;
     # without prefetched metadata this would default to `('none', 'None')`.
     self.assertEqual(compression_tags[0], ('mixed', 'mixed'))
+
+
+class _CustomByteLimiter(limits.ByteLimiter):
+  """Custom ByteLimiter without a max_bytes attribute."""
+
+  async def wait_for_bytes(self, requested_bytes: int):
+    del requested_bytes
+
+  async def release_bytes(self, requested_bytes: int):
+    del requested_bytes
+
+
+class OcdbtTransactionByteLimiterTest(
+    parameterized.TestCase, unittest.IsolatedAsyncioTestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    test_utils.set_tensorstore_driver_for_test()
+    self.directory = epath.Path(self.create_tempdir().full_path)
+
+  def _ocdbt_infos(
+      self,
+      names: Sequence[str],
+      *,
+      byte_limiter: limits.ByteLimiter | None,
+      ts_context: ts.Context,
+  ) -> list[types.ParamInfo]:
+    return [
+        _param_info(
+            name,
+            self.directory,
+            byte_limiter=byte_limiter,
+            ts_context=ts_context,
+        ).replace(is_ocdbt_checkpoint=True)
+        for name in names
+    ]
+
+  async def _manifest_version_count(
+      self, subdir: str, ts_context: ts.Context
+  ) -> int:
+    base_tspec = ts_utils.build_kvstore_tspec(
+        (self.directory / subdir).as_posix(), use_ocdbt=False
+    )
+    base_kv = await ts_utils.open_kv_store(base_tspec, ts_context)
+    manifest = await ts.ocdbt.dump(base_kv, context=ts_context)
+    return len(manifest.get('versions') or ())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='fits_in_single_txn',
+          max_bytes=_ARRAY_BYTES * 3 + 1,
+          expected_txn_groups=[[0, 1, 2]],
+      ),
+      dict(
+          testcase_name='two_arrays_then_one',
+          max_bytes=_ARRAY_BYTES * 2 + 1,
+          expected_txn_groups=[[0, 1], [2]],
+      ),
+      dict(
+          testcase_name='exact_boundary_splits_strict_lt',
+          max_bytes=_ARRAY_BYTES * 2,
+          expected_txn_groups=[[0], [1], [2]],
+      ),
+  )
+  async def test_bounded_transactions_partition_and_manifest_generations(
+      self, max_bytes: int, expected_txn_groups: list[list[int]]
+  ):
+    arrays = _sharded_arrays(3)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    limiter = limits.LimitInFlightBytes(max_bytes)
+    infos = self._ocdbt_infos(
+        ['p0', 'p1', 'p2'], byte_limiter=limiter, ts_context=ts_context
+    )
+    seen_txns: list[ts.Transaction | None] = []
+    orig_serialize = serialization.async_serialize_from_host
+
+    async def _spy_serialize(*args, **kwargs):
+      seen_txns.append(kwargs.get('transaction'))
+      return await orig_serialize(*args, **kwargs)
+
+    handler = jax_array_handlers.ArrayHandler()
+    with mock.patch.object(
+        serialization,
+        'async_serialize_from_host',
+        autospec=True,
+        side_effect=_spy_serialize,
+    ):
+      futures = await handler.serialize(arrays, infos)
+      for f in futures:
+        f.result()
+
+    self.assertLen(seen_txns, 3)
+    self.assertTrue(all(t is not None for t in seen_txns))
+    txn_ids: dict[int, list[int]] = {}
+    for idx, txn in enumerate(seen_txns):
+      txn_ids.setdefault(id(txn), []).append(idx)
+    self.assertEqual(list(txn_ids.values()), expected_txn_groups)
+    expected_txn_count = len(expected_txn_groups)
+    self.assertEqual(
+        await self._manifest_version_count('ocdbt.process_0', ts_context),
+        expected_txn_count,
+    )
+
+    await ocdbt_utils.merge_ocdbt_per_process_files(
+        self.directory, ts_context=ts_context, use_zarr3=False
+    )
+    restore_infos = self._ocdbt_infos(
+        ['p0', 'p1', 'p2'], byte_limiter=None, ts_context=ts_context
+    )
+    restored = await handler.deserialize(restore_infos, _restore_args(arrays))
+    test_utils.assert_tree_equal(self, arrays, list(restored))
+
+  async def test_single_array_larger_than_max_bytes_with_smaller_shards(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x'))
+    small_a = jax.device_put(np.arange(_ARRAY_SIZE, dtype=np.float32), sharding)
+    # 8 shards of 256 B each = 2048 B total, while max_bytes is 1500 B.
+    large = jax.device_put(
+        np.arange(_ARRAY_SIZE * 2, dtype=np.float32), sharding
+    )
+    small_b = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32) + 1.0, sharding
+    )
+    arrays = [small_a, large, small_b]
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    limiter = limits.LimitInFlightBytes(_ARRAY_BYTES + 500)
+    infos = self._ocdbt_infos(
+        ['small_a', 'large', 'small_b'],
+        byte_limiter=limiter,
+        ts_context=ts_context,
+    )
+    seen_txns: list[ts.Transaction | None] = []
+    orig_serialize = serialization.async_serialize_from_host
+
+    async def _spy_serialize(*args, **kwargs):
+      seen_txns.append(kwargs.get('transaction'))
+      return await orig_serialize(*args, **kwargs)
+
+    handler = jax_array_handlers.ArrayHandler()
+    with mock.patch.object(
+        serialization,
+        'async_serialize_from_host',
+        autospec=True,
+        side_effect=_spy_serialize,
+    ):
+      futures = await handler.serialize(arrays, infos)
+      for f in futures:
+        f.result()
+
+    self.assertLen(seen_txns, 3)
+    self.assertIsNotNone(seen_txns[0])
+    self.assertIsNone(seen_txns[1])
+    self.assertIsNotNone(seen_txns[2])
+    self.assertIsNot(seen_txns[0], seen_txns[2])
+
+    await ocdbt_utils.merge_ocdbt_per_process_files(
+        self.directory, ts_context=ts_context, use_zarr3=False
+    )
+    restore_infos = self._ocdbt_infos(
+        ['small_a', 'large', 'small_b'],
+        byte_limiter=None,
+        ts_context=ts_context,
+    )
+    restored = await handler.deserialize(restore_infos, _restore_args(arrays))
+    test_utils.assert_tree_equal(self, arrays, list(restored))
+
+  async def test_single_fragment_exceeding_max_bytes_raises_without_txn(self):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()), ('x',))
+    replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    # Single replicated shard is _ARRAY_BYTES (1024 B), exceeding max_bytes.
+    arr = jax.device_put(np.arange(_ARRAY_SIZE, dtype=np.float32), replicated)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    limiter = limits.LimitInFlightBytes(_ARRAY_BYTES // 2)
+    infos = self._ocdbt_infos(
+        ['oversized_fragment'], byte_limiter=limiter, ts_context=ts_context
+    )
+    created_txns: list[ts.Transaction] = []
+    orig_txn_cls = ts.Transaction
+
+    def _recording_txn(*args, **kwargs):
+      txn = orig_txn_cls(*args, **kwargs)
+      if kwargs.get('atomic'):
+        created_txns.append(txn)
+      return txn
+
+    handler = jax_array_handlers.ArrayHandler(use_replica_parallel=False)
+    with mock.patch.object(
+        jax_array_handlers.ts, 'Transaction', side_effect=_recording_txn
+    ):
+      with self.assertRaisesRegex(ValueError, 'Requested more bytes'):
+        futures = await handler.serialize([arr], infos)
+        for f in futures:
+          f.result()
+
+    self.assertEmpty(created_txns)
+
+  async def test_write_error_aborts_open_transaction(self):
+    arrays = _sharded_arrays(2)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    limiter = limits.LimitInFlightBytes(_ARRAY_BYTES * 3)
+    infos = self._ocdbt_infos(
+        ['p0', 'p1'], byte_limiter=limiter, ts_context=ts_context
+    )
+    created_txns: list[ts.Transaction] = []
+    orig_txn_cls = ts.Transaction
+
+    def _recording_txn(*args, **kwargs):
+      txn = orig_txn_cls(*args, **kwargs)
+      if kwargs.get('atomic'):
+        created_txns.append(txn)
+      return txn
+
+    async def _failing_serialize(*args, **kwargs):
+      del args, kwargs
+      raise RuntimeError('simulated write failure')
+
+    handler = jax_array_handlers.ArrayHandler()
+    with (
+        mock.patch.object(
+            jax_array_handlers.ts, 'Transaction', side_effect=_recording_txn
+        ),
+        mock.patch.object(
+            serialization,
+            'async_serialize_from_host',
+            autospec=True,
+            side_effect=_failing_serialize,
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'simulated write failure'):
+        futures = await handler.serialize(arrays, infos)
+        for f in futures:
+          f.result()
+
+    self.assertLen(created_txns, 1)
+    self.assertTrue(created_txns[0].aborted)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='during_write', cancel_phase='write'),
+      dict(testcase_name='during_commit', cancel_phase='commit'),
+  )
+  async def test_cancellation_aborts_open_transaction(self, cancel_phase: str):
+    arrays = _sharded_arrays(2)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    limiter = limits.LimitInFlightBytes(_ARRAY_BYTES * 3)
+    infos = self._ocdbt_infos(
+        ['p0', 'p1'], byte_limiter=limiter, ts_context=ts_context
+    )
+    rslices = [
+        jax_array_handlers.replica_slices.transfer_arrays_to_host(
+            [a], [0], use_replica_parallel=False
+        )[0]
+        for a in arrays
+    ]
+    entered = asyncio.Event()
+    aborted = False
+
+    class _FakeTxn:
+
+      def commit_async(self):
+        async def _commit():
+          if cancel_phase == 'commit':
+            entered.set()
+            await asyncio.Future()
+
+        return asyncio.create_task(_commit())
+
+      def abort(self):
+        nonlocal aborted
+        aborted = True
+
+    async def _fake_serialize(*args, **kwargs):
+      del args, kwargs
+      if cancel_phase == 'write':
+        entered.set()
+        await asyncio.Future()
+
+    with (
+        mock.patch.object(
+            jax_array_handlers.ts, 'Transaction', return_value=_FakeTxn()
+        ),
+        mock.patch.object(
+            serialization,
+            'async_serialize_from_host',
+            autospec=True,
+            side_effect=_fake_serialize,
+        ),
+    ):
+      task = asyncio.create_task(
+          jax_array_handlers._async_serialize_replica_slices(
+              rslices,
+              infos,
+              [types.SaveArgs(), types.SaveArgs()],
+              primary_host=0,
+              metadata_key=None,
+              array_metadata_store=None,
+              enable_replica_parallel_separate_folder=False,
+              use_replica_parallel=False,
+              ext_metadata={},
+          )
+      )
+      await entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    self.assertTrue(aborted)
+
+  async def test_custom_byte_limiter_stays_non_transactional(self):
+    arrays = _sharded_arrays(2)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    infos = [
+        _param_info(
+            'p0',
+            self.directory,
+            byte_limiter=limits.UnlimitedInFlightBytes(),
+            ts_context=ts_context,
+        ).replace(is_ocdbt_checkpoint=True),
+        _param_info(
+            'p1',
+            self.directory,
+            byte_limiter=_CustomByteLimiter(),
+            ts_context=ts_context,
+        ).replace(is_ocdbt_checkpoint=True),
+    ]
+    seen_txns: list[ts.Transaction | None] = []
+    orig_serialize = serialization.async_serialize_from_host
+
+    async def _spy_serialize(*args, **kwargs):
+      seen_txns.append(kwargs.get('transaction'))
+      return await orig_serialize(*args, **kwargs)
+
+    handler = jax_array_handlers.ArrayHandler()
+    with mock.patch.object(
+        serialization,
+        'async_serialize_from_host',
+        autospec=True,
+        side_effect=_spy_serialize,
+    ):
+      futures = await handler.serialize(arrays, infos)
+      for f in futures:
+        f.result()
+
+    self.assertEqual(seen_txns, [None, None])
+
+  async def test_heterogeneous_limiters_use_strictest_max_bytes(self):
+    arrays = _sharded_arrays(2)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    infos = [
+        _param_info(
+            'p0',
+            self.directory,
+            byte_limiter=limits.UnlimitedInFlightBytes(),
+            ts_context=ts_context,
+        ).replace(is_ocdbt_checkpoint=True),
+        _param_info(
+            'p1',
+            self.directory,
+            byte_limiter=limits.LimitInFlightBytes(_ARRAY_BYTES * 2),
+            ts_context=ts_context,
+        ).replace(is_ocdbt_checkpoint=True),
+    ]
+    seen_txns: list[ts.Transaction | None] = []
+    orig_serialize = serialization.async_serialize_from_host
+
+    async def _spy_serialize(*args, **kwargs):
+      seen_txns.append(kwargs.get('transaction'))
+      return await orig_serialize(*args, **kwargs)
+
+    handler = jax_array_handlers.ArrayHandler()
+    with mock.patch.object(
+        serialization,
+        'async_serialize_from_host',
+        autospec=True,
+        side_effect=_spy_serialize,
+    ):
+      futures = await handler.serialize(arrays, infos)
+      for f in futures:
+        f.result()
+
+    self.assertLen(seen_txns, 2)
+    self.assertIsNotNone(seen_txns[0])
+    self.assertIsNotNone(seen_txns[1])
+    self.assertIsNot(seen_txns[0], seen_txns[1])
+
+  async def test_replica_separate_folder_with_byte_limiter(self):
+    mesh = jax.sharding.Mesh(
+        np.asarray(jax.devices()).reshape((2, 4)), ('x', 'y')
+    )
+    replicated = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32).reshape((16, 16)),
+        jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec()),
+    )
+    sharded = jax.device_put(
+        np.arange(_ARRAY_SIZE, dtype=np.float32).reshape((16, 16)) + 10.0,
+        jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('x', 'y')),
+    )
+    arrays = [replicated, sharded]
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    limiter = limits.LimitInFlightBytes(_ARRAY_BYTES * 10)
+    infos = self._ocdbt_infos(
+        ['replicated', 'sharded'], byte_limiter=limiter, ts_context=ts_context
+    )
+    handler = jax_array_handlers.ArrayHandler(
+        use_replica_parallel=True,
+        min_slice_bytes_for_replica_parallel=None,
+        enable_replica_parallel_separate_folder=True,
+    )
+
+    futures = await handler.serialize(arrays, infos)
+    for f in futures:
+      f.result()
+
+    self.assertEqual(
+        await self._manifest_version_count('ocdbt.process_0', ts_context), 1
+    )
+    self.assertEqual(
+        await self._manifest_version_count(
+            'ocdbt.process_replica_0', ts_context
+        ),
+        1,
+    )
+    await ocdbt_utils.merge_ocdbt_per_process_files(
+        self.directory, ts_context=ts_context, use_zarr3=False
+    )
+    restore_infos = self._ocdbt_infos(
+        ['replicated', 'sharded'], byte_limiter=None, ts_context=ts_context
+    )
+    restored = await handler.deserialize(restore_infos, _restore_args(arrays))
+    test_utils.assert_tree_equal(self, arrays, list(restored))
+
+  async def test_memory_bound_respected_across_sequential_transactions(self):
+    arrays = _sharded_arrays(4)
+    ts_context = ts_utils.get_ts_context(use_ocdbt=True)
+    max_bytes = _ARRAY_BYTES * 2 + 1
+    limiter = limits.LimitInFlightBytes(max_bytes)
+    infos = self._ocdbt_infos(
+        [f'p{i}' for i in range(4)], byte_limiter=limiter, ts_context=ts_context
+    )
+    bytes_by_txn: dict[int, int] = {}
+    next_txn_id = 0
+    active_txns = 0
+    max_concurrent_txns = 0
+    orig_serialize = serialization.async_serialize_from_host
+    orig_txn_cls = ts.Transaction
+
+    class _TrackingTxn:
+
+      def __init__(self, inner: ts.Transaction, txn_id: int):
+        self._inner = inner
+        self.txn_id = txn_id
+
+      def commit_async(self):
+        nonlocal active_txns
+        future = self._inner.commit_async()
+
+        async def _await_commit():
+          nonlocal active_txns
+          try:
+            await future
+          finally:
+            active_txns -= 1
+
+        return asyncio.create_task(_await_commit())
+
+      def abort(self):
+        nonlocal active_txns
+        active_txns -= 1
+        self._inner.abort()
+
+    def _make_txn(*args, **kwargs):
+      nonlocal active_txns, max_concurrent_txns, next_txn_id
+      txn = orig_txn_cls(*args, **kwargs)
+      if not kwargs.get('atomic'):
+        return txn
+      txn_id = next_txn_id
+      next_txn_id += 1
+      active_txns += 1
+      max_concurrent_txns = max(max_concurrent_txns, active_txns)
+      return _TrackingTxn(txn, txn_id)
+
+    async def _spy_serialize(value, *args, **kwargs):
+      txn = kwargs['transaction']
+      bytes_by_txn[txn.txn_id] = bytes_by_txn.get(txn.txn_id, 0) + value.nbytes
+      kwargs['transaction'] = txn._inner  # pylint: disable=protected-access
+      return await orig_serialize(value, *args, **kwargs)
+
+    handler = jax_array_handlers.ArrayHandler()
+    with (
+        mock.patch.object(
+            jax_array_handlers.ts, 'Transaction', side_effect=_make_txn
+        ),
+        mock.patch.object(
+            serialization,
+            'async_serialize_from_host',
+            autospec=True,
+            side_effect=_spy_serialize,
+        ),
+    ):
+      futures = await handler.serialize(arrays, infos)
+      for f in futures:
+        f.result()
+
+    self.assertEqual(max_concurrent_txns, 1)
+    self.assertLen(bytes_by_txn, 2)
+    for txn_bytes in bytes_by_txn.values():
+      self.assertLess(txn_bytes, max_bytes)
 
 
 if __name__ == '__main__':
