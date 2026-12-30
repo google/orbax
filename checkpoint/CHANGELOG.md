@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Enable byte-bounded atomic OCDBT transactions when `LimitInFlightBytes`
+  (`save_concurrent_gb` / `write_concurrent_bytes`) is active, partitioning
+  per-host array writes into sequential transactions strictly below
+  `byte_limiter.max_bytes` (with single arrays `>= max_bytes` falling back to
+  non-transactional per-fragment backpressure) to avoid repeated
+  `manifest.ocdbt` updates while preserving host memory bounds.
 - #v1 `load` and `load_checkpointables` now resolve `AbstractMesh` shardings
   to the active concrete mesh when given a `CheckpointMetadata` object, not
   only raw abstract PyTrees.

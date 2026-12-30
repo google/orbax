@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 import copy
 import dataclasses
 import functools
@@ -1673,32 +1673,104 @@ def _offload_device_arrays(
   )
 
 
-async def _async_serialize_replica_slices(
+@dataclasses.dataclass(frozen=True)
+class _PreparedArrayWrite:
+  """Prepared array slice and TensorStore write spec."""
+
+  value: replica_slices.ReplicaSlices
+  info: types.ParamInfo
+  tspec: ts_utils.JsonSpec
+
+
+def _partition_ocdbt_transaction_batches(
+    writes: Sequence[_PreparedArrayWrite],
+    max_transaction_bytes: int,
+) -> Sequence[tuple[bool, Sequence[_PreparedArrayWrite]]]:
+  """Groups array writes into byte-bounded OCDBT batches.
+
+  Uses strict `< max_transaction_bytes` to match `LimitInFlightBytes`, which
+  admits at most `max_bytes - 1` bytes concurrently. A single array with
+  `nbytes >= max_transaction_bytes` is placed in its own non-transactional
+  batch (`use_transaction=False`) so per-fragment `LimitInFlightBytes`
+  backpressure still bounds host writeback memory.
+
+  Args:
+    writes: Prepared array writes to partition in order.
+    max_transaction_bytes: Exclusive upper bound on total `value.nbytes` per
+      transactional batch.
+
+  Returns:
+    Consecutive `(use_transaction, batch)` pairs of non-empty
+    `_PreparedArrayWrite` sequences.
+  """
+  batches: list[tuple[bool, list[_PreparedArrayWrite]]] = []
+  current_batch: list[_PreparedArrayWrite] = []
+  current_bytes = 0
+  for write in writes:
+    item_bytes = write.value.nbytes
+    if item_bytes >= max_transaction_bytes:
+      if current_batch:
+        batches.append((True, current_batch))
+        current_batch = []
+        current_bytes = 0
+      batches.append((False, [write]))
+      continue
+    if (
+        current_batch
+        and current_bytes > 0
+        and item_bytes > 0
+        and current_bytes + item_bytes >= max_transaction_bytes
+    ):
+      batches.append((True, current_batch))
+      current_batch = []
+      current_bytes = 0
+    current_batch.append(write)
+    current_bytes += item_bytes
+  if current_batch:
+    batches.append((True, current_batch))
+  return batches
+
+
+def _resolve_ocdbt_transaction_batches(
+    writes: Sequence[_PreparedArrayWrite],
+) -> Sequence[tuple[bool, Sequence[_PreparedArrayWrite]]]:
+  """Determines OCDBT transaction usage and partitions writes into batches."""
+  if not writes:
+    return []
+  if not all(w.info.is_ocdbt_checkpoint for w in writes):
+    return [(False, writes)]
+  max_bytes_limits: list[int] = []
+  for write in writes:
+    byte_limiter = write.info.byte_limiter
+    if byte_limiter is None or isinstance(
+        byte_limiter, limits.UnlimitedInFlightBytes
+    ):
+      continue
+    if isinstance(byte_limiter, limits.LimitInFlightBytes):
+      max_bytes_limits.append(byte_limiter.max_bytes)
+    else:
+      # Custom ByteLimiter without a known max_bytes: stay non-transactional so
+      # we do not bypass its rate limiting.
+      return [(False, writes)]
+  if not max_bytes_limits:
+    return [(True, writes)]
+  return _partition_ocdbt_transaction_batches(writes, min(max_bytes_limits))
+
+
+async def _prepare_array_writes(
     values: Sequence[replica_slices.ReplicaSlices],
     infos: Sequence[types.ParamInfo],
     args: Sequence[types.SaveArgs],
     *,
-    primary_host: int | None,
     metadata_key: str | None,
-    array_metadata_store: array_metadata_store_lib.Store | None,
     enable_replica_parallel_separate_folder: bool,
     use_replica_parallel: bool,
-    ext_metadata: Dict[str, Any],
-) -> Sequence[ts_utils.ArrayMetadata]:
-  """This function contains the logic from ArrayHandler._background_serialize."""
-  write_coros = []
-  array_metadatas = []
-
-  use_transaction = (
-      infos[0].is_ocdbt_checkpoint
-      and (
-          infos[0].byte_limiter is None
-          or isinstance(infos[0].byte_limiter, limits.UnlimitedInFlightBytes)
-      )
-  )
-  ocdbt_transaction = ts.Transaction(atomic=True) if use_transaction else None
-
-  for value, info, arg in zip(values, infos, args):
+    ext_metadata: Mapping[str, Any],
+) -> tuple[Sequence[_PreparedArrayWrite], Sequence[ts_utils.ArrayMetadata]]:
+  """Awaits path creation and builds write specs and metadata for each array."""
+  prepared_writes: list[_PreparedArrayWrite] = []
+  array_metadatas: list[ts_utils.ArrayMetadata] = []
+  for value, info, arg in zip(values, infos, args, strict=True):
     replica_separate_folder = False
     if use_replica_parallel and enable_replica_parallel_separate_folder:
       if info.is_ocdbt_checkpoint:
@@ -1725,8 +1797,6 @@ async def _async_serialize_replica_slices(
         ext_metadata=ext_metadata.get(info.name),
     )
     tspec = array_write_spec.json
-    ts_context = info.ts_context
-
     if logging.vlog_is_on(1):
       logging.vlog(1, 'info: %s', info)
       logging.vlog(1, 'arg: %s', arg)
@@ -1737,54 +1807,164 @@ async def _async_serialize_replica_slices(
           value.sharding,
       )
       logging.vlog(1, 'tspec: %s', tspec)
-
-    write_coros.append(
-        serialization.async_serialize_from_host(
-            value,
-            tspec,
-            primary_host=primary_host,
-            context=ts_context,
-            transaction=ocdbt_transaction,
-            byte_limiter=info.byte_limiter,
-        )
+    prepared_writes.append(
+        _PreparedArrayWrite(value=value, info=info, tspec=tspec)
     )
     array_metadatas.append(array_write_spec.metadata)
-  if array_metadata_store is not None:
-    write_coros.append(
-        array_metadata_store.write(
-            checkpoint_dir=infos[0].parent_dir,
-            array_metadatas=array_metadatas,
-            process_index=multihost.process_index(),
-        )
-    )
+  return prepared_writes, array_metadatas
 
-  gather_future = asyncio.gather(*write_coros)
+
+async def _serialize_write_batch(
+    batch: Sequence[_PreparedArrayWrite],
+    *,
+    primary_host: int | None,
+    use_transaction: bool,
+) -> None:
+  """Serializes one batch of prepared writes, committing if transactional."""
+  ocdbt_transaction = ts.Transaction(atomic=True) if use_transaction else None
+  write_tasks = [
+      asyncio.ensure_future(
+          serialization.async_serialize_from_host(
+              write.value,
+              write.tspec,
+              primary_host=primary_host,
+              context=write.info.ts_context,
+              transaction=ocdbt_transaction,
+              byte_limiter=write.info.byte_limiter,
+          )
+      )
+      for write in batch
+  ]
   try:
     await asyncio_utils.cancellable(
-        gather_future,
+        asyncio.gather(*write_tasks),
         message='[process=%s] Array handler gather was cancelled.',
         process_index=multihost.process_index(),
     )
-  except asyncio.CancelledError:
     if ocdbt_transaction is not None:
-      logging.info(
-          '[process=%s] Aborting OCDBT transaction', multihost.process_index()
-      )
-      ocdbt_transaction.abort()
-    raise
-
-  if ocdbt_transaction is not None:
-    commit_future = ocdbt_transaction.commit_async()
-    try:
+      commit_future = ocdbt_transaction.commit_async()
       await asyncio_utils.cancellable(
           commit_future,
           message='[process=%s] OCDBT transaction commit was cancelled.',
           process_index=multihost.process_index(),
       )
-    except asyncio.CancelledError:
+  except BaseException:
+    for task in write_tasks:
+      if not task.done():
+        task.cancel()
+    if ocdbt_transaction is not None:
+      logging.info(
+          '[process=%s] Aborting OCDBT transaction', multihost.process_index()
+      )
       ocdbt_transaction.abort()
-      raise
+    await asyncio.gather(*write_tasks, return_exceptions=True)
+    raise
 
+
+async def _serialize_write_batches(
+    batches: Sequence[tuple[bool, Sequence[_PreparedArrayWrite]]],
+    *,
+    primary_host: int | None,
+) -> None:
+  """Serializes prepared array write batches sequentially.
+
+  Because TensorStore releases per-fragment `byte_limiter` reservations upon
+  transaction staging before `commit_async()`, sequential execution enforces
+  `LimitInFlightBytes.max_bytes` per `ArrayHandler` serialization call rather
+  than across concurrent tasks sharing a limiter.
+
+  Args:
+    batches: Sequence of `(use_transaction, batch)` pairs to serialize in order.
+    primary_host: Primary host index for serialization, or `None`.
+  """
+  if logging.vlog_is_on(1):
+    txn_batches = sum(1 for use_txn, _ in batches if use_txn)
+    if txn_batches:
+      logging.vlog(
+          1,
+          '[process=%s] Serializing %d arrays in %d OCDBT batch(es)'
+          ' (%d transactional).',
+          multihost.process_index(),
+          sum(len(batch) for _, batch in batches),
+          len(batches),
+          txn_batches,
+      )
+  for batch_idx, (use_transaction, batch) in enumerate(batches):
+    if logging.vlog_is_on(1):
+      batch_bytes = sum(w.value.nbytes for w in batch)
+      logging.vlog(
+          1,
+          '[process=%s] Starting OCDBT batch %d/%d (transactional=%s):'
+          ' %d array(s), %s.',
+          multihost.process_index(),
+          batch_idx + 1,
+          len(batches),
+          use_transaction,
+          len(batch),
+          humanize.naturalsize(batch_bytes, binary=True),
+      )
+    await _serialize_write_batch(
+        batch,
+        primary_host=primary_host,
+        use_transaction=use_transaction,
+    )
+
+
+async def _async_serialize_replica_slices(
+    values: Sequence[replica_slices.ReplicaSlices],
+    infos: Sequence[types.ParamInfo],
+    args: Sequence[types.SaveArgs],
+    *,
+    primary_host: int | None,
+    metadata_key: str | None,
+    array_metadata_store: array_metadata_store_lib.Store | None,
+    enable_replica_parallel_separate_folder: bool,
+    use_replica_parallel: bool,
+    ext_metadata: Mapping[str, Any],
+) -> Sequence[ts_utils.ArrayMetadata]:
+  """This function contains the logic from ArrayHandler._background_serialize."""
+  if not infos:
+    return []
+  prepared_writes, array_metadatas = await _prepare_array_writes(
+      values,
+      infos,
+      args,
+      metadata_key=metadata_key,
+      enable_replica_parallel_separate_folder=(
+          enable_replica_parallel_separate_folder
+      ),
+      use_replica_parallel=use_replica_parallel,
+      ext_metadata=ext_metadata,
+  )
+  batches = _resolve_ocdbt_transaction_batches(prepared_writes)
+
+  if array_metadata_store is None:
+    await _serialize_write_batches(batches, primary_host=primary_host)
+    return array_metadatas
+
+  # Write array_metadatas concurrently with the data batches so non-primary
+  # hosts do not block waiting for primary host data commits to create the
+  # `array_metadatas/` directory.
+  tasks = [
+      asyncio.create_task(
+          _serialize_write_batches(batches, primary_host=primary_host)
+      ),
+      asyncio.create_task(
+          array_metadata_store.write(
+              checkpoint_dir=infos[0].parent_dir,
+              array_metadatas=array_metadatas,
+              process_index=multihost.process_index(),
+          )
+      ),
+  ]
+  try:
+    await asyncio.gather(*tasks)
+  except BaseException:
+    for task in tasks:
+      if not task.done():
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    raise
   return array_metadatas
 
 

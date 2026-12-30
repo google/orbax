@@ -196,8 +196,13 @@ class SerializationTest(
     )
     test_utils.assert_array_equal(self, arr, restored[0])
 
-  @parameterized.parameters((True,), (False,))
-  async def test_array_serialized_with_transaction(self, use_ocdbt: bool):
+  @parameterized.product(
+      use_ocdbt=(True, False),
+      concurrent_bytes=(None, 1024),
+  )
+  async def test_array_serialized_with_transaction(
+      self, use_ocdbt: bool, concurrent_bytes: int | None
+  ):
     handler = type_handlers.ArrayHandler()
     sharding = jax.sharding.NamedSharding(
         mesh=jax.sharding.Mesh(
@@ -208,7 +213,7 @@ class SerializationTest(
     )
     arr = jax.device_put(np.arange(32), sharding)
     info = get_param_info('a', self.directory, is_ocdbt=use_ocdbt).replace(
-        byte_limiter=limits.get_byte_limiter(None)
+        byte_limiter=limits.get_byte_limiter(concurrent_bytes)
     )
 
     with mock.patch.object(
@@ -224,9 +229,12 @@ class SerializationTest(
 
     mock_async_serialize.assert_called_once()
     called_kwargs = mock_async_serialize.call_args.kwargs
-    self.assertIsInstance(
-        called_kwargs['byte_limiter'], limits.UnlimitedInFlightBytes
+    expected_limiter_cls = (
+        limits.UnlimitedInFlightBytes
+        if concurrent_bytes is None
+        else limits.LimitInFlightBytes
     )
+    self.assertIsInstance(called_kwargs['byte_limiter'], expected_limiter_cls)
     if use_ocdbt:
       self.assertIsNotNone(called_kwargs['transaction'])
     else:
