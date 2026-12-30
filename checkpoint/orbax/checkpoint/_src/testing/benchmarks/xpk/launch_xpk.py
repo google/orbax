@@ -35,6 +35,7 @@ import enum
 import itertools
 import os
 import re
+import shlex
 import subprocess
 import sys
 import uuid
@@ -119,6 +120,15 @@ _CUSTOM_CLUSTER_ARGUMENTS = flags.DEFINE_string(
     'custom_cluster_arguments',
     None,
     'Extra arguments for cluster creation (e.g. --network=...).',
+)
+_CLUSTER_CREATE_ARGS = flags.DEFINE_string(
+    'cluster_create_args',
+    None,
+    'Extra flags appended to `xpk cluster create` itself, split like a shell'
+    ' command line (e.g. "--default-pool-cpu-machine-type=e2-standard-8'
+    ' --default-pool-cpu-num-nodes=3" when the default pool machine type is'
+    ' stocked out). Unlike --custom_cluster_arguments, these go to xpk, not'
+    ' to gcloud.',
 )
 _RESERVATION = flags.DEFINE_string(
     'reservation',
@@ -577,10 +587,8 @@ def get_credentials() -> None:
     return None
 
 
-def create_cluster() -> None:
-  """Creates the XPK cluster."""
-  Console.print_info(f'Creating cluster {_CLUSTER_NAME.value}...')
-
+def construct_cluster_create_command() -> list[str]:
+  """Returns the `xpk cluster create` command line for the flags."""
   cmd = [
       _XPK_PATH.value,
       'cluster',
@@ -604,9 +612,11 @@ def create_cluster() -> None:
   elif _SPOT.value:
     cmd.append('--spot')
 
-  # Custom Args
+  # Arguments xpk passes on to `gcloud container clusters create`. xpk takes
+  # one --custom-cluster-arguments, so every source is merged into it.
+  custom_cluster_arguments = []
   if _CUSTOM_CLUSTER_ARGUMENTS.value is not None:
-    cmd.append(f'--custom-cluster-arguments={_CUSTOM_CLUSTER_ARGUMENTS.value}')
+    custom_cluster_arguments.append(_CUSTOM_CLUSTER_ARGUMENTS.value)
   if _ENABLE_TPU_AUTOLOCK.value:
     cmd.append('--enable-tpu-autolock')
   if _CPU_LIMIT.value is not None:
@@ -653,11 +663,24 @@ def create_cluster() -> None:
     cmd.append('--enable-mtc')
     cmd.append('--mtc-ramdisk-size=32G')
     cmd.append(f'--mtc-gcs-bucket={bucket}')
-    cmd.append(
-        '--custom-cluster-arguments=--workload-pool=orbax-checkpoint.svc.id.goog'
+    custom_cluster_arguments.append(
+        f'--workload-pool={_PROJECT.value}.svc.id.goog'
         ' --addons=HighScaleCheckpointing,GcsFuseCsiDriver'
     )
 
+  if custom_cluster_arguments:
+    cmd.append(
+        '--custom-cluster-arguments=' + ' '.join(custom_cluster_arguments)
+    )
+  if _CLUSTER_CREATE_ARGS.value:
+    cmd.extend(shlex.split(_CLUSTER_CREATE_ARGS.value))
+  return cmd
+
+
+def create_cluster() -> None:
+  """Creates the XPK cluster."""
+  Console.print_info(f'Creating cluster {_CLUSTER_NAME.value}...')
+  cmd = construct_cluster_create_command()
   run_command(cmd, suppress_output=not _VERBOSE.value)
   Console.print_success(f'Cluster {_CLUSTER_NAME.value} created.')
 
