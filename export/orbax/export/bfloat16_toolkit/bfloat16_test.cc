@@ -2058,5 +2058,23 @@ TEST(BFloat16Test, UpdateGraphDefUsingFunctionInfoRejectsInvalidFunctionInfo) {
               StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("root")));
 }
 
+constexpr absl::string_view kInitializedGraphErrorMessage = "initialized graph";
+
+TEST(BFloat16Test, ApplyBfloat16OptimizationV2ReturnsErrorForNullFunctionInfo) {
+  EXPECT_THAT(ApplyBfloat16OptimizationV2(BFloat16OptimizationOptions(),
+                                          /*xla_function_info=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr(kInitializedGraphErrorMessage)));
+}
+
+TEST(BFloat16Test,
+     ApplyBfloat16OptimizationV2ReturnsErrorForUninitializedGraph) {
+  FunctionInfo uninitialized_root{"root"};
+  EXPECT_THAT(ApplyBfloat16OptimizationV2(BFloat16OptimizationOptions(),
+                                          &uninitialized_root),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr(kInitializedGraphErrorMessage)));
+}
+
 }  // namespace
 }  // namespace tensorflow::orbax
