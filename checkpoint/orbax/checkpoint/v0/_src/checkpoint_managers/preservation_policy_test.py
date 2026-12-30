@@ -14,11 +14,15 @@
 
 """Tests for preservation policy."""
 
+import dataclasses
 import datetime
+import decimal
 from typing import Sequence
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax.numpy as jnp
+import numpy as np
 from orbax.checkpoint.v0._src.checkpoint_managers import preservation_policy as preservation_policy_lib
 from orbax.checkpoint.v0._src.metadata import checkpoint_info
 
@@ -305,6 +309,217 @@ class PreservationPolicyTest(parameterized.TestCase):
         self.get_preserved_checkpoints(
             checkpoints, policy
         ),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='min_drops_nan',
+          n=2,
+          reverse=True,
+          values=[0.5, 0.2, 0.8, float('nan')],
+          expected_preserved_steps=[0, 1],
+      ),
+      dict(
+          testcase_name='max_drops_nan',
+          n=2,
+          reverse=False,
+          values=[0.7, 0.95, 0.8, float('nan')],
+          expected_preserved_steps=[1, 2],
+      ),
+      dict(
+          testcase_name='timsort_non_transitivity_n1',
+          n=1,
+          reverse=True,
+          values=[0.5, 0.2, float('nan'), 10.0],
+          expected_preserved_steps=[1],
+      ),
+      dict(
+          testcase_name='timsort_non_transitivity_n2',
+          n=2,
+          reverse=True,
+          values=[0.5, 0.2, float('nan'), 10.0],
+          expected_preserved_steps=[0, 1],
+      ),
+      dict(
+          testcase_name='numpy_and_jax_nan_scalars',
+          n=2,
+          reverse=True,
+          values=[
+              np.float32(0.5),
+              np.float32('nan'),
+              np.float64('nan'),
+              jnp.array(jnp.nan),
+              np.float64(0.2),
+          ],
+          expected_preserved_steps=[0, 4],
+      ),
+      dict(
+          testcase_name='fewer_than_n_finite_keeps_finite_and_latest_nan',
+          n=2,
+          reverse=True,
+          values=[0.5, float('nan'), float('nan')],
+          expected_preserved_steps=[0, 2],
+      ),
+      dict(
+          testcase_name='all_nan_keeps_latest_n',
+          n=2,
+          reverse=True,
+          values=[float('nan'), float('nan'), float('nan')],
+          expected_preserved_steps=[1, 2],
+      ),
+      dict(
+          testcase_name='mixed_none_and_nan_keep_without_metrics_true',
+          n=2,
+          reverse=True,
+          values=[0.5, None, float('nan'), 0.2],
+          expected_preserved_steps=[0, 1, 3],
+          keep_checkpoints_without_metrics=True,
+      ),
+      dict(
+          testcase_name='mixed_none_and_nan_keep_without_metrics_false',
+          n=2,
+          reverse=True,
+          values=[0.5, None, float('nan'), 0.2],
+          expected_preserved_steps=[0, 3],
+          keep_checkpoints_without_metrics=False,
+      ),
+  )
+  def test_best_n_policy_nan_metrics(
+      self,
+      n,
+      reverse,
+      values,
+      expected_preserved_steps,
+      keep_checkpoints_without_metrics=True,
+  ):
+    policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: metrics['m'],
+        reverse=reverse,
+        n=n,
+        keep_checkpoints_without_metrics=keep_checkpoints_without_metrics,
+    )
+    checkpoints = self.get_checkpoints(range(len(values)))
+    for i, val in enumerate(values):
+      if val is not None:
+        checkpoints[i].metrics = {'m': val}
+
+    self.assertEqual(
+        expected_preserved_steps,
+        self.get_preserved_checkpoints(checkpoints, policy),
+    )
+
+  def test_best_n_policy_tuple_and_custom_comparable_metrics(self):
+    # Tuple metrics containing NaN should be ranked strictly worst.
+    tuple_policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: (
+            metrics['primary'],
+            metrics['secondary'],
+        ),
+        reverse=True,
+        n=2,
+    )
+    tuple_ckpts = self.get_checkpoints(range(4))
+    tuple_metrics = [
+        {'primary': 0.5, 'secondary': 1},
+        {'primary': float('nan'), 'secondary': 0},
+        {'primary': 0.2, 'secondary': 2},
+        {'primary': 0.9, 'secondary': 3},
+    ]
+    for ckpt, m in zip(tuple_ckpts, tuple_metrics):
+      ckpt.metrics = m
+    self.assertEqual(
+        [0, 2],
+        self.get_preserved_checkpoints(tuple_ckpts, tuple_policy),
+    )
+
+    # List metrics containing NaN should also be ranked strictly worst.
+    list_policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: [
+            metrics['primary'],
+            metrics['secondary'],
+        ],
+        reverse=True,
+        n=2,
+    )
+    self.assertEqual(
+        [0, 2],
+        self.get_preserved_checkpoints(tuple_ckpts, list_policy),
+    )
+
+    # Large Python ints (> float max) must not raise OverflowError.
+    big_int_policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: metrics['m'],
+        reverse=False,
+        n=2,
+    )
+    big_int_ckpts = self.get_checkpoints(range(3))
+    for ckpt, val in zip(big_int_ckpts, [10**400, 10**402, 10**401]):
+      ckpt.metrics = {'m': val}
+    self.assertEqual(
+        [1, 2],
+        self.get_preserved_checkpoints(big_int_ckpts, big_int_policy),
+    )
+
+    # Signaling Decimal('sNaN') and shape-(1,) arrays containing NaN.
+    decimal_policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: metrics['m'],
+        reverse=True,
+        n=2,
+    )
+    decimal_ckpts = self.get_checkpoints(range(4))
+    decimal_vals = [
+        decimal.Decimal('0.5'),
+        decimal.Decimal('sNaN'),
+        decimal.Decimal('0.2'),
+        decimal.Decimal('NaN'),
+    ]
+    for ckpt, val in zip(decimal_ckpts, decimal_vals):
+      ckpt.metrics = {'m': val}
+    self.assertEqual(
+        [0, 2],
+        self.get_preserved_checkpoints(decimal_ckpts, decimal_policy),
+    )
+
+    arr1d_policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: metrics['m'],
+        reverse=True,
+        n=2,
+    )
+    arr1d_ckpts = self.get_checkpoints(range(3))
+    arr1d_vals = [
+        np.array([0.5]),
+        np.array([np.nan]),
+        np.array([0.2]),
+    ]
+    for ckpt, val in zip(arr1d_ckpts, arr1d_vals):
+      ckpt.metrics = {'m': val}
+    self.assertEqual(
+        [0, 2],
+        self.get_preserved_checkpoints(arr1d_ckpts, arr1d_policy),
+    )
+
+    # Custom comparable non-float objects must not raise TypeError.
+    @dataclasses.dataclass(order=True)
+    class _RankedScore:
+      bucket: int
+      value: float
+
+    custom_policy = preservation_policy_lib.BestN(
+        get_metric_fn=lambda metrics: _RankedScore(**metrics),
+        reverse=False,
+        n=2,
+    )
+    custom_ckpts = self.get_checkpoints(range(3))
+    custom_metrics = [
+        {'bucket': 1, 'value': 0.2},
+        {'bucket': 3, 'value': 0.1},
+        {'bucket': 2, 'value': 0.9},
+    ]
+    for ckpt, m in zip(custom_ckpts, custom_metrics):
+      ckpt.metrics = m
+    self.assertEqual(
+        [1, 2],
+        self.get_preserved_checkpoints(custom_ckpts, custom_policy),
     )
 
   def test_joint_preservation_policy(self):
