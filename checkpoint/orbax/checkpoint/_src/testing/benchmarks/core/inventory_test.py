@@ -105,6 +105,23 @@ class ScanCheckpointTest(parameterized.TestCase):
         ],
     )
 
+  def test_inventory_to_metrics_emits_space_and_compression(self):
+    d = epath.Path(self.create_tempdir().full_path)
+    _write(d / 'state' / 'ocdbt.process_0', 4000)
+    _write(d / 'state' / 'manifest.ocdbt', 500)
+    _write(d / '_METADATA', 500)
+    inv = inventory.scan_checkpoint(d)
+    self.assertEqual(inv.metadata_bytes, 1000)
+    self.assertEqual(inv.format_bytes['ocdbt'], 4500)
+    metrics = inventory.inventory_to_metrics(inv, logical_bytes=10000)
+    self.assertAlmostEqual(
+        metrics['5_inventory/on_disk_total_bytes'][0], 5000.0
+    )
+    self.assertAlmostEqual(
+        metrics['5_inventory/metadata_overhead_pct'][0], 20.0
+    )
+    self.assertAlmostEqual(metrics['5_inventory/compression_ratio'][0], 2.0)
+
 
 if __name__ == '__main__':
   absltest.main()

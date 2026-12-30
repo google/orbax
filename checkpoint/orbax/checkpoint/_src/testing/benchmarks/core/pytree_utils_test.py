@@ -231,5 +231,48 @@ class FunctionalEquivalenceTest(absltest.TestCase):
     )
 
 
+class HostDigestsAndShardBytesTest(absltest.TestCase):
+
+  def test_capture_then_check(self):
+    d = self.create_tempdir().full_path
+    tree = {'w': np.arange(6, dtype=np.float32)}
+    path = pytree_utils.write_host_digests(d, tree)
+    self.assertEqual(path.name, 'host_00000.json')
+    pytree_utils.check_host_digests(d, tree)
+
+  def test_mismatch_raises(self):
+    d = self.create_tempdir().full_path
+    pytree_utils.write_host_digests(d, {'w': np.arange(6, dtype=np.float32)})
+    with self.assertRaises(AssertionError):
+      pytree_utils.check_host_digests(d, {'w': np.zeros(6, dtype=np.float32)})
+
+  def test_missing_reference_raises(self):
+    with self.assertRaisesRegex(FileNotFoundError, 'do not exist'):
+      pytree_utils.check_host_digests(
+          self.create_tempdir().full_path, {'w': np.zeros(1)}
+      )
+
+  def test_empty_reference_raises(self):
+    d = self.create_tempdir()
+    d.create_file('host_00000.json', content='{}')
+    with self.assertRaisesRegex(FileNotFoundError, 'empty'):
+      pytree_utils.check_host_digests(d.full_path, {'w': np.zeros(1)})
+
+  def test_local_addressable_shard_bytes_array_and_abstract(self):
+    tree = {
+        'a': jax.numpy.zeros((4, 8), dtype=jax.numpy.float32),
+        'b': jax.ShapeDtypeStruct((2, 4), dtype=np.float16),
+        's': 42,
+    }
+    self.assertEqual(
+        pytree_utils.local_addressable_shard_bytes(tree), 4 * 8 * 4 + 2 * 4 * 2
+    )
+
+  def test_clear_pytree_deletes_jax_arrays(self):
+    tree = {'a': jax.numpy.array([1.0, 2.0]), 'b': 1}
+    pytree_utils.clear_pytree(tree)
+    self.assertTrue(tree['a'].is_deleted())
+
+
 if __name__ == '__main__':
   absltest.main()

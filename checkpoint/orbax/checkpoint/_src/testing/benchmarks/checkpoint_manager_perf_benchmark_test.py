@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 from unittest import mock
 
 from absl.testing import absltest
@@ -25,7 +24,6 @@ import orbax.checkpoint as ocp
 from orbax.checkpoint._src.testing.benchmarks import checkpoint_manager_perf_benchmark
 from orbax.checkpoint._src.testing.benchmarks.core import configs as benchmarks_configs
 from orbax.checkpoint._src.testing.benchmarks.core import core as benchmarks_core
-
 
 CheckpointManagerPerfBenchmarkOptions = (
     checkpoint_manager_perf_benchmark.CheckpointManagerPerfBenchmarkOptions
@@ -138,15 +136,6 @@ class CheckpointManagerPerfBenchmarkTest(parameterized.TestCase):
     result = generator._train_step(pytree)
     expected = {'a': jnp.array([1.5, 2.5])}
     np.testing.assert_array_equal(result['a'], expected['a'])
-
-  def test_clear_pytree(self):
-    pytree = {'a': jnp.array([1.0, 2.0]), 'b': 1}
-    generator = CheckpointManagerPerfBenchmark(
-        checkpoint_configs=[benchmarks_configs.CheckpointConfig(spec={})],
-        options=CheckpointManagerPerfBenchmarkOptions(),
-    )
-    generator._clear_pytree(pytree)
-    self.assertTrue(pytree['a'].is_deleted())
 
 
 if __name__ == '__main__':

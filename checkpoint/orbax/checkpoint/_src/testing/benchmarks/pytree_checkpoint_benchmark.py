@@ -17,32 +17,14 @@
 from collections.abc import Sequence
 import dataclasses
 import pprint
-from typing import Any
 
 from absl import logging
 import jax
 import orbax.checkpoint as ocp
 from orbax.checkpoint._src.testing.benchmarks.core import core as benchmarks_core
 from orbax.checkpoint._src.testing.benchmarks.core import metric as metric_lib
+from orbax.checkpoint._src.testing.benchmarks.core import pytree_utils
 
-def _metrics_to_measure(options: "PyTreeCheckpointOptions") -> list[str]:
-  """Returns the list of metrics to measure.
-
-  Cheap captures (time, rss, jax_monitoring, device_memory, tensorstore)
-  are always on. Tracemalloc is opt-in because its per-allocation
-  snapshots have measurable runtime overhead.
-
-  Args:
-    options: Benchmark options; tracemalloc is added when
-      metric_tracemalloc_enabled is set.
-
-  Returns:
-    The metric names to capture for each measured operation.
-  """
-  metrics = metric_lib.default_metrics()
-  if options.metric_tracemalloc_enabled:
-    metrics.append("tracemalloc")
-  return metrics
 
 
 # ==============================================================================
@@ -72,7 +54,6 @@ class PyTreeCheckpointOptions(benchmarks_core.BenchmarkOptions):
   use_compression: bool | Sequence[bool] = True
   save_concurrent_gb: int | None | Sequence[int | None] = None
   restore_concurrent_gb: int | None | Sequence[int | None] = None
-  metric_tracemalloc_enabled: bool = False
   use_replica_parallel: bool | Sequence[bool] = False
   enable_replica_parallel_separate_folder: bool | Sequence[bool] = False
   use_colocated_python: bool | Sequence[bool] = False
@@ -102,12 +83,6 @@ class PyTreeCheckpointBenchmark(benchmarks_core.BenchmarksGenerator):
   This class provides the specific test logic for benchmarking the
   PyTreeCheckpointHandler with various configurations.
   """
-
-  def _clear_pytree(self, pytree: Any) -> Any:
-    """Clears the pytree to free up memory."""
-    return jax.tree.map(
-        lambda x: x.delete() if isinstance(x, jax.Array) else None, pytree
-    )
 
   def register_array_type_handler(self, options: PyTreeCheckpointOptions):
     if not ocp.multihost.is_pathways_backend():
@@ -174,7 +149,7 @@ class PyTreeCheckpointBenchmark(benchmarks_core.BenchmarksGenerator):
       checkpointer = ocp.AsyncCheckpointer(handler)
     else:
       checkpointer = ocp.Checkpointer(handler)
-    metrics_to_measure = _metrics_to_measure(options)
+    metrics_to_measure = metric_lib.get_metrics_to_measure(options)
 
     with metrics.measure("save", metrics_to_measure):
       checkpointer.save(save_path, args=ocp.args.PyTreeSave(pytree))
@@ -184,7 +159,7 @@ class PyTreeCheckpointBenchmark(benchmarks_core.BenchmarksGenerator):
         assert hasattr(checkpointer, "wait_until_finished")
         checkpointer.wait_until_finished()
 
-    context.pytree = self._clear_pytree(context.pytree)
+    context.pytree = pytree_utils.clear_pytree(context.pytree)
 
     with metrics.measure("restore", metrics_to_measure):
       restored_pytree = checkpointer.restore(
@@ -195,7 +170,7 @@ class PyTreeCheckpointBenchmark(benchmarks_core.BenchmarksGenerator):
           ),
       )
 
-    self._clear_pytree(restored_pytree)
+    pytree_utils.clear_pytree(restored_pytree)
 
     checkpointer.close()
     return benchmarks_core.TestResult(metrics=metrics)
