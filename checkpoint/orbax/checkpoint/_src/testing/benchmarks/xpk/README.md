@@ -235,7 +235,8 @@ the complexities of cluster management and config propagation.
 | `--zone` | `europe-west4-a` | GCP Zone. |
 | `--create_cluster` | `True` | Auto-create cluster if it doesn't exist. |
 | `--delete_cluster_on_completion` | `True` | **Important**: Auto-delete cluster after workload finishes. Set to `False` to keep it for debugging. |
-| `--custom_cluster_arguments` | `None` | Pass raw args to GKE creation (e.g., `--network=my-vpc`). |
+| `--custom_cluster_arguments` | `None` | Pass raw args to GKE creation (e.g., `--network=my-vpc`). Merged with the args `--ramdisk_directory` adds. |
+| `--cluster_create_args` | `None` | Extra flags for `xpk cluster create` itself, e.g. `"--default-pool-cpu-machine-type=e2-standard-8 --default-pool-cpu-num-nodes=3"` when the default pool's machine type is stocked out. |
 | `--enable_tpu_autolock` | `False` | Enable TPU autolock feature. |
 | `--project` | `orbax-checkpoint` | GCP Project ID. |
 | `--cpu_limit` | `None` | (Advanced) CPU limit for the cluster (e.g., `112`). |

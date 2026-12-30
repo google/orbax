@@ -19,7 +19,9 @@ from collections.abc import Callable, Sequence
 import dataclasses
 import hashlib
 import itertools
+import os
 import sys
+import time
 from typing import Any
 
 from absl import logging
@@ -31,9 +33,12 @@ from orbax.checkpoint._src.testing.benchmarks.core import configs
 from orbax.checkpoint._src.testing.benchmarks.core import device_mesh
 from orbax.checkpoint._src.testing.benchmarks.core import directory_setup
 from orbax.checkpoint._src.testing.benchmarks.core import inventory as inventory_lib
+from orbax.checkpoint._src.testing.benchmarks.core import live_control
 from orbax.checkpoint._src.testing.benchmarks.core import metric as metric_lib
 from orbax.checkpoint._src.testing.benchmarks.core import metrics_manager
 from orbax.checkpoint._src.testing.benchmarks.core import multihost
+from orbax.checkpoint._src.testing.benchmarks.core import results as results_lib
+
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -46,10 +51,16 @@ class BenchmarkOptions:
     trace_every_repeat: Whether to capture traces on every repeat, or only the
       first repeat (the default); traces on every repeat overflow the Trace
       Viewer.
+    metric_tracemalloc_enabled: Opt-in tracemalloc collector. Included in
+      benchmark identity when non-default so traced and untraced runs never pair
+      in A/B comparisons.
+    metric_rss_peak_enabled: Opt-in 5 ms host RSS peak sampler.
   """
 
   enable_trace: bool = False
   trace_every_repeat: bool = False
+  metric_tracemalloc_enabled: bool = False
+  metric_rss_peak_enabled: bool = False
 
   @classmethod
   def from_dict(cls, options_dict: dict[str, Any]) -> "BenchmarkOptions":
@@ -209,7 +220,9 @@ class Benchmark(abc.ABC):
     )
 
     benchmark_metrics = metric_lib.Metrics(name=f"{name} Internal")
-    with benchmark_metrics.measure("sync_global_processes:benchmark:run"):
+    with benchmark_metrics.measure(
+        "sync_global_processes:benchmark:run", metric_keys=["time"]
+    ):
       multihost.sync_global_processes("benchmark:run")
 
     path = directory_setup.setup_test_directory(
@@ -217,12 +230,14 @@ class Benchmark(abc.ABC):
     )
     local_path = None
     if self.local_directory is not None:
-      local_path = epath.Path(self.local_directory) / name
+      expanded_local_dir = os.path.expandvars(self.local_directory)
+      local_path = epath.Path(expanded_local_dir) / self.name
       if repeat_index is not None:
         local_path = local_path / f"repeat_{repeat_index}"
 
     with benchmark_metrics.measure(
-        "sync_global_processes:benchmark:setup_test_directory"
+        "sync_global_processes:benchmark:setup_test_directory",
+        metric_keys=["time"],
     ):
       multihost.sync_global_processes("benchmark:setup_test_directory")
 
@@ -238,7 +253,7 @@ class Benchmark(abc.ABC):
       pytree = None
 
     with benchmark_metrics.measure(
-        "sync_global_processes:benchmark:setup_pytree"
+        "sync_global_processes:benchmark:setup_pytree", metric_keys=["time"]
     ):
       multihost.sync_global_processes("benchmark:setup_pytree")
 
@@ -266,10 +281,11 @@ class Benchmark(abc.ABC):
       result.path = path
       result.local_path = local_path
       # Inventory captures bytes/files the benchmark wrote under context.path
-      # (the per-run test dir). Only the primary host scans; the result is
-      # suite-level (same across hosts) and parallel walks would race.
+      # (the per-run test dir). Only the primary host scans, and only on the
+      # first repeat since MetricsManager keeps the first non-None inventory.
       if (
           multihost.get_process_index() == 0
+          and repeat_index in (None, 0)
           and result.inventory is None
           and path is not None
       ):
@@ -426,12 +442,37 @@ class BenchmarksGenerator(abc.ABC):
       mesh: jax.sharding.Mesh,
       checkpoint_config: configs.CheckpointConfig,
   ) -> str:
-    """Generates a unique and short benchmark name."""
+    """Generates a unique, durable short benchmark name.
+
+    Hashes sorted `(field_name, value)` pairs omitting fields at their default
+    value, so adding a new opt-in default-False flag never renames existing
+    benchmarks, while enabling a flag (like `metric_tracemalloc_enabled=True`)
+    always produces a distinct name.
+
+    Args:
+      option: BenchmarkOptions instance for the variant.
+      mesh: JAX mesh (or None) used for this benchmark.
+      checkpoint_config: CheckpointConfig instance for this benchmark.
+
+    Returns:
+      Short benchmark identifier string `<ClassName>_<hash12>`.
+    """
     class_name = self.__class__.__name__
+    non_default_items = []
+    for f in sorted(dataclasses.fields(option), key=lambda field: field.name):
+      val = getattr(option, f.name)
+      if f.default is not dataclasses.MISSING and val == f.default:
+        continue
+      if (
+          f.default_factory is not dataclasses.MISSING
+          and val == f.default_factory()
+      ):
+        continue
+      non_default_items.append((f.name, val))
+    option_sig = repr(non_default_items)
     long_name = (
-        f"{class_name}-{repr(option)}-{repr(mesh)}-{repr(checkpoint_config)}"
+        f"{class_name}-{option_sig}-{repr(mesh)}-{repr(checkpoint_config)}"
     )
-    # The concise, one-liner version of the hashing logic
     short_hash = hashlib.md5(long_name.encode()).hexdigest()[:12]
     return f"{class_name}_{short_hash}"
 
@@ -480,6 +521,9 @@ class TestSuite:
       remove_repeated_dir: bool = False,
       baseline_path: str | None = None,
       baseline_capture_path: str | None = None,
+      result_sinks: Sequence[live_control.ResultSink] = (),
+      preemption_policy: live_control.PreemptionPolicy | None = None,
+      run_id: str | None = None,
   ):
     self._name = name
     self._benchmarks_generators = benchmarks_generators
@@ -490,19 +534,133 @@ class TestSuite:
     self._remove_repeated_dir = remove_repeated_dir
     self._baseline_path = baseline_path
     self._baseline_capture_path = baseline_capture_path
+    self._preemption_policy = preemption_policy
+    self._run_id = run_id
+    self._last_status: live_control.LiveStatus | None = None
+    self._sinks: list[live_control.ResultSink] = []
+    if output_dir:
+      self._sinks.append(live_control.LiveSidecarSink(output_dir))
+    self._sinks.extend(result_sinks)
+
     tensorboard_dir = None
+    results_dir = None
     if output_dir:
       tensorboard_dir = epath.Path(output_dir) / "tensorboard"
+      results_dir = epath.Path(output_dir) / "results"
 
     self._suite_metrics = metrics_manager.MetricsManager(
-        name=name, num_repeats=num_repeats, tensorboard_dir=tensorboard_dir
+        name=name,
+        num_repeats=num_repeats,
+        tensorboard_dir=tensorboard_dir,
+        results_dir=results_dir,
+        run_id=run_id,
+        result_sinks=self._sinks,
     )
 
-  def _remove_repeat_directory(self, path: epath.Path | None):
+  @property
+  def last_status(self) -> live_control.LiveStatus | None:
+    """The most recent `LiveStatus` snapshot built during `run()`."""
+    return self._last_status
+
+  def _notify_sinks(self, method: str, status: live_control.LiveStatus) -> None:
+    """Invokes `method` on all registered sinks on process 0; logs errors."""
+    self._last_status = status
+    if multihost.get_process_index() != 0:
+      return
+    for sink in self._sinks:
+      try:
+        getattr(sink, method)(status)
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.warning(
+            "ResultSink.%s failed (%s): %s", method, type(sink).__name__, e
+        )
+
+  def _load_baseline_means(
+      self, benchmark_name: str, *, strict_for_preemption: bool = False
+  ) -> dict[str, float] | None:
+    """Loads baseline per-metric means for `benchmark_name` on process 0.
+
+    When `strict_for_preemption` is True, requires the exact same known backend
+    (`allow_unknown=False`) and identical topology (`jax_device_kind`,
+    `jax_device_count`, `jax_process_count`, `platform_version`) so automatic
+    regression preemption never fires against an incomparable baseline.
+
+    Args:
+      benchmark_name: Benchmark name used to resolve the baseline file.
+      strict_for_preemption: Require strict backend/topology match.
+
+    Returns:
+      Mapping of metric key to baseline mean, or None when unavailable.
+    """
+    if multihost.get_process_index() != 0 or not self._baseline_path:
+      return None
+    resolved = baseline_lib.resolve_baseline_path(
+        self._baseline_path, benchmark_name
+    )
+    try:
+      baseline = baseline_lib.BaselineComparer(resolved).load()
+    except (OSError, ValueError, TypeError) as e:
+      logging.warning(
+          "Could not load baseline %s for %s: %s", resolved, benchmark_name, e
+      )
+      return None
+    manifest = self._suite_metrics.run_manifest
+    mismatch = baseline_lib.benchmark_mismatch(baseline, benchmark_name)
+    if mismatch:
+      logging.warning("Skipping baseline for %s: %s", benchmark_name, mismatch)
+      return None
+    b_backend = str(baseline.manifest.get("backend", "unknown"))
+    backend_reason = baseline_lib.backend_mismatch_reason(
+        b_backend, manifest.backend, allow_unknown=not strict_for_preemption
+    )
+    if backend_reason:
+      logging.warning(
+          "Disabling baseline comparison for %s: %s",
+          benchmark_name,
+          backend_reason,
+      )
+      return None
+    if strict_for_preemption:
+      for field in ("jax_device_kind", "jax_device_count", "jax_process_count"):
+        b_val = baseline.manifest.get(field)
+        c_val = getattr(manifest, field, None)
+        if b_val is None or b_val != c_val:
+          logging.warning(
+              "Disabling automatic regression preemption for %s: baseline %s=%r"
+              " != current %r",
+              benchmark_name,
+              field,
+              b_val,
+              c_val,
+          )
+          return None
+      b_pv = str(baseline.manifest.get("platform_version", ""))
+      if (
+          b_pv
+          and manifest.platform_version
+          and b_pv != manifest.platform_version
+      ):
+        logging.warning(
+            "Disabling automatic regression preemption for %s:"
+            " platform_version %r != %r",
+            benchmark_name,
+            b_pv,
+            manifest.platform_version,
+        )
+        return None
+    return {
+        k: float(stats["mean"])
+        for k, stats in baseline.metrics.items()
+        if "mean" in stats
+    }
+
+  def _remove_repeat_directory(
+      self, path: epath.Path | None, *, primary_only: bool = True
+  ):
     """Removes the repeat directory for a specific repeat."""
     if path is None:
       return
-    if multihost.get_process_index() != 0:
+    if primary_only and multihost.get_process_index() != 0:
       return
 
     try:
@@ -518,7 +676,15 @@ class TestSuite:
         "\n%s Running Test Suite: %s %s", "=" * 25, self._name, "=" * 25
     )
 
-    all_results = []
+    started_at = live_control.utc_now_iso()
+    start_monotonic = time.monotonic()
+    local_run_id = self._run_id or live_control.generate_run_id()
+    run_id = str(
+        multihost.broadcast_from_primary("test_suite:run_id", local_run_id)
+    )
+    self._run_id = run_id
+    self._suite_metrics.set_run_id(run_id)
+
     all_benchmarks: list[Benchmark] = []
     for i, generator in enumerate(self._benchmarks_generators):
       logging.info(
@@ -537,19 +703,78 @@ class TestSuite:
             generator.__class__.__name__,
         )
         continue
+      all_benchmarks.extend(generated_benchmarks)
 
-      for benchmark in generated_benchmarks:
-        all_benchmarks.append(benchmark)
-        for i in range(self._num_repeats):
-          repeat_index = i if self._num_repeats > 1 else None
+    controller = live_control.PreemptionController(
+        self._preemption_policy,
+        output_dir=self._output_dir,
+        run_id=run_id,
+    )
+    benchmark_statuses: dict[str, live_control.BenchmarkLiveStatus] = {}
+    preempted_benchmarks: set[str] = set()
+    suite_preempted = False
+    suite_reason: str | None = None
+    all_results: list[TestResult] = []
+    completed_benchmarks = 0
+
+    def _make_status(
+        state: str,
+        *,
+        benchmark_name: str = "",
+        completed_repeats: int = 0,
+        metrics_progress: (
+            dict[str, dict[str, float | int | None]] | None
+        ) = None,
+        reason: str | None = None,
+    ) -> live_control.LiveStatus:
+      return live_control.LiveStatus(
+          run_id=run_id,
+          suite=self._name,
+          state=state,
+          started_at=started_at,
+          updated_at=live_control.utc_now_iso(),
+          elapsed_s=round(time.monotonic() - start_monotonic, 3),
+          reason=reason,
+          benchmark=benchmark_name,
+          completed_benchmarks=completed_benchmarks,
+          total_benchmarks=len(all_benchmarks),
+          completed_repeats=completed_repeats,
+          total_repeats=self._num_repeats,
+          metrics=metrics_progress or {},
+          benchmarks=dict(benchmark_statuses),
+          output_dir=str(self._output_dir) if self._output_dir else None,
+      )
+
+    self._notify_sinks("on_start", _make_status(live_control.STATE_RUNNING))
+
+    try:
+      for bench_idx, benchmark in enumerate(all_benchmarks):
+        has_auto_rules = bool(
+            self._preemption_policy and self._preemption_policy.rules
+        )
+        baseline_means = self._load_baseline_means(
+            benchmark.name, strict_for_preemption=has_auto_rules
+        )
+        bench_preempted = False
+        bench_reason: str | None = None
+        bench_failed = False
+        completed_reps = 0
+        progress_metrics: dict[str, dict[str, float | int | None]] = {}
+        # Cross-host reduced repeat samples (used when automatic rules exist).
+        gathered_samples: dict[str, list[float]] = {}
+
+        for rep_idx in range(self._num_repeats):
+          repeat_index = rep_idx if self._num_repeats > 1 else None
           logging.info(
               "\n--- Running test: %s (Repeat %d/%d) ---",
               benchmark.name,
-              i + 1,
+              rep_idx + 1,
               self._num_repeats,
           )
           result = benchmark.run(repeat_index=repeat_index)
           all_results.append(result)
+          if not result.is_successful():
+            bench_failed = True
           self._suite_metrics.add_result(
               benchmark.name,
               result.metrics,
@@ -557,22 +782,190 @@ class TestSuite:
               checkpoint_config=benchmark.checkpoint_config,
               error=result.error,
               inventory=result.inventory,
+              mesh=benchmark.mesh,
           )
           if self._remove_repeated_dir:
             multihost.sync_global_processes("test_suite:repeat_cleanup")
-            self._remove_repeat_directory(result.path)
-            self._remove_repeat_directory(result.local_path)
+            self._remove_repeat_directory(result.path, primary_only=True)
+            self._remove_repeat_directory(result.local_path, primary_only=False)
 
-    if not all_results:
-      logging.warning("No benchmarks were run for this suite.")
+          completed_reps = rep_idx + 1
+          # When automatic rules are configured, gather all hosts' repeat
+          # metrics onto rank 0 so ceilings and regression rules watch every
+          # rank (not only rank 0).
+          if has_auto_rules:
+            host_repeat_vals = {
+                k: float(v)
+                for k, (v, _) in result.metrics.results.items()
+                if result.is_successful()
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            }
+            all_hosts_vals = multihost.gather_on_primary(
+                f"preempt_gather:b{bench_idx}:r{rep_idx}", host_repeat_vals
+            )
+            if multihost.get_process_index() == 0 and all_hosts_vals:
+              union_keys = sorted(
+                  set().union(*(d.keys() for d in all_hosts_vals))
+              )
+              for k in union_keys:
+                vals = [d[k] for d in all_hosts_vals if k in d]
+                if vals:
+                  gathered_samples.setdefault(k, []).append(
+                      results_lib.reduce_host_values(vals, k)
+                  )
 
-    # Aggregate first (the cross-host gather runs here), then capture/compare
-    # baselines from that aggregate.
-    self._suite_metrics.generate_report()
-    for benchmark in all_benchmarks:
-      self._capture_or_compare_baseline(benchmark)
-    multihost.sync_global_processes("test_suite:run_end")
-    return all_results
+          if multihost.get_process_index() == 0:
+            try:
+              if has_auto_rules:
+                samples = gathered_samples
+              else:
+                samples = self._suite_metrics.benchmark_metric_samples(
+                    benchmark.name
+                )
+              progress_metrics = live_control.build_metric_progress(
+                  samples, baseline_means
+              )
+              decision = controller.evaluate(
+                  completed_repeats=completed_reps,
+                  elapsed_s=time.monotonic() - start_monotonic,
+                  samples_by_metric=samples,
+                  baseline_metrics=baseline_means,
+              )
+            except Exception as e:  # pylint: disable=broad-exception-caught
+              # Never skip broadcast_from_primary on rank-0 evaluation errors,
+              # or non-primary ranks will block until the barrier timeout.
+              logging.exception(
+                  "Rank-0 preemption evaluation failed for %s; continuing"
+                  " without preemption: %s",
+                  benchmark.name,
+                  e,
+              )
+              decision = live_control.PreemptionDecision(should_stop=False)
+          else:
+            decision = live_control.PreemptionDecision(should_stop=False)
+
+          decision_payload = multihost.broadcast_from_primary(
+              f"preempt:b{bench_idx}:r{rep_idx}", decision.to_dict()
+          )
+          decision = live_control.PreemptionDecision.from_dict(decision_payload)
+
+          if decision.should_stop:
+            logging.warning(
+                "[process_id=%s] Preempting (%s, scope=%s): %s",
+                multihost.get_process_index(),
+                decision.source,
+                decision.scope,
+                decision.reason,
+            )
+            bench_preempted = True
+            bench_reason = decision.reason
+            preempted_benchmarks.add(benchmark.name)
+            benchmark_statuses[benchmark.name] = (
+                live_control.BenchmarkLiveStatus(
+                    benchmark=benchmark.name,
+                    state=live_control.STATE_PREEMPTED,
+                    completed_repeats=completed_reps,
+                    total_repeats=self._num_repeats,
+                    reason=decision.reason,
+                    metrics=progress_metrics,
+                )
+            )
+            if decision.scope == live_control.SCOPE_SUITE:
+              suite_preempted = True
+              suite_reason = decision.reason
+            self._notify_sinks(
+                "on_progress",
+                _make_status(
+                    live_control.STATE_PREEMPTED
+                    if suite_preempted
+                    else live_control.STATE_RUNNING,
+                    benchmark_name=benchmark.name,
+                    completed_repeats=completed_reps,
+                    metrics_progress=progress_metrics,
+                    reason=decision.reason,
+                ),
+            )
+            break
+
+          benchmark_statuses[benchmark.name] = live_control.BenchmarkLiveStatus(
+              benchmark=benchmark.name,
+              state=live_control.STATE_RUNNING,
+              completed_repeats=completed_reps,
+              total_repeats=self._num_repeats,
+              metrics=progress_metrics,
+          )
+          self._notify_sinks(
+              "on_progress",
+              _make_status(
+                  live_control.STATE_RUNNING,
+                  benchmark_name=benchmark.name,
+                  completed_repeats=completed_reps,
+                  metrics_progress=progress_metrics,
+              ),
+          )
+
+        if not bench_preempted:
+          completed_benchmarks += 1
+          benchmark_statuses[benchmark.name] = live_control.BenchmarkLiveStatus(
+              benchmark=benchmark.name,
+              state=(
+                  live_control.STATE_FAILED
+                  if bench_failed
+                  else live_control.STATE_COMPLETED
+              ),
+              completed_repeats=completed_reps,
+              total_repeats=self._num_repeats,
+              reason=bench_reason,
+              metrics=progress_metrics,
+          )
+        if suite_preempted:
+          break
+
+      if not all_results:
+        logging.warning("No benchmarks were run for this suite.")
+
+      # Aggregate first (the cross-host gather runs here), then capture/compare
+      # baselines from that aggregate.
+      self._suite_metrics.generate_report()
+      for benchmark in all_benchmarks:
+        if benchmark.name not in preempted_benchmarks:
+          self._capture_or_compare_baseline(benchmark)
+      # Final barrier before on_finish so all hosts' JSONL files are flushed.
+      multihost.sync_global_processes("test_suite:run_end")
+      multihost.cleanup_broadcasts()
+
+      if suite_preempted:
+        final_state = live_control.STATE_PREEMPTED
+      elif any(not r.is_successful() for r in all_results):
+        final_state = live_control.STATE_FAILED
+      else:
+        final_state = live_control.STATE_COMPLETED
+      last_name = all_benchmarks[-1].name if all_benchmarks else ""
+      last_reps = (
+          benchmark_statuses[last_name].completed_repeats
+          if last_name in benchmark_statuses
+          else 0
+      )
+      self._notify_sinks(
+          "on_finish",
+          _make_status(
+              final_state,
+              benchmark_name=last_name,
+              completed_repeats=last_reps,
+              reason=suite_reason,
+          ),
+      )
+      return all_results
+    except Exception as e:
+      self._notify_sinks(
+          "on_finish",
+          _make_status(
+              live_control.STATE_FAILED,
+              reason=repr(e)[:1000],
+          ),
+      )
+      raise
 
   def _capture_or_compare_baseline(self, benchmark: "Benchmark") -> None:
     """Captures and/or compares a baseline for one benchmark, post-aggregation.
@@ -607,6 +1000,7 @@ class TestSuite:
       out = baseline_lib.BaselineRecorder(capture).write(baseline)
       logging.info("Wrote baseline for %s to %s", benchmark.name, out)
     if compare:
+      compare = baseline_lib.resolve_baseline_path(compare, benchmark.name)
       comparer = baseline_lib.BaselineComparer(compare)
       try:
         baseline = comparer.load()
@@ -617,7 +1011,9 @@ class TestSuite:
             benchmark.name,
         )
         return
-      mismatch = baseline_lib.backend_mismatch(
+      mismatch = baseline_lib.benchmark_mismatch(
+          baseline, benchmark.name
+      ) or baseline_lib.backend_mismatch(
           baseline, self._suite_metrics.run_manifest.backend
       )
       if mismatch:

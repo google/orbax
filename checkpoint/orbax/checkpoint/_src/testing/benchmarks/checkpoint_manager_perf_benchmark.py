@@ -17,7 +17,6 @@
 from collections.abc import Sequence
 import dataclasses
 import time
-from typing import Any
 
 import jax
 import orbax.checkpoint as ocp
@@ -58,12 +57,6 @@ class CheckpointManagerPerfBenchmark(benchmarks_core.BenchmarksGenerator):
   This class provides the specific test logic for benchmarking the
   CheckpointManager with various configurations.
   """
-
-  def _clear_pytree(self, pytree: Any) -> Any:
-    """Clears the pytree to free up memory."""
-    return jax.tree.map(
-        lambda x: x.delete() if isinstance(x, jax.Array) else None, pytree
-    )
 
   def _train_step(self, pytree):
     def increment(tree):
@@ -128,7 +121,7 @@ class CheckpointManagerPerfBenchmark(benchmarks_core.BenchmarksGenerator):
         pytree,
     )
     expected_pytree = pytree
-    context.pytree = self._clear_pytree(context.pytree)
+    context.pytree = pytree_utils.clear_pytree(context.pytree)
 
     with metrics.measure('restore'):
       restored = mngr.restore(

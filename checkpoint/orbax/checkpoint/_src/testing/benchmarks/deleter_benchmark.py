@@ -16,13 +16,11 @@
 
 import dataclasses
 import time
-from typing import Any, Sequence
+from typing import Sequence
 
 from absl import logging
-import jax
 from orbax.checkpoint import args as args_lib
 from orbax.checkpoint import checkpoint_manager
-from orbax.checkpoint import utils
 from orbax.checkpoint._src.testing.benchmarks.core import core as benchmarks_core
 from orbax.checkpoint._src.testing.benchmarks.core import metric as metric_lib
 
@@ -40,10 +38,6 @@ class DeleterBenchmarkOptions(benchmarks_core.BenchmarkOptions):
 @benchmarks_core.benchmark_options(DeleterBenchmarkOptions)
 class DeleterBenchmark(benchmarks_core.BenchmarksGenerator):
   """A benchmark for Orbax checkpoint deletion."""
-
-  def _get_pytree_for_restore(self, pytree: Any) -> Any:
-    """Returns abstract pytree for restore."""
-    return jax.tree.map(utils.to_shape_dtype_struct, pytree)
 
   def test_fn(
       self, context: benchmarks_core.TestContext
@@ -63,7 +57,6 @@ class DeleterBenchmark(benchmarks_core.BenchmarksGenerator):
     )
 
     json_data = {'a': 1, 'b': 'test'}
-    _ = self._get_pytree_for_restore(pytree)
 
     save_kwargs = {
         'pytree': args_lib.StandardSave(pytree),

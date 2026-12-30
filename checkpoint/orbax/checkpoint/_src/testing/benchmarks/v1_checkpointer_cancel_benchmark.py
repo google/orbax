@@ -59,6 +59,7 @@ class V1CheckpointerCancelBenchmark(benchmarks_core.BenchmarksGenerator):
     logging.info('Save dispatch completed in %.4f seconds', dispatch_time)
 
     if options.perform_cancellation:
+      assert isinstance(options.cancel_delay_secs, (int, float))
       logging.info(
           'Sleeping for %.2f seconds before cancellation...',
           options.cancel_delay_secs,
