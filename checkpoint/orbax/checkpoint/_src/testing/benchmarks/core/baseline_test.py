@@ -226,5 +226,63 @@ class BackendMismatchTest(absltest.TestCase):
     self.assertIsNone(baseline_lib.backend_mismatch(baseline, "simdevice"))
 
 
+class PerBenchmarkBaselineTest(absltest.TestCase):
+
+  def test_each_benchmark_gets_its_own_directory(self):
+    with tempfile.TemporaryDirectory() as d:
+      r = baseline_lib.BaselineRecorder(d)
+      first = r.write(_baseline(sha="abc1234", benchmark_name="BenchA"))
+      second = r.write(_baseline(sha="abc1234", benchmark_name="BenchB"))
+      self.assertNotEqual(first, second)
+      self.assertEqual(first.parent.name, "BenchA")
+      self.assertEqual(second.parent.name, "BenchB")
+      self.assertEqual(
+          baseline_lib.BaselineComparer(str(first)).load().benchmark_name,
+          "BenchA",
+      )
+
+
+class BackendMismatchReasonTest(absltest.TestCase):
+
+  def test_unknown_is_compatible_with_any_backend_when_allowed(self):
+    self.assertIsNone(baseline_lib.backend_mismatch_reason("unknown", "tpu"))
+    self.assertIsNone(baseline_lib.backend_mismatch_reason("cpu", "unknown"))
+    self.assertIsNone(baseline_lib.backend_mismatch_reason("tpu", "tpu"))
+
+  def test_unknown_rejected_when_strict(self):
+    self.assertIsNotNone(
+        baseline_lib.backend_mismatch_reason(
+            "unknown", "tpu", allow_unknown=False
+        )
+    )
+    self.assertIsNotNone(
+        baseline_lib.backend_mismatch_reason(
+            "cpu", "unknown", allow_unknown=False
+        )
+    )
+
+  def test_different_backends_are_not(self):
+    self.assertIsNotNone(baseline_lib.backend_mismatch_reason("cpu", "tpu"))
+
+
+class BenchmarkKeyTest(absltest.TestCase):
+
+  def test_resolve_baseline_path(self):
+    self.assertEqual(
+        baseline_lib.resolve_baseline_path("gs://b/{benchmark}/x.json", "B1"),
+        "gs://b/B1/x.json",
+    )
+    self.assertEqual(
+        baseline_lib.resolve_baseline_path("/tmp/x.json", "B1"), "/tmp/x.json"
+    )
+
+  def test_benchmark_mismatch(self):
+    baseline = _baseline(benchmark_name="BenchA")
+    self.assertIsNone(baseline_lib.benchmark_mismatch(baseline, "BenchA"))
+    reason = baseline_lib.benchmark_mismatch(baseline, "BenchB")
+    assert reason is not None
+    self.assertIn("BenchA", reason)
+
+
 if __name__ == "__main__":
   absltest.main()
