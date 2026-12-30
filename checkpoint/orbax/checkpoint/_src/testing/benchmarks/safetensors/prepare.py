@@ -14,10 +14,12 @@
 
 r"""One-shot prep for the safetensors load benchmark: stage a model + spec.
 
-Downloads a model from the HF Hub (`--repo`) or reads an already-staged copy
-(`--local-dir`, may be `gs://`), then optionally mirrors it to GCS (`--gcs`) and
-optionally writes the per-tensor sharding JSON the benchmark consumes
-(`--sharding-out`, one `--strategy` per run). Example:
+Downloads a model from the HF Hub (`--repo`), reads an already-staged copy
+(`--local-dir`, may be `gs://`) or writes a seeded synthetic Llama-style one
+(`--synthetic=<preset>` into `--download_dir`, see `synthetic.py`), then
+optionally mirrors it to GCS (`--gcs`) and optionally writes the per-tensor
+sharding JSON the benchmark consumes (`--sharding-out`, one `--strategy` per
+run). Example:
 
   # Or run via python command:
   #   python -m orbax.checkpoint._src.testing.benchmarks.safetensors.prepare \\
@@ -26,6 +28,11 @@ optionally writes the per-tensor sharding JSON the benchmark consumes
       --axis-size 8 --strategy fsdp \\
       --sharding-out gs://orbax-benchmarks/sharding/mistral7b_fsdp8.json
 
+  # A local multi-file fixture, no network needed:
+  #   prepare --synthetic=tiny --download_dir=$ROOT/tiny \\
+  #       --axis-size 8 --strategy tp_inner \\
+  #       --sharding-out $ROOT/tiny_tp8.json
+
 Needs `huggingface_hub` for `--repo` (plus `HF_TOKEN` for gated models) and an
 authenticated `gcloud` storage for `--gcs`.
 """
@@ -33,128 +40,17 @@ authenticated `gcloud` storage for `--gcs`.
 from __future__ import annotations
 
 import json
-import struct
 import subprocess
 import tempfile
-from typing import Any
 
 from absl import app
 from absl import flags
 from etils import epath
+from orbax.checkpoint._src.testing.benchmarks.safetensors import st_format
+from orbax.checkpoint._src.testing.benchmarks.safetensors import synthetic
 
-# u64 little-endian header length, then that many bytes of JSON.
-_HEADER_LEN_BYTES = 8
-
-# Safetensors dtype string -> the name jnp.dtype() accepts; others are rejected.
-_DTYPE_TO_JNP_NAME = {
-    "BOOL": "bool_",
-    "I8": "int8",
-    "U8": "uint8",
-    "I16": "int16",
-    "U16": "uint16",
-    "I32": "int32",
-    "U32": "uint32",
-    "I64": "int64",
-    "U64": "uint64",
-    "F16": "float16",
-    "F32": "float32",
-    "F64": "float64",
-    "BF16": "bfloat16",
-    "F8_E5M2": "float8_e5m2",
-    "F8_E4M3": "float8_e4m3fn",
-}
-
-
-# TODO(b/519204863): Reuse orbax safetensors code for stuff like this.
-def _read_safetensors_header(path: epath.Path) -> dict[str, Any]:
-  """Reads the JSON header of one `.safetensors` file (a small ranged read)."""
-  with path.open("rb") as f:
-    (header_len,) = struct.unpack("<Q", f.read(_HEADER_LEN_BYTES))
-    return json.loads(f.read(header_len))
-
-
-def _fsdp_spec(
-    shape: list[int], axis_name: str, axis_size: int
-) -> list[str | None]:
-  """Leading-dim FSDP spec; replicated when dim 0 isn't divisible by axis_size."""
-  if len(shape) >= 2 and shape[0] % axis_size == 0:
-    return [axis_name] + [None] * (len(shape) - 1)
-  return [None] * len(shape)
-
-
-def _tp_inner_spec(
-    shape: list[int], axis_name: str, axis_size: int
-) -> list[str | None]:
-  """Last-axis (inner-dim) TP spec; replicated if the last dim isn't divisible."""
-  if len(shape) >= 2 and shape[-1] % axis_size == 0:
-    return [None] * (len(shape) - 1) + [axis_name]
-  return [None] * len(shape)
-
-
-# strategy -> (mesh axis name, per-tensor spec function)
-_STRATEGIES = {
-    "fsdp": ("fsdp", _fsdp_spec),
-    "tp_inner": ("tp", _tp_inner_spec),
-}
-
-
-def build_config(
-    model_dir: epath.Path, axis_size: int, strategy: str
-) -> dict[str, Any]:
-  """Builds the `{name: {shape, dtype, sharding}}` map for every tensor.
-
-  Args:
-    model_dir: Directory of `*.safetensors` files (local or `gs://`).
-    axis_size: Size of the single mesh axis to shard along.
-    strategy: One of `_STRATEGIES`.
-
-  Returns:
-    The sharding-config map `get_abstract_state_from_sharding_config` consumes.
-
-  Raises:
-    ValueError: If `strategy` is unknown, no tensors are found, or a dtype is
-      unsupported.
-  """
-  try:
-    axis_name, spec_fn = _STRATEGIES[strategy]
-  except KeyError as e:
-    raise ValueError(
-        f"Unknown strategy {strategy!r}; supported: "
-        + ", ".join(sorted(_STRATEGIES))
-    ) from e
-  mesh = {"shape": [axis_size], "axes": [axis_name]}
-  files = sorted(model_dir.glob("*.safetensors"))
-  if not files:
-    raise ValueError(
-        f"No `.safetensors` files found under {model_dir}. A cached HF model "
-        "lives under $HF_HOME/hub/models--<org>--<repo>/snapshots/<sha>/."
-    )
-  out: dict[str, dict[str, Any]] = {}
-  for f in files:
-    for name, info in _read_safetensors_header(f).items():
-      if name == "__metadata__":
-        continue
-      if name in out:
-        raise ValueError(
-            f"Tensor {name!r} appears in more than one file under {model_dir}; "
-            "check the model's index file."
-        )
-      dtype = info["dtype"]
-      if dtype not in _DTYPE_TO_JNP_NAME:
-        raise ValueError(
-            f"Tensor {name!r} has unsupported dtype {dtype!r}; supported: "
-            + ", ".join(sorted(_DTYPE_TO_JNP_NAME))
-        )
-      shape = list(info["shape"])
-      out[name] = {
-          "shape": shape,
-          "dtype": _DTYPE_TO_JNP_NAME[dtype],
-          "sharding": {
-              "mesh": mesh,
-              "spec": spec_fn(shape, axis_name, axis_size),
-          },
-      }
-  return out
+# Keep the preparation API available without importing CLI flags in the matrix.
+build_config = st_format.build_config
 
 
 def _snapshot_download(repo_id: str, dest: epath.Path) -> epath.Path:
@@ -224,22 +120,54 @@ _AXIS_SIZE = flags.DEFINE_integer(
 _STRATEGY = flags.DEFINE_enum(
     "strategy",
     "fsdp",
-    sorted(_STRATEGIES),
-    "fsdp splits dim 0 (contiguous); tp_inner splits the last dim.",
+    ["fsdp", "tp_inner", "hsdp"],
+    "fsdp splits dim 0; tp_inner splits the last dim; hsdp replicates across"
+    " rows.",
 )
 _DOWNLOAD_DIR = flags.DEFINE_string(
-    "download_dir", None, "Keep the --repo download here instead of a temp dir."
+    "download_dir",
+    None,
+    "Keep the --repo download here instead of a temp dir; where --synthetic"
+    " writes.",
+)
+_SYNTHETIC = flags.DEFINE_enum(
+    "synthetic",
+    None,
+    sorted(synthetic.PRESETS),
+    "Write a seeded synthetic Llama-style checkpoint of this size into"
+    " --download_dir instead of downloading one.",
+)
+_SYNTHETIC_FILES = flags.DEFINE_integer(
+    "synthetic_files", 2, "Number of files --synthetic writes."
+)
+_SYNTHETIC_F8_SCALES = flags.DEFINE_bool(
+    "synthetic_f8_scales",
+    False,
+    "Add an F8_E8M0 block-scale tensor per layer to --synthetic.",
+)
+_SYNTHETIC_EDGE_TENSORS = flags.DEFINE_bool(
+    "synthetic_edge_tensors",
+    False,
+    "Add a zero-byte, a scalar and an indivisible tensor to --synthetic.",
+)
+_SYNTHETIC_SEED = flags.DEFINE_integer(
+    "synthetic_seed", 0, "Seed of the --synthetic tensor bytes."
 )
 
-flags.mark_flags_as_mutual_exclusive(["repo", "local_dir"], required=True)
+flags.mark_flags_as_mutual_exclusive(
+    ["repo", "local_dir", "synthetic"], required=True
+)
 
 
 def _validate_flags() -> None:
+  """Rejects conflicting destinations and incomplete preparation requests."""
   is_mirroring = bool(_GCS.value)
-  if not is_mirroring and not _SHARDING_OUT.value:
+  if not is_mirroring and not _SHARDING_OUT.value and not _SYNTHETIC.value:
     raise app.UsageError("nothing to do: pass --gcs and/or --sharding_out.")
   if _SHARDING_OUT.value and _AXIS_SIZE.value is None:
     raise app.UsageError("--sharding_out requires --axis_size.")
+  if _SYNTHETIC.value and not _DOWNLOAD_DIR.value:
+    raise app.UsageError("--synthetic requires --download_dir.")
 
 
 def main(argv: list[str]) -> None:
@@ -256,7 +184,19 @@ def main(argv: list[str]) -> None:
       )
       print(f">>> Wrote {n} tensor entries to {_SHARDING_OUT.value}")
 
-  if _REPO.value:
+  if _SYNTHETIC.value:
+    dest = epath.Path(_DOWNLOAD_DIR.value)  # pyrefly: ignore[bad-argument-type]
+    written = synthetic.write_checkpoint(
+        dest,
+        _SYNTHETIC.value,
+        num_files=_SYNTHETIC_FILES.value,
+        f8_scales=_SYNTHETIC_F8_SCALES.value,
+        edge_tensors=_SYNTHETIC_EDGE_TENSORS.value,
+        seed=_SYNTHETIC_SEED.value,
+    )
+    print(f">>> Wrote {len(written)} synthetic files to {dest}")
+    _run(dest)
+  elif _REPO.value:
     if _DOWNLOAD_DIR.value:
       dest = epath.Path(_DOWNLOAD_DIR.value)
     else:

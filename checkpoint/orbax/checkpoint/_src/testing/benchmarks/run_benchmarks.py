@@ -32,6 +32,7 @@ from orbax.checkpoint._src.testing.benchmarks.core import checkpoint_generation
 from orbax.checkpoint._src.testing.benchmarks.core import config_parsing
 from orbax.checkpoint._src.testing.benchmarks.core import device_mesh
 from orbax.checkpoint._src.testing.benchmarks.core import launch_env
+from orbax.checkpoint._src.testing.benchmarks.core import live_control
 from orbax.checkpoint._src.testing.benchmarks.core import simdevice_backend
 
 try:
@@ -77,7 +78,11 @@ _GENERATE_FIXTURE = flags.DEFINE_bool(
     'checkpoint_config spec into --output_directory and exit, instead of '
     'running benchmarks.',
 )
-
+_RUN_ID = flags.DEFINE_string(
+    'run_id',
+    None,
+    'Optional run identifier written to RunRecord and live/status.json.',
+)
 
 
 
@@ -185,6 +190,7 @@ def _run_benchmarks(
     output_directory: str,
     local_directory: str | None = None,
     remove_repeated_dir: bool = False,
+    run_id: str | None = None,
 ) -> None:
   """Runs Orbax checkpoint benchmarks based on a generator class and a config file.
 
@@ -195,6 +201,7 @@ def _run_benchmarks(
       benchmarks.
     remove_repeated_dir: Whether to remove the generated repeat_* directories
       after execution.
+    run_id: Optional stable run identifier shared across hosts.
 
   Raises:
     RuntimeError: If any benchmark test fails.
@@ -216,6 +223,7 @@ def _run_benchmarks(
         output_dir=output_directory,
         local_directory=local_directory,
         remove_repeated_dir=remove_repeated_dir,
+        run_id=run_id,
     )
   except Exception as e:
     logging.error('Failed to create test suite from config: %s', e)
@@ -223,6 +231,17 @@ def _run_benchmarks(
 
   logging.info('Benchmark test suite created successfully.')
   results = test_suite.run()
+  last_status = test_suite.last_status
+  if (
+      last_status is not None
+      and last_status.state == live_control.STATE_PREEMPTED
+  ):
+    logging.info(
+        'Benchmark test suite preempted cleanly (run_id=%s): %s',
+        last_status.run_id,
+        last_status.reason,
+    )
+    return
   failed_results = [result for result in results if not result.is_successful()]
   if not failed_results:
     logging.info('Benchmark test suite run completed successfully.')
@@ -285,6 +304,7 @@ def main(argv: list[str]) -> None:
       _OUTPUT_DIRECTORY.value,
       _LOCAL_DIRECTORY.value,
       remove_repeated_dir=_REMOVE_REPEATED_DIR.value,
+      run_id=_RUN_ID.value,
   )
 
   logging.info('run_benchmarks.py finished.')

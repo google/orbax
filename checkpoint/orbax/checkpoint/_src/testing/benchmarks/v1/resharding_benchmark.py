@@ -26,6 +26,7 @@ from orbax.checkpoint import v1 as ocp
 from orbax.checkpoint._src.testing.benchmarks.core import checkpoint_generation
 from orbax.checkpoint._src.testing.benchmarks.core import core as benchmarks_core
 from orbax.checkpoint._src.testing.benchmarks.core import metric as metric_lib
+from orbax.checkpoint._src.testing.benchmarks.core import pytree_utils
 from orbax.checkpoint._src.testing.benchmarks.v1 import benchmark
 
 
@@ -88,12 +89,8 @@ class ReshardingBenchmark(benchmarks_core.BenchmarksGenerator):
 
     assert options.reference_checkpoint_path is not None
     assert options.reference_sharding_path is not None
-    reference_checkpoint_path = epath.Path(
-        options.reference_checkpoint_path
-    )
-    reference_sharding_path = epath.Path(
-        options.reference_sharding_path
-    )
+    reference_checkpoint_path = epath.Path(options.reference_checkpoint_path)
+    reference_sharding_path = epath.Path(options.reference_sharding_path)
 
     load_trace = context.trace_path("load")
 
@@ -113,7 +110,14 @@ class ReshardingBenchmark(benchmarks_core.BenchmarksGenerator):
         restored_pytree = ocp.load(
             reference_checkpoint_path, abstract_state=abstract_pytree
         )
-      benchmark.clear_pytree(restored_pytree)
+      metric_lib.record_wasted_memory_metrics(
+          metrics,
+          "load",
+          local_shard_bytes=pytree_utils.local_addressable_shard_bytes(
+              restored_pytree
+          ),
+      )
+      pytree_utils.clear_pytree(restored_pytree)
       if load_trace is not None:
         jax.profiler.stop_trace()
 
