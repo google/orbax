@@ -32,6 +32,9 @@ from orbax.checkpoint._src.testing.benchmarks.core import simdevice_backend
 import yaml
 
 _CONFIG = configs.SimDeviceConfig(device_type='v6e', topology=[2, 2, 1])
+# `_CONFIG` cut into 2 and into 4 simulated hosts.
+_TWO_HOSTS = dataclasses.replace(_CONFIG, chips_per_host_bounds=[2, 1, 1])
+_FOUR_HOSTS = dataclasses.replace(_CONFIG, chips_per_host_bounds=[1, 1, 1])
 
 # What the real plugin leaves in JAX_PLATFORMS once it is imported.
 _SIMDEVICE_PLATFORMS = 'simdevice,cpu'
@@ -84,9 +87,7 @@ class RenderTopologyYamlTest(absltest.TestCase):
 
   def test_render(self):
     rendered = simdevice_backend.render_topology_yaml(
-        configs.SimDeviceConfig(
-            device_type='v7x', topology=[4, 4, 1], num_processes=2
-        )
+        configs.SimDeviceConfig(device_type='v7x', topology=[4, 4, 1])
     )
 
     self.assertEqual(
@@ -94,20 +95,40 @@ class RenderTopologyYamlTest(absltest.TestCase):
         {
             'device': {'type': 'v7x'},
             'topology': {'mesh_dimensions': [4, 4, 1]},
-            'orchestration': {'num_processes': 2},
         },
     )
 
-  def test_render_slices(self):
+  def test_render_hosts(self):
     rendered = simdevice_backend.render_topology_yaml(
         configs.SimDeviceConfig(
-            device_type='v6e', topology=[2, 2, 1], num_processes=4, num_slices=2
+            device_type='v7x',
+            topology=[4, 4, 1],
+            chips_per_host_bounds=[4, 2, 1],
         )
     )
 
     self.assertEqual(
         yaml.safe_load(rendered)['topology'],
-        {'mesh_dimensions': [2, 2, 1], 'num_slices': 2},
+        {'mesh_dimensions': [4, 4, 1], 'chips_per_host_bounds': [4, 2, 1]},
+    )
+
+  def test_render_slices(self):
+    rendered = simdevice_backend.render_topology_yaml(
+        configs.SimDeviceConfig(
+            device_type='v6e',
+            topology=[2, 2, 1],
+            chips_per_host_bounds=[2, 1, 1],
+            num_slices=2,
+        )
+    )
+
+    self.assertEqual(
+        yaml.safe_load(rendered)['topology'],
+        {
+            'mesh_dimensions': [2, 2, 1],
+            'chips_per_host_bounds': [2, 1, 1],
+            'num_slices': 2,
+        },
     )
 
 
@@ -191,7 +212,7 @@ class ActivateTest(absltest.TestCase):
     self.assertFalse(multihost.EXPERIMENTAL_ORBAX_USE_DISTRIBUTED_BARRIER.value)
 
   def test_multi_process_uses_distributed_barrier(self):
-    self._activate(dataclasses.replace(_CONFIG, num_processes=2))
+    self._activate(_TWO_HOSTS)
 
     self.assertTrue(multihost.EXPERIMENTAL_ORBAX_USE_DISTRIBUTED_BARRIER.value)
 
@@ -214,7 +235,7 @@ class CheckProcessCountTest(absltest.TestCase):
       simdevice_backend.check_process_count()
 
   def test_mismatch_raises(self):
-    config = dataclasses.replace(_CONFIG, num_processes=2)
+    config = _TWO_HOSTS
     with mock.patch.object(simdevice_backend, '_active_config', config):
       with self.assertRaisesRegex(RuntimeError, 'expects 2 processes'):
         simdevice_backend.check_process_count()
@@ -228,7 +249,7 @@ class NeedsLocalClusterTest(absltest.TestCase):
     for name in _LAUNCH_ENVS:
       os.environ.pop(name, None)
     self.enter_context(flagsaver.flagsaver(jax_controller_address=''))
-    self.config = dataclasses.replace(_CONFIG, num_processes=2)
+    self.config = _TWO_HOSTS
 
   def test_single_process(self):
     self.assertFalse(simdevice_backend.needs_local_cluster(_CONFIG))
@@ -290,7 +311,7 @@ class RunLocalClusterTest(absltest.TestCase):
 
   def test_hosts_get_their_identity(self):
     output_dir = epath.Path(self.create_tempdir().full_path)
-    config = dataclasses.replace(_CONFIG, num_processes=2)
+    config = _TWO_HOSTS
 
     simdevice_backend.run_local_cluster(
         config, command=[*_WRITE_HOST_ENV, str(output_dir)]
@@ -312,7 +333,7 @@ class RunLocalClusterTest(absltest.TestCase):
     )
 
   def test_host_that_never_exits_times_out(self):
-    config = dataclasses.replace(_CONFIG, num_processes=2, timeout_seconds=1)
+    config = dataclasses.replace(_TWO_HOSTS, timeout_seconds=1)
     # Host 0 exits at once; host 1 hangs.
     command = ('/bin/sh', '-c', '[ "$SIMDEVICE_PROCESS_ID" = 0 ] || sleep 600')
 
@@ -320,7 +341,7 @@ class RunLocalClusterTest(absltest.TestCase):
       simdevice_backend.run_local_cluster(config, command=command)
 
   def test_failed_host_raises(self):
-    config = dataclasses.replace(_CONFIG, num_processes=2)
+    config = _TWO_HOSTS
 
     with self.assertRaisesRegex(RuntimeError, r'\{1: 1\}'):
       simdevice_backend.run_local_cluster(config, command=_EXIT_WITH_HOST_ID)
@@ -333,7 +354,7 @@ class RunLocalClusterTest(absltest.TestCase):
         JAX_COORDINATOR_ADDRESS='task0:jax',
     )
     output_dir = epath.Path(self.create_tempdir().full_path)
-    config = dataclasses.replace(_CONFIG, num_processes=4)
+    config = _FOUR_HOSTS
 
     simdevice_backend.run_local_cluster(
         config, command=[*_WRITE_HOST_ENV, str(output_dir)]
@@ -353,7 +374,7 @@ class RunLocalClusterTest(absltest.TestCase):
   def test_xpk_pod_runs_its_share(self):
     os.environ.update(_XPK_POD_1)
     output_dir = epath.Path(self.create_tempdir().full_path)
-    config = dataclasses.replace(_CONFIG, num_processes=4)
+    config = _FOUR_HOSTS
 
     simdevice_backend.run_local_cluster(
         config, command=[*_WRITE_HOST_ENV, str(output_dir)]
@@ -378,14 +399,17 @@ class RunLocalClusterTest(absltest.TestCase):
         SIMDEVICE_BARRIER_ADDRESS='task0:barrier',
         JAX_COORDINATOR_ADDRESS='task0:jax',
     )
-    config = dataclasses.replace(_CONFIG, num_processes=3)
+    # Three simulated hosts on two launcher tasks.
+    config = configs.SimDeviceConfig(
+        device_type='v6e', topology=[3, 1, 1], chips_per_host_bounds=[1, 1, 1]
+    )
 
     with self.assertRaisesRegex(ValueError, 'multiple'):
       simdevice_backend.run_local_cluster(config, command=_EXIT_WITH_HOST_ID)
 
   def test_launcher_task_without_addresses_raises(self):
     os.environ.update(SIMDEVICE_TASK_ID='0', SIMDEVICE_NUM_TASKS='2')
-    config = dataclasses.replace(_CONFIG, num_processes=4)
+    config = _FOUR_HOSTS
 
     with self.assertRaisesRegex(ValueError, 'JAX_COORDINATOR_ADDRESS'):
       simdevice_backend.run_local_cluster(config, command=_EXIT_WITH_HOST_ID)
