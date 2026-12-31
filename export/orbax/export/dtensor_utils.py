@@ -239,7 +239,7 @@ def jax_array_to_dtensor(
           if not isinstance(mesh_axis_name, tuple):
             raise TypeError(
                 'An element in a PartitionSpec must be be a ``None``, a mesh'
-                ' axis or a tuple of mesh axes. Got {mesh_axis_name}.'
+                f' axis or a tuple of mesh axes. Got {mesh_axis_name}.'
             )
           if len(mesh_axis_name) > 1:
             dim_sizes = tuple(dmesh.dim_size(name) for name in mesh_axis_name)
