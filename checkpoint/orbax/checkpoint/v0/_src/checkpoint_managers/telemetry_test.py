@@ -181,6 +181,26 @@ class TelemetryTest(parameterized.TestCase):
     self.assertEqual(durations, [0.0])
     self.record_duration.assert_not_called()
 
+  def test_record_get_old_steps(self):
+    step_stats = step_statistics.SaveStepStatistics()
+    with (
+        mock.patch.object(time, 'time', return_value=12.5),
+        mock.patch.object(
+            jax.monitoring, 'record_scalar', autospec=True
+        ) as record_scalar,
+    ):
+      telemetry.record_get_old_steps(
+          step_stats, start_time=10.0, examined_count=4
+      )
+    self.assertEqual(step_stats.get_old_steps_start_time, 10.0)
+    self.assertEqual(step_stats.get_old_steps_duration_secs, 2.5)
+    record_scalar.assert_called_once_with(
+        '/jax/checkpoint/write/old_steps_examined_count', 4
+    )
+    self.record_duration.assert_called_once_with(
+        '/jax/checkpoint/write/get_old_steps_duration_secs', 2.5
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

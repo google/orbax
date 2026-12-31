@@ -391,3 +391,24 @@ class LatestDuration(PreservationPolicy):
         f"LatestDuration (duration={self.duration})", checkpoints, result
     )
     return result
+
+
+def get_steps_to_remove(
+    preservation_policy: PreservationPolicy,
+    checkpoints: Sequence[PolicyCheckpointInfo],
+) -> list[int]:
+  """Returns the steps in `checkpoints` that `preservation_policy` drops.
+
+  Args:
+    preservation_policy: Decides which checkpoints to keep.
+    checkpoints: The checkpoints, sorted by increasing step.
+  """
+  should_preserve = preservation_policy.should_preserve(
+      checkpoints,
+      context=PreservationContext(),
+  )
+  return [
+      info.step
+      for info, preserve in zip(checkpoints, should_preserve)
+      if not preserve
+  ]

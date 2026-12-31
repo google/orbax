@@ -207,3 +207,32 @@ def record_wait_duration(start_time: float, *, manual: bool) -> float:
         duration,
     )
   return duration
+
+
+def record_get_old_steps(
+    step_stats: step_statistics.SaveStepStatistics,
+    *,
+    start_time: float,
+    examined_count: int,
+) -> None:
+  """Records telemetry for evaluating which old checkpoints to remove.
+
+  Sets `get_old_steps_start_time` and `get_old_steps_duration_secs` on
+  `step_stats`, and records `/jax/checkpoint/write/old_steps_examined_count`
+  and `/jax/checkpoint/write/get_old_steps_duration_secs`.
+
+  Args:
+    step_stats: The statistics of this save.
+    start_time: When preservation evaluation started (from `time.time()`).
+    examined_count: Number of checkpoints passed to the preservation policy.
+  """
+  step_stats.get_old_steps_start_time = start_time
+  step_stats.get_old_steps_duration_secs = time.time() - start_time
+  jax.monitoring.record_scalar(
+      '/jax/checkpoint/write/old_steps_examined_count',
+      examined_count,
+  )
+  jax.monitoring.record_event_duration_secs(
+      '/jax/checkpoint/write/get_old_steps_duration_secs',
+      step_stats.get_old_steps_duration_secs,
+  )

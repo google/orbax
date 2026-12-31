@@ -1626,15 +1626,12 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     # If the save fails, the in-memory view is rolled back in
     # `_wait_until_finished_impl()`.
     self._add_checkpoint_info(step, metrics)
-    step_stats.get_old_steps_start_time = time.time()
+    get_old_steps_start_time = time.time()
     steps_to_remove = self._get_old_steps_to_remove()
-    step_stats.get_old_steps_duration_secs = (
-        time.time() - step_stats.get_old_steps_start_time
-    )
-
-    jax.monitoring.record_event_duration_secs(
-        '/jax/checkpoint/write/get_old_steps_duration_secs',
-        step_stats.get_old_steps_duration_secs,
+    telemetry.record_get_old_steps(
+        step_stats,
+        start_time=get_old_steps_start_time,
+        examined_count=self._checkpoints.size(),
     )
 
     self._checkpoints.delete_if(lambda info: info.step in steps_to_remove)
@@ -2056,21 +2053,9 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
   def _get_old_steps_to_remove(self) -> List[int]:
     """Returns checkpoints that should be deleted."""
-    jax.monitoring.record_scalar(
-        '/jax/checkpoint/write/old_steps_examined_count',
-        self._checkpoints.size(),
+    return preservation_policy_lib.get_steps_to_remove(
+        self._preservation_policy, list(self._checkpoints)
     )
-    preservation_result = self._preservation_policy.should_preserve(
-        [info for info in self._checkpoints],
-        context=preservation_policy_lib.PreservationContext(),
-    )
-    return [
-        checkpoint.step
-        for checkpoint, should_preserve in zip(
-            self._checkpoints, preservation_result
-        )
-        if not should_preserve
-    ]
 
   def _wait_for_checkpointers(self):
     if is_async_checkpointer(self._checkpointer):
