@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import concurrent
 import dataclasses
 import datetime
 import threading
@@ -37,6 +36,7 @@ from orbax.checkpoint.v0 import utils
 from orbax.checkpoint.v0._src import threading as threading_lib
 from orbax.checkpoint.v0._src.checkpoint_managers import policy_checkpoint_info
 from orbax.checkpoint.v0._src.checkpoint_managers import preservation_policy as preservation_policy_lib
+from orbax.checkpoint.v0._src.checkpoint_managers import root_directory
 from orbax.checkpoint.v0._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
 from orbax.checkpoint.v0._src.checkpoint_managers import save_finalization
 from orbax.checkpoint.v0._src.checkpoint_managers import telemetry
@@ -63,7 +63,6 @@ from orbax.checkpoint.v0._src.path import atomicity_types
 from orbax.checkpoint.v0._src.path import deleter
 from orbax.checkpoint.v0._src.path import step as step_lib
 from orbax.checkpoint.v0._src.path import temporary_paths
-from orbax.checkpoint.v0._src.path import utils as path_utils
 from typing_extensions import Self  # for Python version < 3.11
 
 PyTree = Any
@@ -515,41 +514,14 @@ def _create_root_directory(
     ValueError: If `active_processes` is empty, excludes `primary_host`, or
       excludes the current process (`multihost.process_index()`).
   """
-  active_processes = multiprocessing_options.active_processes
-  primary_host = multiprocessing_options.primary_host
-  if active_processes is not None:
-    if not active_processes:
-      raise ValueError(
-          'active_processes must be non-empty to create the root directory.'
-      )
-    if primary_host is not None and primary_host not in active_processes:
-      raise ValueError(
-          f'primary_host={primary_host} must be in'
-          f' active_processes={active_processes} to create the root directory.'
-      )
-    process_index = multihost.process_index()
-    if process_index not in active_processes:
-      raise ValueError(
-          f'Current process {process_index} must be in'
-          f' active_processes={active_processes} to create the root directory.'
-      )
-  directory = epath.Path(directory)
-  if not directory.exists() and multihost.is_primary_host(primary_host):
-    # exists_ok=True is required, see b/362903314.
-    directory.mkdir(
-        parents=True,
-        exist_ok=True,
-        mode=file_options.path_permission_mode if file_options else None,
-    )
-    logging.info('Created directory=%s', directory)
-  multihost.sync_global_processes(
-      multihost.unique_barrier_key(
-          'CheckpointManager:create_directory',
-          prefix=multiprocessing_options.barrier_sync_key_prefix,
-          # suffix=None,
+  root_directory.create(
+      epath.Path(directory),
+      primary_host=multiprocessing_options.primary_host,
+      active_processes=multiprocessing_options.active_processes,
+      barrier_sync_key_prefix=multiprocessing_options.barrier_sync_key_prefix,
+      path_permission_mode=(
+          file_options.path_permission_mode if file_options else None
       ),
-      timeout=multihost.coordination_timeout(),
-      processes=active_processes,
   )
 
 
@@ -1872,40 +1844,12 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     Returns:
       a list of CheckpointInfo, sorted by increasing step.
     """
-    if not self.directory.exists():
-      return []
-    start = time.time()
-    step_metadatas = self._step_name_format.find_all(self.directory)
-
-    def build_checkpoint_info(step_metadata):
-      if skip_metadata_read:
-        return CheckpointInfo(
-            step=step_metadata.step,
-            time=datetime.datetime.min,
-            metrics=None,
-        )
-      else:
-        return CheckpointInfo(
-            step=step_metadata.step,
-            time=step_metadata.commit_timestamp,
-            metrics=self.metrics(step_metadata.step),
-        )
-
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-      checkpoint_infos = list(
-          executor.map(build_checkpoint_info, step_metadatas)
-      )
-      checkpoint_infos.sort(key=lambda x: x.step)  # Prefer in-place sort.
-      jax.monitoring.record_event_duration_secs(
-          '/jax/checkpoint/read/load_all_step_metadata_duration_secs',
-          time.time() - start,
-      )
-      logging.info(
-          'Found %d checkpoint steps in %s',
-          len(checkpoint_infos),
-          self.directory,
-      )
-      return checkpoint_infos
+    return root_directory.load_checkpoint_infos(
+        self.directory,
+        self._step_name_format,
+        read_metrics=self.metrics,
+        skip_metadata_read=skip_metadata_read,
+    )
 
   def _add_checkpoint_info(self, step: int, metrics: Optional[PyTree]):
     checkpoint_time = datetime.datetime.now(tz=datetime.timezone.utc)
@@ -1926,46 +1870,21 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
   ):
     """Saves CheckpointManager level metadata, skips if already present."""
     if self._options.save_root_metadata:
-      if (
-          custom_metadata is not None
-          and not self._options.read_only
-          and utils.is_primary_host(self._multiprocessing_options.primary_host)
-      ):
-        self._metadata_dir.mkdir(parents=True, exist_ok=True)
-        file_path = self._root_metadata_file_path()
-        if not file_path.exists():  # May have been created by a previous run.
-          metadata_to_save = self._root_metadata.get()
-          if custom_metadata is not None:
-            metadata_to_save.custom_metadata = dict(custom_metadata)
-          self._blocking_metadata_store.write(
-              file_path, serialize_root_metadata(metadata_to_save)
-          )
-
-      multihost.sync_global_processes(
-          multihost.unique_barrier_key(
-              'CheckpointManager:save_root_metadata',
-              prefix=self._multiprocessing_options.barrier_sync_key_prefix,
-          ),
-          processes=self._multiprocessing_options.active_processes,
+      saved = root_directory.save_root_metadata(
+          self._metadata_dir,
+          None if self._options.read_only else custom_metadata,
+          write=self._blocking_metadata_store.write,
+          primary_host=self._multiprocessing_options.primary_host,
+          active_processes=self._multiprocessing_options.active_processes,
+          barrier_sync_key_prefix=self._multiprocessing_options.barrier_sync_key_prefix,
       )
+      if saved is not None:
+        self._root_metadata.get().custom_metadata = saved
 
   def _get_metrics(self, step: int) -> PyTree | None:
-    try:
-      # Use handler directly, since this happens in a background thread and
-      # barriers cannot be used. This usage pattern is not
-      # recommended in other contexts.
-      metrics = self._metrics_handler.restore(
-          self._get_read_step_directory(step, self.directory) / METRIC_ITEM_NAME
-      )
-      return metrics
-    except FileNotFoundError:
-      logging.log_first_n(
-          logging.INFO,
-          'Missing metrics for step %d',
-          1,  # log only once
-          step,
-      )
-      return None
+    return checkpoint_info.read_step_metrics(
+        self._get_read_step_directory(step, self.directory), step=step
+    )
 
   def _get_step_metadata(self, step: int) -> StepMetadata:
     step_metadata = self._checkpointer.metadata(
@@ -1995,23 +1914,13 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
   def _get_root_metadata(self) -> RootMetadata:
     if self._root_metadata.get().custom_metadata is None:
-      if self._metadata_dir.exists():
-        file_path = self._root_metadata_file_path()
-        if not file_path.exists():
-          logging.warning(
-              'New root metadata file not found in directory: %s. '
-              'Will try to read legacy file.',
-              self._metadata_dir,
-          )
-          file_path = self._root_metadata_file_path(legacy=True)
-        serialized_metadata = self._blocking_metadata_store.read(file_path)
-        if serialized_metadata is None:
-          raise IOError(f'Failed to read metadata from {file_path}')
-        self._root_metadata.set(
-            root_metadata_serialization.deserialize(serialized_metadata)
-        )
-      else:
+      root_metadata = root_directory.read_root_metadata(
+          self._metadata_dir, read=self._blocking_metadata_store.read
+      )
+      if root_metadata is None:
         self._root_metadata.get().custom_metadata = {}
+      else:
+        self._root_metadata.set(root_metadata)
     return self._root_metadata.get()
 
   @overload

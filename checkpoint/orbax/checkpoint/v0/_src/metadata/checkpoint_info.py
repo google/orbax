@@ -24,13 +24,18 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import json
 from typing import Any, Callable, Sequence
 
 from absl import logging
+from etils import epath
 import jax
 from orbax.checkpoint.v0._src import threading as threading_lib
 
 PyTree = Any
+
+# Name of the directory in a step, and of the file in it, holding its metrics.
+METRICS_ITEM_NAME = 'metrics'
 
 
 @dataclasses.dataclass
@@ -61,6 +66,23 @@ class CheckpointInfo:
 
   def __hash__(self) -> int:
     return hash((self.step, self.time))
+
+
+def read_step_metrics(step_directory: epath.Path, *, step: int) -> Any | None:
+  """Returns the metrics saved with a step, or None if there are none.
+
+  Reads the file directly, since this runs in background threads, where
+  barriers cannot be used.
+
+  Args:
+    step_directory: The directory of the step.
+    step: The step, for logging.
+  """
+  path = step_directory / METRICS_ITEM_NAME / METRICS_ITEM_NAME
+  if not path.exists():
+    logging.log_first_n(logging.INFO, 'Missing metrics for step %d', 1, step)
+    return None
+  return json.loads(path.read_text())
 
 
 class CheckpointInfos:

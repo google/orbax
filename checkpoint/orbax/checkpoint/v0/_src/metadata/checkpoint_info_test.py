@@ -16,8 +16,10 @@
 
 from concurrent import futures
 import datetime
+import json
 import time
 from absl.testing import absltest
+from etils import epath
 from orbax.checkpoint.v0._src.metadata import checkpoint_info
 
 CheckpointInfo = checkpoint_info.CheckpointInfo
@@ -25,6 +27,25 @@ CheckpointInfo = checkpoint_info.CheckpointInfo
 
 def build_info(step: int) -> CheckpointInfo:
   return CheckpointInfo(step=step, time=datetime.datetime.now(), metrics=None)
+
+
+class ReadStepMetricsTest(absltest.TestCase):
+
+  def test_read_step_metrics(self):
+    step_directory = epath.Path(self.create_tempdir().full_path)
+    metrics_directory = step_directory / checkpoint_info.METRICS_ITEM_NAME
+    metrics_directory.mkdir()
+    (metrics_directory / checkpoint_info.METRICS_ITEM_NAME).write_text(
+        json.dumps({"loss": 0.5})
+    )
+    self.assertEqual(
+        checkpoint_info.read_step_metrics(step_directory, step=1),
+        {"loss": 0.5},
+    )
+
+  def test_read_missing_step_metrics(self):
+    step_directory = epath.Path(self.create_tempdir().full_path)
+    self.assertIsNone(checkpoint_info.read_step_metrics(step_directory, step=1))
 
 
 class CheckpointInfoTest(absltest.TestCase):
