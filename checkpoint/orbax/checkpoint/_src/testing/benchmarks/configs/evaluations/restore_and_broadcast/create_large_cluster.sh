@@ -117,7 +117,6 @@ gcloud compute routers nats create "${NAT_CONFIG}" \
 export CLUSTER_ARGUMENTS="\
  --network=${NETWORK_NAME} \
  --subnetwork=${SUBNET_NAME} \
- --scopes=storage-full,gke-default \
  --enable-ip-alias \
  --master-ipv4-cidr 172.16.0.32/28 \
  --cluster-ipv4-cidr=10.224.0.0/12 \
@@ -126,7 +125,6 @@ export CLUSTER_ARGUMENTS="\
 "
 
 export TPU_NODEPOOL_ARGUMENTS="\
- --scopes=storage-full,gke-default \
  --enable-gvnic \
  --max-pods-per-node 15 \
  --disk-type=pd-standard \
