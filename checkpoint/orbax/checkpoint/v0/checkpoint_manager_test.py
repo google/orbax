@@ -2481,6 +2481,100 @@ class CheckpointManagerTest(
             latest_checkpoint_time, manager._latest_checkpoint_time
         )
 
+  def test_delete_waits_for_pending_async_save(self):
+    options = CheckpointManagerOptions(enable_async_checkpointing=True)
+    commit_started = threading.Event()
+    allow_commit_to_fail = threading.Event()
+
+    async def fail_on_commit(unused_tmpdir, *unused_args, **unused_kwargs):
+      commit_started.set()
+      await asyncio.to_thread(allow_commit_to_fail.wait, 5.0)
+      raise RuntimeError('simulated commit failure')
+
+    with CheckpointManager(self.directory, options=options) as manager:
+      manager.save(0, args=args.StandardSave(self.pytree))
+      manager.wait_until_finished()
+
+      with mock.patch.object(
+          atomicity, 'on_commit_callback', new=fail_on_commit
+      ):
+        manager.save(1, args=args.StandardSave(self.pytree))
+        self.assertTrue(commit_started.wait(timeout=5.0))
+
+        wait_started = threading.Event()
+        original_wait = manager._wait_until_finished
+
+        def track_wait():
+          wait_started.set()
+          original_wait()
+
+        with futures.ThreadPoolExecutor(max_workers=1) as executor:
+          with mock.patch.object(
+              manager, '_wait_until_finished', new=track_wait
+          ):
+            delete_future = executor.submit(manager.delete, 0)
+            did_wait = wait_started.wait(timeout=5.0)
+            allow_commit_to_fail.set()
+            if did_wait:
+              with self.assertRaisesRegex(
+                  RuntimeError, 'simulated commit failure'
+              ):
+                delete_future.result(timeout=5.0)
+            else:
+              delete_future.result(timeout=5.0)
+              with self.assertRaisesRegex(
+                  RuntimeError, 'simulated commit failure'
+              ):
+                manager.wait_until_finished()
+              self.fail('delete() did not wait for the pending save')
+
+      try:
+        manager.wait_until_finished()
+      except RuntimeError as error:
+        self.assertRegex(str(error), 'simulated commit failure')
+      self.assertEqual([0], manager.all_steps())
+      self.assertTrue((self.directory / '0').exists())
+      self.assertFalse((self.directory / '1').exists())
+
+  def test_delete_waits_before_removing_in_flight_async_save(self):
+    options = CheckpointManagerOptions(enable_async_checkpointing=True)
+    commit_started = threading.Event()
+    allow_commit_to_finish = threading.Event()
+    original_on_commit_callback = atomicity.on_commit_callback
+
+    async def delayed_commit(tmpdir, *args, **kwargs):
+      commit_started.set()
+      await asyncio.to_thread(allow_commit_to_finish.wait, 5.0)
+      return await original_on_commit_callback(tmpdir, *args, **kwargs)
+
+    with CheckpointManager(self.directory, options=options) as manager:
+      with mock.patch.object(
+          atomicity, 'on_commit_callback', new=delayed_commit
+      ):
+        manager.save(0, args=args.StandardSave(self.pytree))
+        self.assertTrue(commit_started.wait(timeout=5.0))
+
+        wait_started = threading.Event()
+        original_wait = manager._wait_until_finished
+
+        def track_wait():
+          wait_started.set()
+          original_wait()
+
+        with futures.ThreadPoolExecutor(max_workers=1) as executor:
+          with mock.patch.object(
+              manager, '_wait_until_finished', new=track_wait
+          ):
+            delete_future = executor.submit(manager.delete, 0)
+            try:
+              self.assertTrue(wait_started.wait(timeout=5.0))
+            finally:
+              allow_commit_to_finish.set()
+            delete_future.result(timeout=5.0)
+
+      self.assertEmpty(manager.all_steps())
+      self.assertFalse((self.directory / '0').exists())
+
   def test_failed_async_save_then_successful_save(self):
     options = CheckpointManagerOptions(
         max_to_keep=1,

@@ -1287,6 +1287,9 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
   def delete(self, step: int):
     """See superclass documentation.
 
+    Any pending asynchronous save is finished before deletion begins. A save
+    failure is raised and prevents the deletion.
+
     Delete can be run asynchronously if
     CheckpointManagerOptions.enable_background_delete is set to True.
 
@@ -1299,6 +1302,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     if self._options.read_only:
       logging.warning('%s is read only, delete will be skipped', self.directory)
       return
+    self._wait_until_finished()
     if step not in self.all_steps():
       raise FileNotFoundError(
           f'Requested deleting a non-existent step: {step}.'
