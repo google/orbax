@@ -647,6 +647,9 @@ class BasePyTreeCheckpointHandler(
 
     save_futures = []
     if multihost.is_primary_host(self._primary_host):
+      array_devices: tuple[jax.Device, ...] = ()
+      if self._array_dispatcher and self._array_metadata_store is not None:
+        array_devices = _array_devices(item)
       save_futures.append(
           future.CommitFutureAwaitingContractedSignals(
               self._write_metadata_after_commits(
@@ -656,9 +659,7 @@ class BasePyTreeCheckpointHandler(
                   use_ocdbt=self._use_ocdbt,
                   use_zarr3=self._use_zarr3,
                   array_dispatcher=self._array_dispatcher,
-                  array_devices=(
-                      _array_devices(item) if self._array_dispatcher else ()
-                  ),
+                  array_devices=array_devices,
               ),
               name='write_metadata_after_commits',
           )
