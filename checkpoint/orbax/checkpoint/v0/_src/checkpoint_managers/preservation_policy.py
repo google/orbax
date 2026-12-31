@@ -16,6 +16,8 @@
 
 import dataclasses
 import datetime
+import decimal
+import math
 from typing import Any, Callable, Dict, Protocol, Sequence, Set
 from absl import logging
 import numpy as np
@@ -291,9 +293,40 @@ class AnyPreservationPolicy(PreservationPolicy):
     return np.any(should_preserve_by_policy, axis=0).tolist()
 
 
+def is_nan_metric(metric: Any) -> bool:
+  """Returns True if `metric` is NaN or contains a NaN value."""
+  if isinstance(metric, (int, bool)):
+    return False
+  if isinstance(metric, float):
+    return math.isnan(metric)
+  if isinstance(metric, decimal.Decimal):
+    return metric.is_nan()
+  if isinstance(metric, (tuple, list)):
+    return any(is_nan_metric(item) for item in metric)
+  if isinstance(metric, (np.generic, np.ndarray)) or hasattr(
+      metric, "__array__"
+  ):
+    try:
+      return bool(np.any(np.isnan(metric)))
+    except (TypeError, ValueError):
+      return False
+  try:
+    return bool(math.isnan(metric))
+  except (TypeError, ValueError, OverflowError):
+    pass
+  try:
+    return bool(np.any(np.isnan(metric)))
+  except (TypeError, ValueError):
+    return False
+
+
 @dataclasses.dataclass(kw_only=True)
 class BestN(PreservationPolicy):
   """A policy that preserves the best checkpoints based on a best_fn.
+
+  Checkpoints whose metric evaluates to NaN are ranked strictly worse than any
+  checkpoint with a valid metric so NaN values never evict finite checkpoints
+  or corrupt sorting order.
 
   get_metric_fn:
     A function that accepts a nested tree of metrics and returns a scalar value
@@ -322,24 +355,26 @@ class BestN(PreservationPolicy):
       return [True] * len(checkpoints)
     if self.n == 0:
       return [False] * len(checkpoints)
-    indexed_checkpoints_with_metrics = [
-        (i, info)
-        for (i, info) in [(i, cp) for i, cp in enumerate(checkpoints)]
-        if info.metrics is not None
-    ]
-    indexed_checkpoints_without_metrics = [
-        (i, info)
-        for (i, info) in [(i, cp) for i, cp in enumerate(checkpoints)]
-        if info.metrics is None
-    ]
-    indexed_checkpoints_with_metrics = sorted(
-        indexed_checkpoints_with_metrics,
-        key=lambda item: self.get_metric_fn(item[1].metrics),
+    indexed_checkpoints_with_valid_metrics = []
+    indexed_checkpoints_with_nan_metrics = []
+    indexed_checkpoints_without_metrics = []
+    for i, info in enumerate(checkpoints):
+      if info.metrics is None:
+        indexed_checkpoints_without_metrics.append((i, info))
+      else:
+        metric = self.get_metric_fn(info.metrics)
+        if is_nan_metric(metric):
+          indexed_checkpoints_with_nan_metrics.append((i, info))
+        else:
+          indexed_checkpoints_with_valid_metrics.append((i, info, metric))
+    indexed_checkpoints_with_valid_metrics.sort(
+        key=lambda item: item[2],
         reverse=self.reverse,
     )
-    preserve_indices = [
-        i for i, _ in indexed_checkpoints_with_metrics[-self.n :]
-    ]
+    ranked_checkpoints = [
+        (i, info) for i, info in indexed_checkpoints_with_nan_metrics
+    ] + [(i, info) for i, info, _ in indexed_checkpoints_with_valid_metrics]
+    preserve_indices = [i for i, _ in ranked_checkpoints[-self.n :]]
     if self.keep_checkpoints_without_metrics:
       preserve_indices += [i for i, _ in indexed_checkpoints_without_metrics]
     preserve_indices_set = set(preserve_indices)

@@ -1573,6 +1573,75 @@ class CheckpointManagerTest(
         self.assertSameElements(kept_steps[step], manager.all_steps())
       self.wait_if_async(manager)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='min_mode_drops_nan',
+          best_mode='min',
+          max_to_keep=1,
+          steps_and_metrics=[(0, 1.0), (1, 0.25), (2, float('nan'))],
+          expected_steps=[1],
+          expected_best_step=1,
+      ),
+      dict(
+          testcase_name='max_mode_drops_nan',
+          best_mode='max',
+          max_to_keep=1,
+          steps_and_metrics=[(0, 0.6), (1, 0.95), (2, float('nan'))],
+          expected_steps=[1],
+          expected_best_step=1,
+      ),
+      dict(
+          testcase_name='min_mode_timsort_non_transitivity',
+          best_mode='min',
+          max_to_keep=2,
+          steps_and_metrics=[
+              (0, 1.0),
+              (1, 0.25),
+              (2, float('nan')),
+              (3, 100.0),
+          ],
+          expected_steps=[0, 1],
+          expected_best_step=1,
+      ),
+      dict(
+          testcase_name='all_nan_returns_none_best_step',
+          best_mode='min',
+          max_to_keep=2,
+          steps_and_metrics=[
+              (0, float('nan')),
+              (1, float('nan')),
+              (2, float('nan')),
+          ],
+          expected_steps=[1, 2],
+          expected_best_step=None,
+      ),
+  )
+  def test_save_best_nan_metrics(
+      self,
+      best_mode,
+      max_to_keep,
+      steps_and_metrics,
+      expected_steps,
+      expected_best_step,
+  ):
+    options = CheckpointManagerOptions(
+        best_fn=lambda metrics: metrics['metric'],
+        best_mode=best_mode,
+        max_to_keep=max_to_keep,
+    )
+    with CheckpointManager(self.directory, options=options) as manager:
+      for step, value in steps_and_metrics:
+        self.assertTrue(
+            manager.save(
+                step,
+                args=args.PyTreeSave(self.pytree),
+                metrics={'metric': value},
+            )
+        )
+        self.wait_if_async(manager)
+      self.assertSameElements(expected_steps, manager.all_steps())
+      self.assertEqual(expected_best_step, manager.best_step())
+
   def test_flax_train_state(self):
     """Test using flax model."""
 

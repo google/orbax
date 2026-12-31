@@ -1165,10 +1165,11 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
   def best_step(self) -> Optional[int]:
     """Returns the best step saved, as defined by `options.best_fn`.
 
-    Returns None if no steps have been saved.
+    Returns None if no steps have been saved, or if no saved steps have valid
+    (non-NaN) metrics.
 
     Returns:
-      A step (int) or None if no steps are present.
+      A step (int) or None if no steps with valid metrics are present.
     """
     if not self._track_best:
       return self.latest_step()
@@ -1943,6 +1944,8 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     """Sorts `checkpoints` in order of increasing metric quality.
 
     Checkpoints without corresponding metrics set will be at the beginning.
+    Checkpoints whose metric evaluates to NaN are excluded from the sorted
+    result.
 
     Args:
       checkpoints: CheckpointInfos to sort.
@@ -1951,14 +1954,24 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       Tuple of CheckpointInfo lists:
       (checkpoints_without_metrics, checkpoints_sorted_by_metrics)
     """
-    without_metrics = [info for info in checkpoints if info.metrics is None]
-    with_metrics = [info for info in checkpoints if info.metrics is not None]
+    without_metrics = []
+    with_valid_metrics = []
+    for info in checkpoints:
+      if info.metrics is None:
+        without_metrics.append(info)
+        continue
+      metric = self._options.best_fn(  # pyrefly: ignore[not-callable]
+          info.metrics
+      )
+      if preservation_policy_lib.is_nan_metric(metric):
+        continue
+      with_valid_metrics.append((info, metric))
 
-    return without_metrics, sorted(
-        with_metrics,
-        key=lambda info: self._options.best_fn(info.metrics),  # pyrefly: ignore[not-callable]
+    with_valid_metrics.sort(
+        key=lambda item: item[1],
         reverse=(self._options.best_mode == 'min'),
     )
+    return without_metrics, [info for info, _ in with_valid_metrics]
 
   def _get_old_steps_to_remove(self) -> List[int]:
     """Returns checkpoints that should be deleted."""
