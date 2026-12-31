@@ -1751,6 +1751,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     Raises:
       FileNotFoundError: If no steps are found in the directory.
     """
+    self._wait_for_pending_step(step, directory)
     if step is None:
       if directory is None:
         step = self.latest_step()
@@ -1971,6 +1972,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       return None
 
   def _get_step_metadata(self, step: int) -> StepMetadata:
+    self._wait_for_pending_step(step)
     step_metadata = self._checkpointer.metadata(
         self._get_read_step_directory(step, self.directory),
     )
@@ -2087,6 +2089,17 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     this method will wait until each of these checkpointers is finished.
     """
     self._wait_until_finished_impl(manual=True)
+
+  def _wait_for_pending_step(
+      self, step: int | None, directory: epath.PathLike | None = None
+  ) -> None:
+    """Waits for a requested save before looking up its finalized directory."""
+    if directory is not None and epath.Path(directory) != self.directory:
+      return
+    # A save updates the cached step list before committing the directory.
+    # Finalization can also roll back that list, so resolve latest afterwards.
+    if step is None or step == self._in_progress_step():
+      self._wait_until_finished()
 
   def _wait_until_finished(self):
     """Like `wait_until_finished()`, but for internal callers.

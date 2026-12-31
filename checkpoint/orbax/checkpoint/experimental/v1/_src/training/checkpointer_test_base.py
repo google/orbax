@@ -617,6 +617,21 @@ class CheckpointerTestBase:
         ):
           response.result()
 
+    @parameterized.parameters('load', 'metadata', 'checkpointables_metadata')
+    def test_read_reports_failed_async_save(self, operation):
+      with Checkpointer(self.directory) as checkpointer:
+        with mock.patch.object(
+            atomicity,
+            'on_commit_callback',
+            side_effect=RuntimeError('commit failed'),
+        ):
+          response = checkpointer.save_async(0, self.pytree)
+          self.assertIsNotNone(response)
+          with self.assertRaisesRegex(RuntimeError, 'commit failed'):
+            getattr(checkpointer, operation)()
+          with self.assertRaisesRegex(RuntimeError, 'commit failed'):
+            response.result()
+
     def test_close(self):
       checkpointer = Checkpointer(self.directory)
       step_path = self.directory / '0'

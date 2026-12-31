@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reads of a pending checkpoint now wait for its asynchronous save before
+  looking up the step directory in `CheckpointManager` and v1
+  `training.Checkpointer`.
 - #v1 `load` and `load_checkpointables` now resolve `AbstractMesh` shardings
   to the active concrete mesh when given a `CheckpointMetadata` object, not
   only raw abstract PyTrees.
