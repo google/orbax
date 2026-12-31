@@ -154,6 +154,20 @@ class UtilsTest(parameterized.TestCase):
   def test_to_flat_dict(self, tree, expected):
     self.assertDictEqual(expected, tree_utils.to_flat_dict(tree))
 
+  def test_to_flat_dict_rejects_colliding_joined_keys(self):
+    tree = {'train': {'loss': 0.3}, 'train/loss': 0.7}
+    with self.assertRaisesRegex(ValueError, 'train/loss'):
+      tree_utils.to_flat_dict(tree, sep='/')
+
+    self.assertEqual(
+        tree_utils.to_flat_dict(tree),
+        {('train', 'loss'): 0.3, ('train/loss',): 0.7},
+    )
+    self.assertEqual(
+        tree_utils.to_flat_dict(tree, sep='.'),
+        {'train.loss': 0.3, 'train/loss': 0.7},
+    )
+
   @parameterized.parameters(
       ({'a': 1, 'b': {'d': 2}}, {('a',): 1, ('b', 'd'): 2}),
       ({'x': ['foo', 'bar']}, {('x', '0'): 'foo', ('x', '1'): 'bar'}),

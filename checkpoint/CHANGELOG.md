@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `tree.to_flat_dict` raises `ValueError` when joining paths with a separator
+  would overwrite an existing key.
+
 - #v1 `load` and `load_checkpointables` now resolve `AbstractMesh` shardings
   to the active concrete mesh when given a `CheckpointMetadata` object, not
   only raw abstract PyTrees.
