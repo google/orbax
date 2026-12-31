@@ -90,9 +90,12 @@ class SafetensorsLayoutTest(
           np.float16,
           np.float32,
           np.float64,
+          np.complex64,
           np.bool_,
           jax.numpy.bfloat16,
           jax.numpy.float8_e4m3fn,
+          jax.numpy.float8_e4m3fnuz,
+          jax.numpy.float8_e5m2fnuz,
           jax.numpy.float8_e8m0fnu,
       ]
   )
@@ -104,6 +107,8 @@ class SafetensorsLayoutTest(
     )
     if dtype == np.bool_:
       arr = np.array([True, False, True, False])
+    elif dtype == np.complex64:
+      arr = np.array([1 + 2j, -3 + 4j, 5 - 0.5j, 0 + 0j], dtype=np.complex64)
     else:
       arr = np.arange(8, dtype=dtype)
 
@@ -111,6 +116,8 @@ class SafetensorsLayoutTest(
     np_save_file(obj_to_save, test_path)
 
     layout = SafetensorsLayout()
+    metadata = await layout.metadata(test_path, None)
+    self.assertEqual(metadata.metadata['x'].dtype, np.dtype(dtype))
     restore_fn = await layout.load(test_path)
     pytree = await restore_fn
 
