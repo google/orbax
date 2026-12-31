@@ -238,6 +238,15 @@ class PreservationPolicyTest(parameterized.TestCase):
           interval_steps=1, max_to_keep=max_to_keep
       )
 
+  @parameterized.parameters(0, -1)
+  def test_every_n_steps_closest_policy_invalid_max_to_keep_raises_error(
+      self, max_to_keep
+  ):
+    with self.assertRaises(ValueError):
+      preservation_policy_lib.EveryNStepsClosest(
+          interval_steps=1, max_to_keep=max_to_keep
+      )
+
   @parameterized.parameters(
       dict(
           steps=[0, 2, 3],
