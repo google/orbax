@@ -2255,6 +2255,30 @@ class PyTreeHandlerTest(
       restored = restore_handler.load(self.directory, reference_item)
       test_utils.assert_tree_equal(self, expected, restored)
 
+  @parameterized.product(use_ocdbt=(True, False))
+  def test_partial_restore_with_omission_and_placeholder(self, use_ocdbt: bool):
+    with handler_with_options(use_ocdbt=use_ocdbt) as save_handler:
+      save_handler.save(self.directory, self.pytree)
+
+    reference_item = jax.tree.map(lambda x: x, self.abstract_pytree)
+    reference_item['b'] = PLACEHOLDER
+    del reference_item['c']['e']
+    del reference_item['x']
+    reference_item['z'] = PLACEHOLDER
+    expected = {
+        'a': self.pytree['a'],
+        'b': PLACEHOLDER,
+        'c': {'a': self.pytree['c']['a']},
+        'y': self.pytree['y'],
+        'z': PLACEHOLDER,
+    }
+
+    with handler_with_options(
+        use_ocdbt=use_ocdbt, partial_load=True
+    ) as restore_handler:
+      restored = restore_handler.load(self.directory, reference_item)
+      test_utils.assert_tree_equal(self, expected, restored)
+
   @parameterized.product(use_zarr3=(True, False), use_ocdbt=(True, False))
   def test_custom_leaf_handler(self, use_zarr3: bool, use_ocdbt: bool):
 

@@ -3104,6 +3104,39 @@ class PyTreeCheckpointHandlerTest(
       )
       test_utils.assert_tree_equal(self, expected, restored)
 
+  @parameterized.product(use_ocdbt=(True, False))
+  def test_partial_restore_with_omission_and_placeholder(self, use_ocdbt: bool):
+    with self.ocdbt_checkpoint_handler(
+        use_ocdbt=use_ocdbt,
+        array_metadata_store=array_metadata_store_lib.Store(),
+    ) as handler:
+      handler.save(self.directory, args=PyTreeSaveArgs(self.pytree))
+      restore_args = jax.tree.map(
+          lambda arr: ArrayRestoreArgs(sharding=arr.sharding), self.pytree
+      )
+      restore_args['z'] = ArrayRestoreArgs()
+      reference_item = {
+          'a': 0,
+          'b': PLACEHOLDER,
+          'c': {'a': 0},
+          'z': PLACEHOLDER,
+      }
+      expected = {
+          'a': self.pytree['a'],
+          'b': PLACEHOLDER,
+          'c': {'a': self.pytree['c']['a']},
+          'z': PLACEHOLDER,
+      }
+      restored = handler.restore(
+          self.directory,
+          args=PyTreeRestoreArgs(
+              item=reference_item,
+              restore_args=restore_args,
+              partial_restore=True,
+          ),
+      )
+      test_utils.assert_tree_equal(self, expected, restored)
+
 
 if __name__ == '__main__':
   multiprocess_test.main()
