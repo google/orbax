@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CheckpointManager.delete()` waits for an in-flight asynchronous save to
+  finish before deleting a checkpoint.
 - #v1 `load` and `load_checkpointables` now resolve `AbstractMesh` shardings
   to the active concrete mesh when given a `CheckpointMetadata` object, not
   only raw abstract PyTrees.
