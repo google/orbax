@@ -2542,10 +2542,12 @@ class CheckpointManagerTest(
     allow_commit_to_finish = threading.Event()
     original_on_commit_callback = atomicity.on_commit_callback
 
-    async def delayed_commit(tmpdir, *args, **kwargs):
+    async def delayed_commit(tmpdir, *, checkpoint_start_time):
       commit_started.set()
       await asyncio.to_thread(allow_commit_to_finish.wait, 5.0)
-      return await original_on_commit_callback(tmpdir, *args, **kwargs)
+      return await original_on_commit_callback(
+          tmpdir, checkpoint_start_time=checkpoint_start_time
+      )
 
     with CheckpointManager(self.directory, options=options) as manager:
       with mock.patch.object(
