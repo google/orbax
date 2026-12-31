@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import datetime
+import threading
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -150,6 +152,34 @@ class TelemetryTest(parameterized.TestCase):
             mock.call('/jax/orbax/write/blocking_wait_prev_duration_secs', 2.0),
         ],
     )
+
+  @parameterized.parameters(True, False)
+  def test_record_wait_duration(self, manual):
+    with mock.patch.object(time, 'time', return_value=12.0):
+      duration = telemetry.record_wait_duration(10.0, manual=manual)
+    self.assertEqual(duration, 2.0)
+    expected = [
+        mock.call('/jax/checkpoint/write/wait_for_prev_duration_secs', 2.0)
+    ]
+    if manual:
+      expected.append(
+          mock.call(
+              '/jax/orbax/write/manual_wait_until_finished_duration_secs', 2.0
+          )
+      )
+    self.assertSequenceEqual(self.record_duration.call_args_list, expected)
+
+  def test_record_wait_duration_ignores_background_threads(self):
+    durations = []
+    thread = threading.Thread(
+        target=lambda: durations.append(
+            telemetry.record_wait_duration(time.time() - 1, manual=True)
+        )
+    )
+    thread.start()
+    thread.join()
+    self.assertEqual(durations, [0.0])
+    self.record_duration.assert_not_called()
 
 
 if __name__ == '__main__':

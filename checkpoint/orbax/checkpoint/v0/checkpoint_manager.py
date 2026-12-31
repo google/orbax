@@ -38,12 +38,12 @@ from orbax.checkpoint.v0._src import threading as threading_lib
 from orbax.checkpoint.v0._src.checkpoint_managers import policy_checkpoint_info
 from orbax.checkpoint.v0._src.checkpoint_managers import preservation_policy as preservation_policy_lib
 from orbax.checkpoint.v0._src.checkpoint_managers import save_decision_policy as save_decision_policy_lib
+from orbax.checkpoint.v0._src.checkpoint_managers import save_finalization
 from orbax.checkpoint.v0._src.checkpoint_managers import telemetry
 from orbax.checkpoint.v0._src.checkpointers import abstract_checkpointer
 from orbax.checkpoint.v0._src.checkpointers import async_checkpointer
 from orbax.checkpoint.v0._src.checkpointers import checkpointer as checkpointer_lib
 from orbax.checkpoint.v0._src.futures import future
-from orbax.checkpoint.v0._src.futures import signaling_client
 from orbax.checkpoint.v0._src.futures import synchronization
 from orbax.checkpoint.v0._src.handlers import checkpoint_handler
 from orbax.checkpoint.v0._src.handlers import composite_checkpoint_handler
@@ -117,86 +117,6 @@ class StepAlreadyExistsError(ValueError):
   """Raised when a step is already present for a save request."""
 
   pass
-
-
-class _FinalizeThread(threading.Thread):
-  """Thread wrapper that raises an exception if encountered."""
-
-  exception = None
-
-  def __init__(
-      self,
-      step: int,
-      target: Callable[..., object],
-      name: str,
-      args=(),
-      kwargs=None,
-      *,
-      daemon=None,
-  ):
-    super().__init__(
-        target=target,
-        name=name,
-        args=args,
-        kwargs=kwargs,
-        daemon=daemon,
-    )
-    self._step = step
-    self._lock = threading.Lock()
-    self._cancelled = False
-    self._finalizing = False
-    self._cancel_handled = False
-    self._thread_local = threading.local()
-
-  def step(self) -> int:
-    return self._step
-
-  def try_cancel(self) -> bool:
-    """Marks the thread as cancelled if finalization has not yet begun."""
-    with self._lock:
-      if self._cancelled or self._finalizing:
-        return False
-      self._cancelled = True
-      return True
-
-  def try_begin_finalize(self) -> bool:
-    """Marks finalization as begun if the thread has not been cancelled."""
-    with self._lock:
-      if self._cancelled:
-        return False
-      self._finalizing = True
-      return True
-
-  def cancel(self) -> None:
-    with self._lock:
-      self._cancelled = True
-
-  def is_cancelled(self) -> bool:
-    with self._lock:
-      return self._cancelled
-
-  def is_cancel_handled(self) -> bool:
-    return self._cancel_handled
-
-  def mark_cancel_handled(self) -> None:
-    self._cancel_handled = True
-
-  def run(self):
-    try:
-      super().run()
-    except BaseException as e:  # pylint:disable=broad-exception-caught
-      self.exception = e
-
-  def join(self, *args, **kwargs):
-    super().join(*args, **kwargs)
-
-    # Keep track of whether the calling thread should raise the exception.
-    if not hasattr(self._thread_local, 'should_raise'):
-      self._thread_local.should_raise = True
-    if self.exception and self._thread_local.should_raise:
-      # Each thread should only raise once.
-      self._thread_local.should_raise = False
-      raise self.exception
 
 
 @dataclasses.dataclass
@@ -970,8 +890,9 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
     self._maybe_save_root_metadata(metadata)
 
-    # TODO: b/359854428 - Move Finalize biz logic to a separate class/module.
-    self._finalize_thread = threading_lib.OptionalRef[_FinalizeThread]()
+    self._finalize_thread = threading_lib.OptionalRef[
+        save_finalization.FinalizeThread
+    ]()
     # True while the current save is a preemption save. It is set after `save()`
     # waits for the previous save to finish, so only one save is ever in flight
     # and the flag always belongs to the current save.
@@ -1318,10 +1239,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
     )
 
   def _in_progress_step(self) -> int | None:
-    finalize_thread = self._finalize_thread.get()
-    if finalize_thread is None or finalize_thread.is_cancel_handled():
-      return None
-    return finalize_thread.step()
+    return save_finalization.in_progress_step(self._finalize_thread.get())
 
   def should_save(self, step: int) -> bool:
     """Returns True if a checkpoint should be saved for the current step.
@@ -1732,43 +1650,19 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         processes=self._multiprocessing_options.active_processes,
     )
 
-    current_thread = threading.current_thread()
     if is_async_checkpointer(self._checkpointer):
-
-      def launch_finalize_thread() -> _FinalizeThread:
-        is_finalize_in_progress = self._finalize_thread.map(
-            lambda t: t is not None and t.is_alive()
-        )
-        assert not is_finalize_in_progress, (
-            'Save finalization already in progress for'
-            f' step={self._finalize_thread.get_not_none().step()}'
-        )
-        finalize_thread_name = 'save_finalize'
-        logging.info(
-            '[process=%s][thread=%s][step=%s] Starting CheckpointManager Save'
-            ' Finalize thread=%s',
-            process_index,
-            current_thread.name,
-            step,
-            finalize_thread_name,
-        )
-        finalize_thread = _FinalizeThread(
-            step=step,
-            name=finalize_thread_name,
-            target=self._finalize,
-            args=(step, steps_to_remove),
-        )
-        finalize_thread.start()
-        return finalize_thread
-
-      self._finalize_thread.set_from(launch_finalize_thread)
-
+      save_finalization.start(
+          self._finalize_thread,
+          step=step,
+          target=self._finalize,
+          args=(step, steps_to_remove),
+      )
     else:
       self._finalize(step, steps_to_remove)
       logging.info(
           '[process=%s][thread=%s][step=%s] Finished synchronous save.',
           process_index,
-          current_thread.name,
+          threading.current_thread().name,
           step,
       )
 
@@ -2210,78 +2104,27 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
         as opposed to the automatic wait inside `save()` or `close()`.
     """
     start_time = time.time()
-    process_index = multihost.process_index()
-    current_thread = threading.current_thread()
-    finalize_thread_name = None
-    step = None
-
     try:
-      if self._finalize_thread.map(
-          lambda t: t is None or (not t.is_alive() and t.exception is None)
-      ):
-        logging.info(
-            '[process=%s][thread=%s][wait_until_finished] No Save Finalize'
-            ' thread to wait for. Returning.',
-            process_index,
-            current_thread.name,
-        )
-        return
-
-      step = self._finalize_thread.get_not_none().step()
-      finalize_thread_name = self._finalize_thread.get_not_none().name
-
-      logging.info(
-          '[process=%s][thread=%s][step=%s][wait_until_finished] Waiting for'
-          ' Save Finalize thread (%s) to complete.',
-          process_index,
-          current_thread.name,
-          step,
-          finalize_thread_name,
-      )
-      # Let all threads join and wait for the finalize thread to complete.
-      # Don't call join() with a lock otherwise we will end up serializing the
-      # access to the finalize thread.
-      self._finalize_thread.get_not_none().join()
-      logging.info(
-          '[process=%s][thread=%s][step=%s][wait_until_finished] Done'
-          ' waiting for Save Finalize thread (%s) running at step=%d.',
-          process_index,
-          current_thread.name,
-          step,
-          finalize_thread_name,
-          step,
-      )
-    except BaseException:  # pylint:disable=broad-exception-caught
-      logging.exception(
-          '[process=%s][thread=%s][step=%s][wait_until_finished] Save'
-          ' Finalize thread (%s) failed.',
-          process_index,
-          current_thread.name,
-          step,
-          finalize_thread_name,
-      )
       # `save()` already added the failed step and pruned old steps from the
       # in-memory view, but old steps are only deleted from disk after a
-      # successful finalize. Restore the view from before the failed save.
-      self._checkpoints.set(self._prior_checkpoints)
-      self._latest_checkpoint_time = self._prior_checkpoint_time
-      raise
+      # successful finalize. If it failed, restore the view from before the
+      # failed save.
+      save_finalization.wait(
+          self._finalize_thread, on_failure=self._restore_prior_checkpoints
+      )
     finally:
-      duration = time.time() - start_time
-      if duration > 0 and current_thread is threading.main_thread():
-        jax.monitoring.record_event_duration_secs(
-            '/jax/checkpoint/write/wait_for_prev_duration_secs',
-            duration,
-        )
-        self._wait_for_prev_save_duration += duration
-        if manual:
-          # Explicit user call (e.g. before eval or restore), as opposed to the
-          # automatic wait inside `save()` (recorded as
-          # /jax/orbax/write/blocking_wait_prev_duration_secs) or `close()`.
-          jax.monitoring.record_event_duration_secs(
-              '/jax/orbax/write/manual_wait_until_finished_duration_secs',
-              duration,
-          )
+      # An explicit user call (`manual`), e.g. before eval or restore, is also
+      # recorded as /jax/orbax/write/manual_wait_until_finished_duration_secs,
+      # unlike the automatic wait inside `save()` (recorded as
+      # /jax/orbax/write/blocking_wait_prev_duration_secs) or `close()`.
+      self._wait_for_prev_save_duration += telemetry.record_wait_duration(
+          start_time, manual=manual
+      )
+
+  def _restore_prior_checkpoints(self) -> None:
+    """Restores the checkpoints from before the latest save."""
+    self._checkpoints.set(self._prior_checkpoints)
+    self._latest_checkpoint_time = self._prior_checkpoint_time
 
   def is_saving_in_progress(self) -> bool:
     """Returns whether a checkpoint save is in progress."""
@@ -2317,39 +2160,12 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       return
     finalize_thread.mark_cancel_handled()
     in_flight_step = finalize_thread.step()
-    is_primary_host = multihost.is_primary_host(
-        self._multiprocessing_options.primary_host
-    )
-    was_cancelled = False
-    if is_primary_host:
-      was_cancelled = finalize_thread.try_cancel()
-    if (
-        not multihost.should_skip_process_sync(
-            self._multiprocessing_options.active_processes
-        )
-        and self._multiprocessing_options.primary_host is not None
+    if not save_finalization.agree_to_cancel(
+        finalize_thread,
+        primary_host=self._multiprocessing_options.primary_host,
+        active_processes=self._multiprocessing_options.active_processes,
+        signals_namespace=self._signals_namespace,
     ):
-      client = signaling_client.get_signaling_client()
-      operation_id = synchronization.OperationIdGenerator.next_operation_id()
-      cancel_barrier_key = (
-          f'{self._signals_namespace}_checkpoint_manager_cancel_'
-          f'{operation_id}_{in_flight_step}/'
-      )
-      if is_primary_host:
-        client.key_value_set(
-            cancel_barrier_key,
-            str(int(was_cancelled)),
-            allow_overwrite=True,
-        )
-      was_cancelled = bool(
-          int(
-              client.blocking_key_value_get(
-                  cancel_barrier_key,
-                  timeout_secs=multihost.coordination_timeout(),
-              )
-          )
-      )
-    if not was_cancelled:
       self._wait_until_finished()
       logging.info(
           '[process=%s] CheckpointManager.cancel() called with no save in'
@@ -2367,8 +2183,7 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
       self._checkpointer.cancel()
     self._wait_until_finished()
     self._checkpoint_deleter.delete(in_flight_step)
-    self._checkpoints.set(self._prior_checkpoints)
-    self._latest_checkpoint_time = self._prior_checkpoint_time
+    self._restore_prior_checkpoints()
 
   def _finalize_checkpoint(self, step: int):
     """Executes final actions just before the checkpoint write completes.
@@ -2412,52 +2227,24 @@ class CheckpointManager(AbstractCheckpointManager, epy.ContextManager):
 
   def _finalize(self, step: int, steps_to_remove: List[int]):
     """Finalizes individual items and starts garbage collection."""
-    process_index = multihost.process_index()
-    current_thread = threading.current_thread()
-    try:
+
+    def wait_for_save():
       self._non_blocking_metadata_store.wait_until_finished()
       self._wait_for_checkpointers()
-      finalize_thread = self._finalize_thread.get()
-      if (
-          finalize_thread is not None
-          and not finalize_thread.try_begin_finalize()
-      ):
-        logging.info(
-            '[process=%s][thread=%s][step=%s] Checkpoint save was cancelled;'
-            ' skipping finalization and garbage collection.',
-            process_index,
-            current_thread.name,
-            step,
-        )
-        return
-      # If an error is encountered while waiting for commit futures to complete,
-      # we will not proceed past this point.
-      self._finalize_checkpoint(step)
-      remove_steps_start_time = time.time()
-      self._checkpoint_deleter.delete_steps(steps_to_remove)
-      jax.monitoring.record_event_duration_secs(
-          '/jax/checkpoint/write/remove_steps_duration_secs',
-          time.time() - remove_steps_start_time,
+
+    try:
+      save_finalization.finalize(
+          step,
+          steps_to_remove,
+          finalize_thread=self._finalize_thread,
+          wait_for_save=wait_for_save,
+          finalize_checkpoint=self._finalize_checkpoint,
+          checkpoint_deleter=self._checkpoint_deleter,
+          save_progress_tracker=self._save_progress_tracker,
       )
     finally:
       # Clear the flag on every path, including a cancelled or failed save.
       self._saving_on_preemption_step = False
-      logging.info(
-          '[process=%s][thread=%s][step=%s] CheckpointManager Save Finalize is'
-          ' syncing with other hosts...',
-          process_index,
-          current_thread.name,
-          step,
-      )
-      # Set save in progress does a barrier sync so we don't need to do it here.
-      self._save_progress_tracker.set(False)
-      logging.info(
-          '[process=%s][thread=%s][step=%s] CheckpointManager Save Finalize is'
-          ' done on all hosts.',
-          process_index,
-          current_thread.name,
-          step,
-      )
       # This time is tracked for metric purposes only.
       self._last_save_time = time.time()
 
