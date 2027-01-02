@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import asyncio
+from concurrent import futures
 import io
+import threading
 import unittest
 from unittest import mock
 
@@ -22,7 +24,6 @@ from absl.testing import parameterized
 from etils import epath
 import jax
 import numpy as np
-from orbax.checkpoint.v0._src.serialization import limits
 from orbax.checkpoint.experimental.v1._src.context import context as context_lib
 from orbax.checkpoint.experimental.v1._src.context import options as options_lib
 from orbax.checkpoint.experimental.v1._src.layout import checkpoint_layout
@@ -30,6 +31,7 @@ from orbax.checkpoint.experimental.v1._src.layout import safetensors_layout
 from orbax.checkpoint.experimental.v1._src.metadata import types as metadata_types
 from orbax.checkpoint.experimental.v1._src.path import types
 from orbax.checkpoint.experimental.v1._src.saving import saving
+from orbax.checkpoint.v0._src.serialization import limits
 import safetensors.numpy
 
 SafetensorsLayout = safetensors_layout.SafetensorsLayout
@@ -1131,6 +1133,204 @@ class SingleHostOneReadInvariantTest(
         for i in range(8)
     }
     self.assertEqual(await self._count_reads_during_load(abstract_state), 1)
+
+
+class ReadExecutorAndChunkDefaultsTest(
+    unittest.IsolatedAsyncioTestCase, parameterized.TestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    self.addCleanup(safetensors_layout._shutdown_read_executor)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='gcs_uri',
+          path_str='gs://bucket/ckpt',
+          expected_remote=True,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_REMOTE_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='s3_uri',
+          path_str='s3://bucket/ckpt',
+          expected_remote=True,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_REMOTE_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='azure_uri',
+          path_str='az://container/ckpt',
+          expected_remote=True,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_REMOTE_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='tmp_local',
+          path_str='/tmp/ckpt',
+          expected_remote=False,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='shm_local',
+          path_str='/dev/shm/ckpt',
+          expected_remote=False,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='relative_local',
+          path_str='relative/ckpt',
+          expected_remote=False,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='windows_drive_local',
+          path_str=r'C:\ckpt',
+          expected_remote=False,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_READ_CHUNK_BYTES,
+      ),
+  )
+  def test_default_read_chunk_bytes(
+      self,
+      path_str: str,
+      expected_remote: bool,
+      expected_chunk_bytes: int,
+  ):
+    path = epath.Path(path_str)
+    self.assertEqual(safetensors_layout._is_remote_path(path), expected_remote)
+    self.assertEqual(
+        safetensors_layout._default_read_chunk_bytes(path),
+        expected_chunk_bytes,
+    )
+
+  def test_get_read_executor_is_singleton_across_loops(self):
+    exec1 = safetensors_layout._get_read_executor()
+    self.assertIsInstance(exec1, futures.ThreadPoolExecutor)
+    self.assertEqual(
+        exec1._max_workers, safetensors_layout._DEFAULT_READ_THREADS
+    )
+    self.assertIs(safetensors_layout._get_read_executor(), exec1)
+
+    async def get_in_loop() -> futures.ThreadPoolExecutor:
+      return safetensors_layout._get_read_executor()
+
+    for _ in range(2):
+      loop = asyncio.new_event_loop()
+      try:
+        self.assertIs(loop.run_until_complete(get_in_loop()), exec1)
+      finally:
+        loop.close()
+
+  def test_shutdown_read_executor_clears_and_recreates(self):
+    exec1 = safetensors_layout._get_read_executor()
+    safetensors_layout._shutdown_read_executor()
+    self.assertIsNone(safetensors_layout._read_executor)
+    exec2 = safetensors_layout._get_read_executor()
+    self.assertIsNot(exec1, exec2)
+    self.assertEqual(
+        exec2._max_workers, safetensors_layout._DEFAULT_READ_THREADS
+    )
+
+  async def test_read_chunk_runs_on_dedicated_executor(self):
+    observed_threads: list[str] = []
+
+    def fake_read_chunk_into(path, chunk, buffers):
+      del path, chunk, buffers
+      observed_threads.append(threading.current_thread().name)
+
+    with mock.patch.object(
+        safetensors_layout,
+        '_read_chunk_into',
+        side_effect=fake_read_chunk_into,
+        autospec=True,
+    ):
+      await safetensors_layout._read_chunk(
+          epath.Path('/tmp/unused.safetensors'),
+          safetensors_layout._ChunkRead(offset=0, length=4, writes=()),
+          limits.LimitInFlightBytes(1024),
+          safetensors_layout._ReadBuffers(16, 1),
+      )
+
+    self.assertLen(observed_threads, 1)
+    self.assertStartsWith(observed_threads[0], 'orbax_safetensors_read')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='local_default',
+          path_str='/tmp/ckpt/model.safetensors',
+          configured_chunk_bytes=None,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='remote_default',
+          path_str='gs://bucket/ckpt/model.safetensors',
+          configured_chunk_bytes=None,
+          expected_chunk_bytes=safetensors_layout._DEFAULT_REMOTE_READ_CHUNK_BYTES,
+      ),
+      dict(
+          testcase_name='remote_explicit_override',
+          path_str='gs://bucket/ckpt/model.safetensors',
+          configured_chunk_bytes=64 * 1024 * 1024,
+          expected_chunk_bytes=64 * 1024 * 1024,
+      ),
+      dict(
+          testcase_name='local_explicit_override',
+          path_str='/tmp/ckpt/model.safetensors',
+          configured_chunk_bytes=16 * 1024 * 1024,
+          expected_chunk_bytes=16 * 1024 * 1024,
+      ),
+  )
+  async def test_load_selects_chunk_bytes_and_honors_override(
+      self,
+      path_str: str,
+      configured_chunk_bytes: int | None,
+      expected_chunk_bytes: int,
+  ):
+    path = epath.Path(path_str)
+    file_index = {
+        'a': safetensors_layout._FileEntry(
+            path=path,
+            info={'dtype': 'F32', 'shape': [4], 'data_offsets': [0, 16]},
+            data_start=0,
+        )
+    }
+    observed_chunk_bytes: list[int] = []
+
+    async def fake_read_file(
+        file_path,
+        reads,
+        byte_budget,
+        max_over_read_ratio,
+        chunk_bytes,
+        on_ready=None,
+        buffers=None,
+    ):
+      del file_path, reads, byte_budget, max_over_read_ratio, buffers
+      observed_chunk_bytes.append(chunk_bytes)
+      if on_ready is not None:
+        on_ready(0)
+      return safetensors_layout._ReadStats(
+          needed_bytes=16, read_bytes=16, num_reads=1, num_gets=1
+      )
+
+    layout = SafetensorsLayout()
+    with (
+        mock.patch.object(
+            layout, '_build_file_index', return_value=file_index, autospec=True
+        ),
+        mock.patch.object(
+            safetensors_layout,
+            '_read_file',
+            side_effect=fake_read_file,
+            autospec=True,
+        ),
+        context_lib.Context(
+            safetensors_options=options_lib.SafetensorsOptions(
+                read_chunk_bytes=configured_chunk_bytes,
+            ),
+        ),
+    ):
+      restore_fn = await layout.load(path)
+      await restore_fn
+
+    self.assertEqual(observed_chunk_bytes, [expected_chunk_bytes])
 
 
 if __name__ == '__main__':
