@@ -473,9 +473,21 @@ class CheckpointManager(
             'At least one host failed Local/P2P restore or step not available'
             ' in P2P. All hosts falling back to persistent storage.'
         )
-      step, restored = self._restore_from_persistent_storage(
-          step if use_persistent else None, args
-      )
+      requested_step = step
+      if not use_persistent and (
+          step not in self._persistent_manager.all_steps()
+      ):
+        # The requested step is not in persistent storage either; fall back to
+        # the latest persistent step.
+        step = None
+      step, restored = self._restore_from_persistent_storage(step, args)
+      if step != requested_step:
+        logging.warning(
+            'Requested step %d is not available in local, P2P or persistent'
+            ' storage. Restored step %d (latest persistent step) instead.',
+            requested_step,
+            step,
+        )
       restore_source = 'Persistent Storage'
 
     if restored is not None:

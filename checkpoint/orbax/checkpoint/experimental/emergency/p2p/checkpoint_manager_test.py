@@ -111,6 +111,7 @@ class CheckpointManagerTest(absltest.TestCase):
     self.p2p_subsystem_instance.get_latest_complete_step.return_value = None
     # Persistent storage holds the step used by most restore tests.
     self.persistent_manager_instance.latest_step.return_value = 1
+    self.persistent_manager_instance.all_steps.return_value = [1]
 
   @mock.patch.object(multihost, 'process_index', return_value=0)
   def test_init_starts_p2p_and_discovery(self, _):
@@ -290,6 +291,7 @@ class CheckpointManagerTest(absltest.TestCase):
     self.mock_sync_global_data.return_value = []
     self.p2p_subsystem_instance.has_shard_for_step.return_value = False
     self.persistent_manager_instance.latest_step.return_value = 3
+    self.persistent_manager_instance.all_steps.return_value = [1, 2, 3]
     self.persistent_manager_instance.restore.return_value = {'a': 3}
     self.mock_global_max.return_value = [1]
 
@@ -309,12 +311,43 @@ class CheckpointManagerTest(absltest.TestCase):
     manager.close()
 
   @mock.patch.object(multihost, 'process_index', return_value=0)
+  def test_restore_persistent_fallback_uses_requested_persisted_step(self, _):
+    # Regression test for https://github.com/google/orbax/issues/3843.
+    # Step 1000 is neither local nor in P2P, but persistent storage holds it
+    # along with the newer step 2000. restore(1000) must restore step 1000.
+    self.local_manager_instance.scan_stored_steps.return_value = (0, [])
+    self.local_manager_instance.all_steps.return_value = [2000]
+    self.mock_sync_global_data.return_value = []
+    self.p2p_subsystem_instance.has_shard_for_step.return_value = False
+    self.persistent_manager_instance.latest_step.return_value = 2000
+    self.persistent_manager_instance.all_steps.return_value = [1000, 2000]
+    self.persistent_manager_instance.restore.return_value = {'a': 1000}
+    self.mock_global_max.return_value = [1]
+
+    manager = p2p_cm.CheckpointManager(
+        self.mesh,
+        self.abstract_state,
+        self.local_dir,
+        persistent_directory=self.persistent_dir,
+    )
+
+    result = manager.restore(1000, args=self.restore_args)
+    self.assertEqual(result, {'a': 1000})
+    self.persistent_manager_instance.restore.assert_called_once_with(
+        1000, args=mock.ANY
+    )
+    self.persistent_manager_instance.latest_step.assert_not_called()
+    self.local_manager_instance.prune_steps_after.assert_called_once_with(1000)
+    manager.close()
+
+  @mock.patch.object(multihost, 'process_index', return_value=0)
   def test_restore_persistent_fallback_no_persistent_step(self, _):
     self.local_manager_instance.scan_stored_steps.return_value = (0, [])
     self.local_manager_instance.all_steps.return_value = []
     self.mock_sync_global_data.return_value = []
     self.p2p_subsystem_instance.has_shard_for_step.return_value = False
     self.persistent_manager_instance.latest_step.return_value = None
+    self.persistent_manager_instance.all_steps.return_value = []
     self.mock_global_max.return_value = [1]
 
     manager = p2p_cm.CheckpointManager(
